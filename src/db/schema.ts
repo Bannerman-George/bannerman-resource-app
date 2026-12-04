@@ -7,63 +7,147 @@ import {
   boolean,
   timestamp,
   date,
+  jsonb,
   uniqueIndex,
+  index,
+  type AnyPgColumn,
 } from "drizzle-orm/pg-core";
+import type {
+  ClientProductionPolicy,
+  OutOfScopeFlag,
+  SubActivityItem,
+} from "@/lib/content-rollout";
 
-export const userRoleEnum = pgEnum("user_role", ["ADMIN", "USER"]);
+export const userRoleEnum = pgEnum("user_role", ["ADMIN", "USER", "CLIENT"]);
+
 export const accountStatusEnum = pgEnum("account_status", [
   "PENDING_APPROVAL",
   "ACTIVE",
   "REMOVED",
 ]);
+
+export const clientPlanTierEnum = pgEnum("client_plan_tier", [
+  "MOMENTUM",
+  "GROWTH",
+  "AUTHORITY",
+  "CUSTOM",
+]);
+
+export const workflowModeEnum = pgEnum("workflow_mode", [
+  "STANDARD_8_STAGE",
+  "CUSTOM",
+]);
+
+export const monthlyPlanStatusEnum = pgEnum("monthly_plan_status", [
+  "DRAFT",
+  "PENDING_APPROVAL",
+  "APPROVED",
+  "CHANGES_REQUESTED",
+]);
+
+export const contentItemStatusEnum = pgEnum("content_item_status", [
+  "PLANNED",
+  "IN_PROGRESS",
+  "READY_FOR_REVIEW",
+  "APPROVED",
+  "PUBLISHED",
+]);
+
+export const clientQueryStatusEnum = pgEnum("client_query_status", [
+  "OPEN",
+  "IN_REVIEW",
+  "RESOLVED",
+]);
+
 export const calendarColorStateEnum = pgEnum("calendar_color_state", [
   "COMPLETE",
   "PENDING",
   "DEADLINE_MISSED",
   "HAVENT_INITIATED",
 ]);
+
 export const executionStatusEnum = pgEnum("execution_status", [
   "HAVENT_INITIATED",
   "PENDING",
   "IN_REVIEW",
   "COMPLETE",
 ]);
+
+export const finalOutStatusEnum = pgEnum("final_out_status", [
+  "NOT_READY",
+  "PENDING_ADMIN_APPROVAL",
+  "ADMIN_CHANGES_REQUESTED",
+  "PENDING_CLIENT_APPROVAL",
+  "CLIENT_CHANGES_REQUESTED",
+  "APPROVED",
+]);
+
+export const approvalDecisionEnum = pgEnum("approval_decision", [
+  "SUBMITTED",
+  "APPROVED",
+  "CHANGES_REQUESTED",
+]);
+
 export const reviewStatusEnum = pgEnum("review_status", [
   "PENDING_REVIEW",
   "APPROVED",
   "REJECTED",
 ]);
+
 export const issueStatusEnum = pgEnum("issue_status", [
   "OPEN",
   "IN_PROGRESS",
   "RESOLVED",
 ]);
+
 export const handoverStatusEnum = pgEnum("handover_status", [
   "PENDING",
   "APPROVED",
   "REJECTED",
 ]);
 
-export const users = pgTable("users", {
-  id: serial("id").primaryKey(),
-  username: text("username").notNull().unique(),
-  passwordHash: text("password_hash").notNull(),
-  role: userRoleEnum("role").notNull().default("USER"),
-  accountStatus: accountStatusEnum("account_status")
-    .notNull()
-    .default("PENDING_APPROVAL"),
-  createdAt: timestamp("created_at", { withTimezone: true })
-    .notNull()
-    .defaultNow(),
-  updatedAt: timestamp("updated_at", { withTimezone: true })
-    .notNull()
-    .defaultNow(),
-});
+export const users = pgTable(
+  "users",
+  {
+    id: serial("id").primaryKey(),
+    username: text("username").notNull().unique(),
+    passwordHash: text("password_hash").notNull(),
+    role: userRoleEnum("role").notNull().default("USER"),
+    accountStatus: accountStatusEnum("account_status")
+      .notNull()
+      .default("PENDING_APPROVAL"),
+    // Populated for CLIENT users to enforce strict single-tenant data isolation; null for ADMIN/USER
+    clientId: integer("client_id").references((): AnyPgColumn => clients.id, {
+      onDelete: "restrict",
+    }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [index("users_client_id_idx").on(table.clientId)]
+);
 
 export const clients = pgTable("clients", {
   id: serial("id").primaryKey(),
   name: text("name").notNull(),
   timelineLabel: text("timeline_label").notNull(),
+  planTier: clientPlanTierEnum("plan_tier").notNull().default("MOMENTUM"),
+  workflowMode: workflowModeEnum("workflow_mode")
+    .notNull()
+    .default("STANDARD_8_STAGE"),
+  isWorkflowInitialized: boolean("is_workflow_initialized")
+    .notNull()
+    .default(false),
+  // Defaults align with Momentum (₹15,000), Growth (₹35,000), Authority (₹75,000) while allowing custom overrides
+  monthlyPriceInr: integer("monthly_price_inr").notNull().default(15000),
+  // 1 = Sat, 2 = Sun, 3 = Mon, 4 = Tue (or subsequent week offsets in content-rollout.ts)
+  rolloutWeekSlot: integer("rollout_week_slot").notNull().default(1),
+  clientGroup: text("client_group"),
+  operationalFocus: text("operational_focus"),
+  productionPolicy: jsonb("production_policy").$type<ClientProductionPolicy | null>(),
   startDate: date("start_date"),
   endDate: date("end_date"),
   notes: text("notes"),
@@ -75,6 +159,37 @@ export const clients = pgTable("clients", {
     .notNull()
     .defaultNow(),
 });
+
+export const clientWorkflowStages = pgTable(
+  "client_workflow_stages",
+  {
+    id: serial("id").primaryKey(),
+    clientId: integer("client_id")
+      .notNull()
+      .references(() => clients.id, { onDelete: "cascade" }),
+    stageKey: text("stage_key").notNull(),
+    label: text("label").notNull(),
+    sortOrder: integer("sort_order").notNull().default(1),
+    isStandard: boolean("is_standard").notNull().default(true),
+    isEnabled: boolean("is_enabled").notNull().default(true),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("client_workflow_stages_client_key_idx").on(
+      table.clientId,
+      table.stageKey
+    ),
+    index("client_workflow_stages_client_order_idx").on(
+      table.clientId,
+      table.sortOrder
+    ),
+  ]
+);
 
 export const clientAssignments = pgTable(
   "client_assignments",
@@ -101,37 +216,226 @@ export const clientAssignments = pgTable(
   ]
 );
 
-export const calendarTasks = pgTable("calendar_tasks", {
-  id: serial("id").primaryKey(),
-  clientId: integer("client_id")
-    .notNull()
-    .references(() => clients.id, { onDelete: "cascade" }),
-  assignedUserId: integer("assigned_user_id").references(() => users.id, {
-    onDelete: "set null",
-  }),
-  title: text("title").notNull(),
-  description: text("description"),
-  weekNumber: integer("week_number"),
-  platform: text("platform"),
-  contentType: text("content_type"),
-  contentDetails: text("content_details"),
-  scheduleDate: date("schedule_date").notNull(),
-  calendarColorState: calendarColorStateEnum("calendar_color_state")
-    .notNull()
-    .default("HAVENT_INITIATED"),
-  executionStatus: executionStatusEnum("execution_status")
-    .notNull()
-    .default("HAVENT_INITIATED"),
-  createdBy: integer("created_by")
-    .notNull()
-    .references(() => users.id),
-  createdAt: timestamp("created_at", { withTimezone: true })
-    .notNull()
-    .defaultNow(),
-  updatedAt: timestamp("updated_at", { withTimezone: true })
-    .notNull()
-    .defaultNow(),
-});
+// One monthly content plan per client & target month; approvalAnchorDate is the last day of the prior month (YYYY-MM-DD)
+export const monthlyContentPlans = pgTable(
+  "monthly_content_plans",
+  {
+    id: serial("id").primaryKey(),
+    clientId: integer("client_id")
+      .notNull()
+      .references(() => clients.id, { onDelete: "cascade" }),
+    targetYear: integer("target_year").notNull(),
+    targetMonth: integer("target_month").notNull(), // 1..12
+    approvalAnchorDate: date("approval_anchor_date").notNull(),
+    planTierSnapshot: clientPlanTierEnum("plan_tier_snapshot").notNull(),
+    status: monthlyPlanStatusEnum("status")
+      .notNull()
+      .default("PENDING_APPROVAL"),
+    overviewNotes: text("overview_notes"),
+    clientFeedback: text("client_feedback"),
+    approvedByUserId: integer("approved_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    approvedAt: timestamp("approved_at", { withTimezone: true }),
+    submittedForClientAt: timestamp("submitted_for_client_at", {
+      withTimezone: true,
+    }),
+    approvalDueAt: timestamp("approval_due_at", { withTimezone: true }),
+    followUpCount: integer("follow_up_count").notNull().default(0),
+    lastFollowUpAt: timestamp("last_follow_up_at", { withTimezone: true }),
+    noResponseAdvancedAt: timestamp("no_response_advanced_at", {
+      withTimezone: true,
+    }),
+    revisionCount: integer("revision_count").notNull().default(0),
+    createdByUserId: integer("created_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("monthly_content_plans_client_ym_idx").on(
+      table.clientId,
+      table.targetYear,
+      table.targetMonth
+    ),
+    index("monthly_content_plans_anchor_idx").on(
+      table.clientId,
+      table.approvalAnchorDate
+    ),
+  ]
+);
+
+export const contentItems = pgTable(
+  "content_items",
+  {
+    id: serial("id").primaryKey(),
+    planId: integer("plan_id")
+      .notNull()
+      .references(() => monthlyContentPlans.id, { onDelete: "cascade" }),
+    clientId: integer("client_id")
+      .notNull()
+      .references(() => clients.id, { onDelete: "cascade" }),
+    scheduledDate: date("scheduled_date").notNull(),
+    title: text("title").notNull(),
+    channel: text("channel").notNull(),
+    contentFormat: text("content_format").notNull(),
+    briefOrCaption: text("brief_or_caption"),
+    assetUrl: text("asset_url"),
+    status: contentItemStatusEnum("status").notNull().default("PLANNED"),
+    sortOrder: integer("sort_order").notNull().default(0),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("content_items_plan_date_idx").on(table.planId, table.scheduledDate),
+    index("content_items_client_date_idx").on(
+      table.clientId,
+      table.scheduledDate
+    ),
+  ]
+);
+
+export const clientQueries = pgTable(
+  "client_queries",
+  {
+    id: serial("id").primaryKey(),
+    clientId: integer("client_id")
+      .notNull()
+      .references(() => clients.id, { onDelete: "cascade" }),
+    createdByUserId: integer("created_by_user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    planId: integer("plan_id").references(() => monthlyContentPlans.id, {
+      onDelete: "set null",
+    }),
+    contentItemId: integer("content_item_id").references(() => contentItems.id, {
+      onDelete: "set null",
+    }),
+    subject: text("subject").notNull(),
+    message: text("message").notNull(),
+    status: clientQueryStatusEnum("status").notNull().default("OPEN"),
+    adminReply: text("admin_reply"),
+    repliedByUserId: integer("replied_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    repliedAt: timestamp("replied_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("client_queries_client_status_idx").on(table.clientId, table.status),
+  ]
+);
+
+export const calendarTasks = pgTable(
+  "calendar_tasks",
+  {
+    id: serial("id").primaryKey(),
+    clientId: integer("client_id")
+      .notNull()
+      .references(() => clients.id, { onDelete: "cascade" }),
+    assignedUserId: integer("assigned_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    contentItemId: integer("content_item_id").references(() => contentItems.id, {
+      onDelete: "set null",
+    }),
+    title: text("title").notNull(),
+    description: text("description"),
+    weekNumber: integer("week_number"),
+    platform: text("platform"),
+    contentType: text("content_type"),
+    contentDetails: text("content_details"),
+    stageKey: text("stage_key"),
+    stageOrder: integer("stage_order"),
+    operationalTrack: text("operational_track"),
+    cadenceSlot: text("cadence_slot"),
+    isPieceWork: boolean("is_piece_work").notNull().default(false),
+    subActivities: jsonb("sub_activities").$type<SubActivityItem[]>(),
+    // Primary calendar display date (aligned with publishDate ?? productionDeadline ?? executionDate)
+    scheduleDate: date("schedule_date").notNull(),
+    productionDeadline: date("production_deadline"),
+    executionDate: date("execution_date"),
+    publishDate: date("publish_date"),
+    approvedAt: timestamp("approved_at", { withTimezone: true }),
+    submittedForClientAt: timestamp("submitted_for_client_at", {
+      withTimezone: true,
+    }),
+    approvalDueAt: timestamp("approval_due_at", { withTimezone: true }),
+    followUpCount: integer("follow_up_count").notNull().default(0),
+    lastFollowUpAt: timestamp("last_follow_up_at", { withTimezone: true }),
+    noResponseAdvancedAt: timestamp("no_response_advanced_at", {
+      withTimezone: true,
+    }),
+    outOfScopeFlags: jsonb("out_of_scope_flags").$type<OutOfScopeFlag[] | null>(),
+    extraScopeNotes: text("extra_scope_notes"),
+    finalOutStatus: finalOutStatusEnum("final_out_status")
+      .notNull()
+      .default("NOT_READY"),
+    finalOutAssetUrl: text("final_out_asset_url"),
+    isClientVisible: boolean("is_client_visible").notNull().default(true),
+    calendarColorState: calendarColorStateEnum("calendar_color_state")
+      .notNull()
+      .default("HAVENT_INITIATED"),
+    executionStatus: executionStatusEnum("execution_status")
+      .notNull()
+      .default("HAVENT_INITIATED"),
+    createdBy: integer("created_by")
+      .notNull()
+      .references(() => users.id),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("calendar_tasks_client_stage_idx").on(table.clientId, table.stageKey),
+  ]
+);
+
+export const finalOutApprovals = pgTable(
+  "final_out_approvals",
+  {
+    id: serial("id").primaryKey(),
+    taskId: integer("task_id")
+      .notNull()
+      .references(() => calendarTasks.id, { onDelete: "cascade" }),
+    clientId: integer("client_id")
+      .notNull()
+      .references(() => clients.id, { onDelete: "cascade" }),
+    roundNumber: integer("round_number").notNull().default(1),
+    actorUserId: integer("actor_user_id")
+      .notNull()
+      .references(() => users.id),
+    actorRole: userRoleEnum("actor_role").notNull(),
+    action: approvalDecisionEnum("action").notNull(),
+    stageScope: text("stage_scope").notNull(), // STAFF_SUBMISSION | ADMIN_REVIEW | CLIENT_REVIEW
+    assetUrl: text("asset_url"),
+    remarks: text("remarks"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("final_out_approvals_task_idx").on(table.taskId, table.createdAt),
+    index("final_out_approvals_client_idx").on(table.clientId),
+  ]
+);
 
 export const statusUpdates = pgTable("status_updates", {
   id: serial("id").primaryKey(),

@@ -1,0 +1,1708 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { useRouter } from "next/navigation";
+import {
+  formatContentCycleRange,
+  formatShortDateLabel,
+  getCadenceSlotMeta,
+  getContentCycleWeekNumber,
+  getOperationalTrackMeta,
+  getRolloutDateForWeek,
+  getStageLabel,
+  getWeek3HandoverWindow,
+  OPERATIONAL_TRACKS,
+  OUT_OF_SCOPE_OPTIONS,
+  resolveClientProductionPolicy,
+  SOP_WEEKLY_CADENCE,
+  STANDARD_WORKFLOW_STAGES,
+  type ClientPlanTier,
+  type ClientProductionPolicy,
+  type OutOfScopeFlag,
+  type SubActivityItem,
+} from "@/lib/content-rollout";
+
+export type FinalOutStatus =
+  | "NOT_READY"
+  | "PENDING_ADMIN_APPROVAL"
+  | "ADMIN_CHANGES_REQUESTED"
+  | "PENDING_CLIENT_APPROVAL"
+  | "CLIENT_CHANGES_REQUESTED"
+  | "APPROVED";
+
+export interface FinalOutHistoryEntry {
+  id: number;
+  taskId: number;
+  roundNumber: number;
+  actorUsername: string;
+  actorRole: "ADMIN" | "USER" | "CLIENT";
+  action: "SUBMITTED" | "APPROVED" | "CHANGES_REQUESTED";
+  stageScope: string;
+  assetUrl: string | null;
+  remarks: string | null;
+  createdAt: string;
+}
+
+export interface TaskRow {
+  id: number;
+  clientId: number;
+  clientName: string;
+  clientPlanTier?: ClientPlanTier;
+  clientTimelineLabel?: string | null;
+  clientStartDate?: string | null;
+  clientEndDate?: string | null;
+  clientGroup?: string | null;
+  assignedUserId: number | null;
+  assignedUsername: string | null;
+  title: string;
+  description: string | null;
+  weekNumber: number | null;
+  platform: string | null;
+  contentType: string | null;
+  stageKey?: string | null;
+  stageOrder?: number | null;
+  operationalTrack?: string | null;
+  cadenceSlot?: string | null;
+  isPieceWork?: boolean;
+  subActivities?: SubActivityItem[] | null;
+  scheduleDate: string;
+  productionDeadline?: string | null;
+  executionDate?: string | null;
+  publishDate?: string | null;
+  approvedAt?: string | null;
+  submittedForClientAt?: string | null;
+  approvalDueAt?: string | null;
+  followUpCount?: number;
+  lastFollowUpAt?: string | null;
+  noResponseAdvancedAt?: string | null;
+  outOfScopeFlags?: OutOfScopeFlag[] | null;
+  extraScopeNotes?: string | null;
+  clientRevisionCount?: number;
+  clientPolicy?: ClientProductionPolicy;
+  finalOutStatus?: FinalOutStatus;
+  finalOutAssetUrl?: string | null;
+  isClientVisible?: boolean;
+  finalOutHistory?: FinalOutHistoryEntry[];
+  calendarColorState:
+    | "COMPLETE"
+    | "PENDING"
+    | "DEADLINE_MISSED"
+    | "HAVENT_INITIATED";
+  executionStatus:
+    | "HAVENT_INITIATED"
+    | "PENDING"
+    | "IN_REVIEW"
+    | "COMPLETE";
+}
+
+interface ClientOption {
+  id: number;
+  name: string;
+  timelineLabel: string;
+  planTier?: ClientPlanTier;
+  rolloutWeekSlot?: number;
+  clientGroup?: string | null;
+  operationalFocus?: string | null;
+  productionPolicy?: ClientProductionPolicy | null;
+  startDate?: string | null;
+  endDate?: string | null;
+}
+
+interface StageOption {
+  id: number;
+  clientId: number;
+  stageKey: string;
+  label: string;
+  sortOrder: number;
+  isEnabled: boolean;
+}
+
+interface UserOption {
+  id: number;
+  username: string;
+}
+
+interface TasksBoardProps {
+  initialTasks: TaskRow[];
+  clients: ClientOption[];
+  clientStages?: StageOption[];
+  activeUsers: UserOption[];
+  isAdmin: boolean;
+}
+
+const COLOR_BADGE: Record<TaskRow["calendarColorState"], string> = {
+  COMPLETE: "border-emerald-200 bg-emerald-50 text-emerald-700",
+  PENDING: "border-amber-200 bg-amber-50 text-amber-800",
+  DEADLINE_MISSED: "border-[#E06D53]/40 bg-[#E06D53]/10 text-[#B5472F]",
+  HAVENT_INITIATED: "border-slate-200 bg-slate-100 text-slate-600",
+};
+
+const FINAL_OUT_BADGE: Record<FinalOutStatus, { label: string; style: string }> = {
+  NOT_READY: {
+    label: "Not Submitted",
+    style: "border-slate-200 bg-slate-100 text-slate-600",
+  },
+  PENDING_ADMIN_APPROVAL: {
+    label: "Pending Admin Approval",
+    style: "border-amber-200 bg-amber-50 text-amber-800",
+  },
+  ADMIN_CHANGES_REQUESTED: {
+    label: "Admin Revision Requested",
+    style: "border-[#E06D53]/40 bg-[#E06D53]/10 text-[#B5472F]",
+  },
+  PENDING_CLIENT_APPROVAL: {
+    label: "Admin Approved · Awaiting Client",
+    style: "border-[#4C499E]/30 bg-[#EEF2FF] text-[#4C499E]",
+  },
+  CLIENT_CHANGES_REQUESTED: {
+    label: "Client Revision Requested",
+    style: "border-[#E06D53]/40 bg-[#E06D53]/10 text-[#B5472F]",
+  },
+  APPROVED: {
+    label: "Final Out Approved",
+    style: "border-emerald-200 bg-emerald-50 text-emerald-700",
+  },
+};
+
+function normalizeDateYmd(raw: unknown): string {
+  if (typeof raw === "string") return raw.slice(0, 10);
+  if (raw instanceof Date) return raw.toISOString().slice(0, 10);
+  return String(raw ?? "").slice(0, 10);
+}
+
+function normalizeOptDate(raw: unknown): string | null {
+  if (!raw) return null;
+  return normalizeDateYmd(raw);
+}
+
+export function TasksBoard({
+  initialTasks,
+  clients,
+  clientStages = [],
+  activeUsers,
+  isAdmin,
+}: TasksBoardProps) {
+  const router = useRouter();
+  const [prevInitialTasks, setPrevInitialTasks] = useState(initialTasks);
+  const [tasks, setTasks] = useState<TaskRow[]>(initialTasks);
+  const [clientList, setClientList] = useState<ClientOption[]>(clients);
+  const [prevClientsProp, setPrevClientsProp] = useState(clients);
+  const [clientFilter, setClientFilter] = useState<string>("ALL");
+  const [trackFilter, setTrackFilter] = useState<string>("ALL");
+  const [pieceWorkFilter, setPieceWorkFilter] = useState<
+    "ALL" | "PIECE_WORK" | "PERMANENT"
+  >("ALL");
+  const [filterByActiveCycle, setFilterByActiveCycle] = useState(false);
+
+  if (prevInitialTasks !== initialTasks) {
+    setPrevInitialTasks(initialTasks);
+    setTasks(initialTasks);
+  }
+  if (prevClientsProp !== clients) {
+    setPrevClientsProp(clients);
+    setClientList(clients);
+  }
+
+  const [clientId, setClientId] = useState<number>(clients[0]?.id ?? 0);
+  const effectiveClientId = clientList.some((c) => c.id === clientId)
+    ? clientId
+    : (clientList[0]?.id ?? 0);
+
+  const availableStagesForSelectedClient = useMemo(() => {
+    const customList = clientStages.filter(
+      (s) => s.clientId === effectiveClientId && s.isEnabled
+    );
+    if (customList.length > 0) {
+      return customList.map((s) => ({
+        key: s.stageKey,
+        label: s.label,
+        order: s.sortOrder,
+      }));
+    }
+    return STANDARD_WORKFLOW_STAGES.map((s) => ({
+      key: s.key,
+      label: s.label,
+      order: s.order,
+    }));
+  }, [clientStages, effectiveClientId]);
+
+  const [stageKey, setStageKey] = useState<string>(
+    availableStagesForSelectedClient[0]?.key ?? "CONTENT_PREPARATION"
+  );
+  const effectiveStageKey = availableStagesForSelectedClient.some(
+    (s) => s.key === stageKey
+  )
+    ? stageKey
+    : (availableStagesForSelectedClient[0]?.key ?? "");
+
+  const [assignedUserId, setAssignedUserId] = useState<string>("");
+  const [title, setTitle] = useState("");
+  const [productionDeadline, setProductionDeadline] = useState("");
+  const [executionDate, setExecutionDate] = useState("");
+  const [publishDate, setPublishDate] = useState("");
+  const [weekNumber, setWeekNumber] = useState("");
+  const [platform, setPlatform] = useState("");
+  const [contentType, setContentType] = useState("");
+  const [description, setDescription] = useState("");
+  const [operationalTrack, setOperationalTrack] = useState("");
+  const [cadenceSlot, setCadenceSlot] = useState("");
+  const [isPieceWork, setIsPieceWork] = useState(false);
+  const [isClientVisible, setIsClientVisible] = useState(true);
+
+  // Expanded task detail / Final Out panel
+  const [expandedTaskId, setExpandedTaskId] = useState<number | null>(null);
+  const [finalOutAssetDraft, setFinalOutAssetDraft] = useState<
+    Record<number, string>
+  >({});
+  const [finalOutRemarkDraft, setFinalOutRemarkDraft] = useState<
+    Record<number, string>
+  >({});
+  const [adminReviewRemarkDraft, setAdminReviewRemarkDraft] = useState<
+    Record<number, string>
+  >({});
+  const [extraScopeNoteDraft, setExtraScopeNoteDraft] = useState<
+    Record<number, string>
+  >({});
+
+  const [busy, setBusy] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [confirmDeleteTaskId, setConfirmDeleteTaskId] = useState<number | null>(
+    null
+  );
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [feedback, setFeedback] = useState<{
+    type: "success" | "error";
+    text: string;
+  } | null>(null);
+
+  const selectedFilterClient = useMemo(
+    () =>
+      clientFilter === "ALL"
+        ? null
+        : clientList.find((c) => c.id === Number(clientFilter)) ?? null,
+    [clientFilter, clientList]
+  );
+
+  const visibleTasks = useMemo(() => {
+    return tasks.filter((t) => {
+      if (clientFilter !== "ALL" && t.clientId !== Number(clientFilter)) {
+        return false;
+      }
+      if (trackFilter !== "ALL" && t.operationalTrack !== trackFilter) {
+        return false;
+      }
+      if (pieceWorkFilter === "PIECE_WORK" && !t.isPieceWork) {
+        return false;
+      }
+      if (pieceWorkFilter === "PERMANENT" && t.isPieceWork) {
+        return false;
+      }
+      if (
+        filterByActiveCycle &&
+        selectedFilterClient?.startDate &&
+        selectedFilterClient?.endDate
+      ) {
+        const key = (t.publishDate || t.scheduleDate).slice(0, 10);
+        if (
+          key < selectedFilterClient.startDate.slice(0, 10) ||
+          key > selectedFilterClient.endDate.slice(0, 10)
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }, [
+    tasks,
+    clientFilter,
+    trackFilter,
+    pieceWorkFilter,
+    filterByActiveCycle,
+    selectedFilterClient,
+  ]);
+
+  const normalizeTasksResponse = useCallback(
+    (rawTasks: TaskRow[]): TaskRow[] =>
+      rawTasks.map((t) => ({
+        ...t,
+        scheduleDate: normalizeDateYmd(t.scheduleDate),
+        productionDeadline: normalizeOptDate(t.productionDeadline),
+        executionDate: normalizeOptDate(t.executionDate),
+        publishDate: normalizeOptDate(t.publishDate),
+      })),
+    []
+  );
+
+  const fetchLatestTasksAndClients = useCallback(async () => {
+    const [tasksRes, clientsRes] = await Promise.all([
+      fetch("/api/tasks", { cache: "no-store" }),
+      fetch("/api/clients", { cache: "no-store" }),
+    ]);
+
+    if (tasksRes.ok) {
+      const data = await tasksRes.json();
+      if (Array.isArray(data.tasks)) {
+        setTasks(normalizeTasksResponse(data.tasks));
+      }
+    }
+
+    if (clientsRes.ok) {
+      const data = await clientsRes.json();
+      if (Array.isArray(data.clients)) {
+        setClientList(data.clients);
+      }
+    }
+  }, [normalizeTasksResponse]);
+
+  useEffect(() => {
+    let active = true;
+    const sync = async () => {
+      try {
+        const [tasksRes, clientsRes] = await Promise.all([
+          fetch("/api/tasks", { cache: "no-store" }),
+          fetch("/api/clients", { cache: "no-store" }),
+        ]);
+        if (!active) return;
+        if (tasksRes.ok) {
+          const data = await tasksRes.json();
+          if (active && Array.isArray(data.tasks)) {
+            setNowMs(Date.now());
+            setTasks(normalizeTasksResponse(data.tasks));
+          }
+        }
+        if (clientsRes.ok) {
+          const data = await clientsRes.json();
+          if (active && Array.isArray(data.clients)) {
+            setClientList(data.clients);
+          }
+        }
+      } catch {
+        // Keep current tasks on transient network error
+      }
+    };
+
+    void sync();
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === "visible") {
+        void sync();
+      }
+    };
+
+    window.addEventListener("focus", handleVisibilityOrFocus);
+    document.addEventListener("visibilitychange", handleVisibilityOrFocus);
+    return () => {
+      active = false;
+      window.removeEventListener("focus", handleVisibilityOrFocus);
+      document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
+    };
+  }, [normalizeTasksResponse]);
+
+  async function handleManualRefresh() {
+    setRefreshing(true);
+    try {
+      await fetchLatestTasksAndClients();
+      router.refresh();
+    } finally {
+      setRefreshing(false);
+    }
+  }
+
+  function handleSuggestRolloutDate() {
+    const wk = Number(weekNumber) || 1;
+    const activeClientObj = clientList.find((c) => c.id === effectiveClientId);
+    const base =
+      publishDate ||
+      productionDeadline ||
+      (activeClientObj?.startDate
+        ? String(activeClientObj.startDate).slice(0, 10)
+        : "");
+    const now = new Date();
+    const year = base ? Number(base.slice(0, 4)) : now.getUTCFullYear();
+    const month = base ? Number(base.slice(5, 7)) : now.getUTCMonth() + 1;
+    const suggested = getRolloutDateForWeek(year, month, wk);
+    setPublishDate(suggested);
+  }
+
+  function applySopTemplate(
+    preset: (typeof SOP_WEEKLY_CADENCE)[number]
+  ) {
+    setOperationalTrack(preset.track);
+    setCadenceSlot(preset.slot);
+    setIsPieceWork(preset.isPieceWork);
+    if (
+      availableStagesForSelectedClient.some(
+        (s) => s.key === preset.recommendedStage
+      )
+    ) {
+      setStageKey(preset.recommendedStage);
+    }
+    if (!title.trim()) {
+      setTitle(preset.title);
+    }
+    if (!description.trim()) {
+      setDescription(preset.description);
+    }
+    if (preset.slot === "WEEK3_ANALYTICS_HANDOVER") {
+      setWeekNumber("3");
+      const activeClientObj = clientList.find(
+        (c) => c.id === effectiveClientId
+      );
+      const w3 = getWeek3HandoverWindow(activeClientObj?.startDate);
+      if (w3 && !publishDate) {
+        setPublishDate(w3.startDate);
+      }
+    }
+  }
+
+  async function handleCreateTask(e: React.FormEvent) {
+    e.preventDefault();
+    const resolvedSchedule = publishDate || productionDeadline || executionDate;
+    if (!effectiveClientId || !title.trim() || !resolvedSchedule) return;
+
+    const selectedStageObj = availableStagesForSelectedClient.find(
+      (s) => s.key === effectiveStageKey
+    );
+
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await fetch("/api/tasks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          clientId: effectiveClientId,
+          assignedUserId: assignedUserId ? Number(assignedUserId) : null,
+          title: title.trim(),
+          stageKey: effectiveStageKey || null,
+          stageOrder: selectedStageObj?.order ?? null,
+          operationalTrack: operationalTrack || null,
+          cadenceSlot: cadenceSlot || null,
+          isPieceWork,
+          scheduleDate: resolvedSchedule,
+          productionDeadline: productionDeadline || null,
+          executionDate: executionDate || null,
+          publishDate: publishDate || null,
+          weekNumber: weekNumber ? Number(weekNumber) : null,
+          platform: platform.trim() || null,
+          contentType: contentType.trim() || null,
+          description: description.trim() || null,
+          isClientVisible,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeedback({ type: "error", text: data.error || "Failed to create task." });
+        return;
+      }
+
+      await fetchLatestTasksAndClients();
+      setTitle("");
+      setProductionDeadline("");
+      setExecutionDate("");
+      setPublishDate("");
+      setWeekNumber("");
+      setPlatform("");
+      setContentType("");
+      setDescription("");
+      setOperationalTrack("");
+      setCadenceSlot("");
+      setIsPieceWork(false);
+      setFeedback({ type: "success", text: `Created task "${data.task.title}".` });
+      router.refresh();
+    } catch {
+      setFeedback({ type: "error", text: "Network error creating task." });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleStatusUpdate(
+    taskId: number,
+    executionStatus: TaskRow["executionStatus"],
+    calendarColorState: TaskRow["calendarColorState"]
+  ) {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/tasks/${taskId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ executionStatus, calendarColorState }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeedback({ type: "error", text: data.error || "Failed to update task." });
+        return;
+      }
+
+      setTasks((prev) =>
+        prev.map((t) =>
+          t.id === taskId
+            ? {
+                ...t,
+                executionStatus: data.task.executionStatus,
+                calendarColorState: data.task.calendarColorState,
+              }
+            : t
+        )
+      );
+      setFeedback({ type: "success", text: "Task status updated." });
+      router.refresh();
+    } catch {
+      setFeedback({ type: "error", text: "Network error updating task." });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleToggleSubActivity(
+    taskId: number,
+    item: SubActivityItem
+  ) {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/tasks/${taskId}/checklist`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key: item.key, done: !item.done }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeedback({
+          type: "error",
+          text: data.error || "Failed to update activity.",
+        });
+        return;
+      }
+      setTasks((prev) =>
+        prev.map((t) =>
+          t.id === taskId
+            ? { ...t, subActivities: data.task.subActivities }
+            : t
+        )
+      );
+      router.refresh();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSubmitFinalOut(task: TaskRow) {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/tasks/${task.id}/final-out`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          assetUrl:
+            finalOutAssetDraft[task.id] ?? task.finalOutAssetUrl ?? undefined,
+          remarks: finalOutRemarkDraft[task.id] || undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeedback({
+          type: "error",
+          text: data.error || "Failed to submit Final Out.",
+        });
+        return;
+      }
+      await fetchLatestTasksAndClients();
+      setFinalOutRemarkDraft((prev) => ({ ...prev, [task.id]: "" }));
+      setFeedback({
+        type: "success",
+        text: `Submitted "${task.title}" Final Out for Admin approval.`,
+      });
+      router.refresh();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAdminFinalOutDecision(
+    taskId: number,
+    decision:
+      | "APPROVED"
+      | "CHANGES_REQUESTED"
+      | "LOG_FOLLOW_UP"
+      | "ADVANCE_NO_RESPONSE"
+  ) {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/tasks/${taskId}/final-out/decision`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          decision,
+          remarks: adminReviewRemarkDraft[taskId] ?? "",
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeedback({
+          type: "error",
+          text: data.error || "Failed to record decision.",
+        });
+        return;
+      }
+      await fetchLatestTasksAndClients();
+      setAdminReviewRemarkDraft((prev) => ({ ...prev, [taskId]: "" }));
+      setFeedback({
+        type: "success",
+        text:
+          decision === "APPROVED"
+            ? "Admin approved Final Out — 24h client approval window started."
+            : decision === "LOG_FOLLOW_UP"
+              ? "Client approval follow-up logged."
+              : decision === "ADVANCE_NO_RESPONSE"
+                ? "Advanced for workflow continuity after 1-day approval window & follow-up."
+                : "Revision request sent back to production team.",
+      });
+      router.refresh();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleToggleOutOfScopeFlag(
+    task: TaskRow,
+    code: OutOfScopeFlag["code"],
+    label: string
+  ) {
+    if (!isAdmin) return;
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const current = task.outOfScopeFlags ?? [];
+      const exists = current.some((f) => f.code === code);
+      const nextFlags: OutOfScopeFlag[] = exists
+        ? current.filter((f) => f.code !== code)
+        : [
+            ...current,
+            {
+              code,
+              label,
+              flaggedAt: new Date().toISOString(),
+            },
+          ];
+      const res = await fetch(`/api/tasks/${task.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          outOfScopeFlags: nextFlags,
+          extraScopeNotes:
+            extraScopeNoteDraft[task.id] ?? task.extraScopeNotes ?? null,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeedback({
+          type: "error",
+          text: data.error || "Failed to update out-of-scope flags.",
+        });
+        return;
+      }
+      await fetchLatestTasksAndClients();
+      setFeedback({
+        type: "success",
+        text: "Updated scope / extra-charge tracking.",
+      });
+      router.refresh();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSaveExtraScopeNotes(task: TaskRow) {
+    if (!isAdmin) return;
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/tasks/${task.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          extraScopeNotes:
+            extraScopeNoteDraft[task.id] ?? task.extraScopeNotes ?? "",
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeedback({
+          type: "error",
+          text: data.error || "Failed to save scope notes.",
+        });
+        return;
+      }
+      await fetchLatestTasksAndClients();
+      setFeedback({ type: "success", text: "Saved extra-scope notes." });
+      router.refresh();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDeleteTask(taskId: number) {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/tasks/${taskId}`, { method: "DELETE" });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeedback({ type: "error", text: data.error || "Failed to delete task." });
+        return;
+      }
+
+      setTasks((prev) => prev.filter((t) => t.id !== taskId));
+      setConfirmDeleteTaskId(null);
+      if (expandedTaskId === taskId) {
+        setExpandedTaskId(null);
+      }
+      setFeedback({ type: "success", text: "Task removed." });
+      router.refresh();
+    } catch {
+      setFeedback({ type: "error", text: "Network error removing task." });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="space-y-6">
+      {feedback && (
+        <div
+          className={`rounded-xl border px-4 py-3 text-sm font-medium ${
+            feedback.type === "success"
+              ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+              : "border-rose-200 bg-rose-50 text-rose-700"
+          }`}
+        >
+          {feedback.text}
+        </div>
+      )}
+
+      {isAdmin && (
+        <form
+          onSubmit={handleCreateTask}
+          className="space-y-4 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-[0_4px_20px_rgba(15,23,42,0.05)]"
+        >
+          <div>
+            <p className="text-[11px] font-bold uppercase tracking-wider text-[#4C499E]">
+              Production Planner · Weekly SOP Cadence
+            </p>
+            <h2 className="mt-0.5 text-lg font-bold text-[#1E2433]">
+              Schedule Task
+            </h2>
+          </div>
+
+          <div className="space-y-1.5 rounded-xl border border-slate-200 bg-[#F8F9FC] p-3">
+            <p className="text-[11px] font-bold uppercase tracking-wider text-[#64748B]">
+              SOP Quick Presets (Optional)
+            </p>
+            <div className="flex flex-wrap gap-1.5">
+              {SOP_WEEKLY_CADENCE.map((preset) => (
+                <button
+                  key={preset.slot}
+                  type="button"
+                  onClick={() => applySopTemplate(preset)}
+                  className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition ${
+                    cadenceSlot === preset.slot
+                      ? "border-[#4C499E] bg-[#4C499E] text-white"
+                      : "border-slate-200 bg-white text-[#525B6E] hover:border-[#4C499E] hover:text-[#4C499E]"
+                  }`}
+                >
+                  {preset.dayLabel}: {preset.isPieceWork ? "Piece Work" : preset.recommendedStage.replaceAll("_", " ")}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <div>
+              <label className="block text-xs font-semibold text-[#525B6E]">
+                Client
+              </label>
+              <select
+                value={effectiveClientId}
+                onChange={(e) => setClientId(Number(e.target.value))}
+                className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20"
+              >
+                {clientList.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name} ({c.timelineLabel})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#525B6E]">
+                Workflow Stage
+              </label>
+              <select
+                value={effectiveStageKey}
+                onChange={(e) => setStageKey(e.target.value)}
+                className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20"
+              >
+                {availableStagesForSelectedClient.map((s) => (
+                  <option key={s.key} value={s.key}>
+                    {s.order}. {s.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#525B6E]">
+                Assignee
+              </label>
+              <select
+                value={assignedUserId}
+                onChange={(e) => setAssignedUserId(e.target.value)}
+                className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20"
+              >
+                <option value="">Unassigned</option>
+                {activeUsers.map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.username}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#525B6E]">
+                Week #
+              </label>
+              <div className="mt-1.5 flex gap-1.5">
+                <input
+                  type="number"
+                  min={1}
+                  value={weekNumber}
+                  onChange={(e) => setWeekNumber(e.target.value)}
+                  placeholder="e.g., 1"
+                  className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E]"
+                />
+                <button
+                  type="button"
+                  onClick={handleSuggestRolloutDate}
+                  title="Suggest publish date using normal weekly rollout progression (Sat → Sun → Mon → Tue)"
+                  className="shrink-0 rounded-xl border border-[#4C499E]/30 bg-[#EEF2FF] px-2.5 py-2 text-[11px] font-bold text-[#4C499E] hover:bg-[#4C499E] hover:text-white"
+                >
+                  Rollout
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid gap-4 sm:grid-cols-3">
+            <div>
+              <label className="block text-xs font-semibold text-[#525B6E]">
+                Production Deadline
+              </label>
+              <input
+                type="date"
+                value={productionDeadline}
+                onChange={(e) => setProductionDeadline(e.target.value)}
+                className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#525B6E]">
+                Execution / Shoot Date
+              </label>
+              <input
+                type="date"
+                value={executionDate}
+                onChange={(e) => setExecutionDate(e.target.value)}
+                className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#525B6E]">
+                Content Publish Date *
+              </label>
+              <input
+                type="date"
+                required={!productionDeadline && !executionDate}
+                value={publishDate}
+                onChange={(e) => setPublishDate(e.target.value)}
+                className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20"
+              />
+            </div>
+          </div>
+
+          <div className="grid gap-4 sm:grid-cols-3">
+            <div>
+              <label className="block text-xs font-semibold text-[#525B6E]">
+                Task Title
+              </label>
+              <input
+                type="text"
+                required
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="e.g., Launch Reel Campaign"
+                className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#525B6E]">
+                Platform
+              </label>
+              <input
+                type="text"
+                value={platform}
+                onChange={(e) => setPlatform(e.target.value)}
+                placeholder="e.g., Instagram, YouTube"
+                className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#525B6E]">
+                Content Type
+              </label>
+              <input
+                type="text"
+                value={contentType}
+                onChange={(e) => setContentType(e.target.value)}
+                placeholder="e.g., Short Video, Poster"
+                className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20"
+              />
+            </div>
+          </div>
+
+          <div className="grid gap-4 sm:grid-cols-3">
+            <div>
+              <label className="block text-xs font-semibold text-[#525B6E]">
+                Role / Operational Track
+              </label>
+              <select
+                value={operationalTrack}
+                onChange={(e) => setOperationalTrack(e.target.value)}
+                className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20"
+              >
+                <option value="">General / Unspecified</option>
+                {OPERATIONAL_TRACKS.map((tr) => (
+                  <option key={tr.key} value={tr.key}>
+                    {tr.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#525B6E]">
+                Weekly SOP Checkpoint
+              </label>
+              <select
+                value={cadenceSlot}
+                onChange={(e) => setCadenceSlot(e.target.value)}
+                className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20"
+              >
+                <option value="">Standard Deliverable</option>
+                {SOP_WEEKLY_CADENCE.map((c) => (
+                  <option key={c.slot} value={c.slot}>
+                    {c.dayLabel} — {c.title}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="flex items-end pb-1">
+              <label className="inline-flex items-center gap-2 rounded-xl border border-[#D8BE18]/50 bg-[#D8BE18]/10 px-3 py-2 text-xs font-semibold text-[#7A6600]">
+                <input
+                  type="checkbox"
+                  checked={isPieceWork}
+                  onChange={(e) => setIsPieceWork(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300 text-[#4C499E] focus:ring-[#4C499E]"
+                />
+                Friday Piece Work Integration
+              </label>
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-[#525B6E]">
+              Description
+            </label>
+            <input
+              type="text"
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="Optional notes or deliverable summary"
+              className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20"
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <label className="inline-flex items-center gap-2 text-xs font-medium text-[#525B6E]">
+              <input
+                type="checkbox"
+                checked={isClientVisible}
+                onChange={(e) => setIsClientVisible(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-300 text-[#4C499E] focus:ring-[#4C499E]"
+              />
+              Surface production progress &amp; Final Out on Client Portal
+            </label>
+
+            <button
+              type="submit"
+              disabled={busy || clientList.length === 0}
+              className="rounded-full bg-[#4C499E] px-5 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-[#3F3C87] disabled:opacity-50"
+            >
+              Add Task
+            </button>
+          </div>
+        </form>
+      )}
+
+      <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-[0_4px_20px_rgba(15,23,42,0.05)]">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <h2 className="text-lg font-bold text-[#1E2433]">Scheduled Tasks</h2>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleManualRefresh}
+              disabled={refreshing}
+              className="rounded-full border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-semibold text-[#525B6E] transition hover:border-[#4C499E] hover:bg-slate-50 hover:text-[#4C499E] disabled:opacity-50"
+            >
+              {refreshing ? "Refreshing..." : "Refresh"}
+            </button>
+            <select
+              aria-label="Filter by role track"
+              value={trackFilter}
+              onChange={(e) => setTrackFilter(e.target.value)}
+              className="rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-[#1E2433] outline-none transition focus:border-[#4C499E]"
+            >
+              <option value="ALL">All Tracks</option>
+              {OPERATIONAL_TRACKS.map((tr) => (
+                <option key={tr.key} value={tr.key}>
+                  {tr.shortLabel}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="Filter by shoot type"
+              value={pieceWorkFilter}
+              onChange={(e) =>
+                setPieceWorkFilter(
+                  e.target.value as "ALL" | "PIECE_WORK" | "PERMANENT"
+                )
+              }
+              className="rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-[#1E2433] outline-none transition focus:border-[#4C499E]"
+            >
+              <option value="ALL">All Shoots &amp; Tasks</option>
+              <option value="PIECE_WORK">Friday Piece Work Only</option>
+              <option value="PERMANENT">Permanent Cycle Only</option>
+            </select>
+            <select
+              aria-label="Filter by client"
+              value={clientFilter}
+              onChange={(e) => setClientFilter(e.target.value)}
+              className="rounded-full border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-semibold text-[#1E2433] outline-none transition focus:border-[#4C499E]"
+            >
+              <option value="ALL">All Accessible Clients</option>
+              {clientList.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name} ({c.timelineLabel})
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        {selectedFilterClient && (
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#4C499E]/20 bg-[#EEF2FF]/60 px-4 py-2.5 text-xs">
+            <div className="text-[#1E2433]">
+              <strong className="text-[#4C499E]">
+                {selectedFilterClient.name} Content Month:
+              </strong>{" "}
+              {formatContentCycleRange(
+                selectedFilterClient.startDate,
+                selectedFilterClient.endDate,
+                selectedFilterClient.timelineLabel
+              )}
+              {(() => {
+                const w3 = getWeek3HandoverWindow(selectedFilterClient.startDate);
+                return w3
+                  ? ` · Week 3 Report & Plan Handover: ${formatShortDateLabel(w3.startDate)} – ${formatShortDateLabel(w3.endDate)}`
+                  : "";
+              })()}
+            </div>
+            {selectedFilterClient.startDate && selectedFilterClient.endDate && (
+              <label className="inline-flex items-center gap-1.5 font-semibold text-[#4C499E]">
+                <input
+                  type="checkbox"
+                  checked={filterByActiveCycle}
+                  onChange={(e) => setFilterByActiveCycle(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-slate-300 text-[#4C499E]"
+                />
+                Filter to cycle dates ({formatShortDateLabel(selectedFilterClient.startDate)} – {formatShortDateLabel(selectedFilterClient.endDate)})
+              </label>
+            )}
+          </div>
+        )}
+
+        {visibleTasks.length === 0 ? (
+          <p className="text-sm text-[#64748B]">No tasks scheduled yet.</p>
+        ) : (
+          <div className="space-y-3">
+            {visibleTasks.map((t) => {
+              const foStatus: FinalOutStatus = t.finalOutStatus ?? "NOT_READY";
+              const foMeta = FINAL_OUT_BADGE[foStatus];
+              const isExpanded = expandedTaskId === t.id;
+              const subItems = Array.isArray(t.subActivities)
+                ? t.subActivities
+                : [];
+              const history = t.finalOutHistory ?? [];
+              const trackMeta = getOperationalTrackMeta(t.operationalTrack);
+              const cadenceMeta = getCadenceSlotMeta(t.cadenceSlot);
+              const computedCycleWeek =
+                t.weekNumber ??
+                getContentCycleWeekNumber(
+                  t.publishDate || t.scheduleDate,
+                  t.clientStartDate
+                );
+              const taskPolicy =
+                t.clientPolicy ??
+                resolveClientProductionPolicy(t.clientPlanTier, null);
+              const clientRevs = t.clientRevisionCount ?? 0;
+              const overRevisionLimit =
+                clientRevs > taskPolicy.includedRevisionRounds;
+              const outOfScopeList = t.outOfScopeFlags ?? [];
+              const isWindowElapsed = Boolean(
+                t.approvalDueAt &&
+                  new Date(t.approvalDueAt).getTime() <= nowMs
+              );
+
+              return (
+                <div
+                  key={t.id}
+                  className="rounded-2xl border border-slate-200 bg-[#F8F9FC]/60 p-4 transition hover:border-[#4C499E]/35"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="rounded-full bg-[#EEF2FF] px-2.5 py-0.5 text-[11px] font-bold text-[#4C499E]">
+                          {t.stageOrder ? `${t.stageOrder}. ` : ""}
+                          {getStageLabel(t.stageKey)}
+                        </span>
+                        <span className="text-xs font-semibold text-[#525B6E]">
+                          {t.clientName}
+                        </span>
+                        {computedCycleWeek && (
+                          <span className="rounded-full bg-[#F2B705]/20 px-2 py-0.5 text-[10px] font-bold text-[#9A6B00]">
+                            Cycle Wk {computedCycleWeek}
+                          </span>
+                        )}
+                        {trackMeta && (
+                          <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-semibold text-[#525B6E]">
+                            {trackMeta.shortLabel}
+                          </span>
+                        )}
+                        {t.isPieceWork && (
+                          <span className="rounded-full border border-[#D8BE18] bg-[#D8BE18]/20 px-2 py-0.5 text-[10px] font-bold text-[#7A6600]">
+                            Friday Piece Work
+                          </span>
+                        )}
+                        {cadenceMeta && (
+                          <span className="rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-700">
+                            {cadenceMeta.dayLabel}
+                          </span>
+                        )}
+                        {(clientRevs > 0 || foStatus !== "NOT_READY") && (
+                          <span
+                            className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${
+                              overRevisionLimit
+                                ? "border-rose-200 bg-rose-50 text-rose-700"
+                                : "border-slate-200 bg-white text-[#525B6E]"
+                            }`}
+                          >
+                            Revs: {clientRevs}/{taskPolicy.includedRevisionRounds}
+                            {overRevisionLimit ? " (Extra Charge)" : ""}
+                          </span>
+                        )}
+                        {outOfScopeList.length > 0 && (
+                          <span className="rounded-full border border-[#E06D53]/40 bg-[#E06D53]/10 px-2 py-0.5 text-[10px] font-bold text-[#B5472F]">
+                            {outOfScopeList.length} Out-of-Scope
+                          </span>
+                        )}
+                        {t.noResponseAdvancedAt && (
+                          <span className="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-bold text-amber-800">
+                            Continuity Advanced
+                          </span>
+                        )}
+                      </div>
+
+                      <h3 className="text-base font-bold text-[#1E2433]">
+                        {t.title}
+                      </h3>
+
+                      <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-[#525B6E]">
+                        <span>
+                          <strong className="text-[#1E2433]">Publish:</strong>{" "}
+                          {t.publishDate || t.scheduleDate}
+                        </span>
+                        {t.productionDeadline && (
+                          <span>
+                            <strong className="text-[#1E2433]">Deadline:</strong>{" "}
+                            {t.productionDeadline}
+                          </span>
+                        )}
+                        {t.executionDate && (
+                          <span>
+                            <strong className="text-[#1E2433]">Exec:</strong>{" "}
+                            {t.executionDate}
+                          </span>
+                        )}
+                        {t.approvedAt && (
+                          <span>
+                            <strong className="text-[#1E2433]">Approved:</strong>{" "}
+                            {t.approvedAt.slice(0, 10)}
+                          </span>
+                        )}
+                        <span>
+                          <strong className="text-[#1E2433]">Assignee:</strong>{" "}
+                          {t.assignedUsername || "Unassigned"}
+                        </span>
+                        {(t.platform || t.contentType) && (
+                          <span>
+                            {[t.platform, t.contentType]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold ${
+                          COLOR_BADGE[t.calendarColorState]
+                        }`}
+                      >
+                        {t.executionStatus.replaceAll("_", " ")}
+                      </span>
+                      <span
+                        className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold ${foMeta.style}`}
+                      >
+                        {foMeta.label}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedTaskId(isExpanded ? null : t.id)
+                        }
+                        className="rounded-full border border-slate-200 bg-white px-3 py-1 text-xs font-semibold text-[#4C499E] hover:border-[#4C499E]"
+                      >
+                        {isExpanded ? "Hide Details" : "Lifecycle & Final Out"}
+                      </button>
+                      {isAdmin &&
+                        (confirmDeleteTaskId === t.id ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleDeleteTask(t.id)}
+                              className="rounded-full bg-rose-600 px-3 py-1 text-xs font-bold text-white transition hover:bg-rose-700 disabled:opacity-50"
+                            >
+                              Confirm Delete
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => setConfirmDeleteTaskId(null)}
+                              className="rounded-full border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold text-[#525B6E] transition hover:bg-slate-100 disabled:opacity-50"
+                            >
+                              Cancel
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => setConfirmDeleteTaskId(t.id)}
+                            className="rounded-full border border-rose-200 bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-700 transition hover:bg-rose-100 disabled:opacity-50"
+                          >
+                            Delete
+                          </button>
+                        ))}
+                    </div>
+                  </div>
+
+                  {subItems.length > 0 && (
+                    <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-slate-200/70 pt-3">
+                      <span className="mr-1 text-[11px] font-bold uppercase tracking-wider text-[#64748B]">
+                        Prep Checklist:
+                      </span>
+                      {subItems.map((item) => (
+                        <button
+                          key={item.key}
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleToggleSubActivity(t.id, item)}
+                          className={`rounded-full border px-2.5 py-1 text-xs font-medium transition ${
+                            item.done
+                              ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                              : "border-slate-200 bg-white text-[#525B6E] hover:border-[#4C499E]"
+                          }`}
+                        >
+                          {item.done ? "✓ " : "○ "}
+                          {item.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {isExpanded && (
+                    <div className="mt-4 space-y-4 rounded-xl border border-slate-200 bg-white p-4">
+                      {t.description && (
+                        <p className="text-xs text-[#525B6E]">{t.description}</p>
+                      )}
+
+                      {isAdmin && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-semibold text-[#525B6E]">
+                              Execution Status:
+                            </span>
+                            <select
+                              aria-label={`Status for ${t.title}`}
+                              value={t.executionStatus}
+                              disabled={busy}
+                              onChange={(e) => {
+                                const nextExec = e.target
+                                  .value as TaskRow["executionStatus"];
+                                const nextColor: TaskRow["calendarColorState"] =
+                                  nextExec === "COMPLETE"
+                                    ? "COMPLETE"
+                                    : nextExec === "HAVENT_INITIATED"
+                                    ? "HAVENT_INITIATED"
+                                    : "PENDING";
+                                handleStatusUpdate(t.id, nextExec, nextColor);
+                              }}
+                              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-[#1E2433] outline-none focus:border-[#4C499E]"
+                            >
+                              <option value="HAVENT_INITIATED">HAVENT_INITIATED</option>
+                              <option value="PENDING">PENDING</option>
+                              <option value="IN_REVIEW">IN_REVIEW</option>
+                              <option value="COMPLETE">COMPLETE</option>
+                            </select>
+                          </div>
+
+                          {confirmDeleteTaskId === t.id ? (
+                            <div className="inline-flex items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => handleDeleteTask(t.id)}
+                                className="rounded-full bg-rose-600 px-3 py-1 text-xs font-bold text-white transition hover:bg-rose-700 disabled:opacity-50"
+                              >
+                                Confirm Delete
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => setConfirmDeleteTaskId(null)}
+                                className="rounded-full border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold text-[#525B6E] transition hover:bg-slate-100 disabled:opacity-50"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => setConfirmDeleteTaskId(t.id)}
+                              className="rounded-full border border-rose-200 bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-700 transition hover:bg-rose-100 disabled:opacity-50"
+                            >
+                              Delete Task
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Final Out Submission (Staff & Admin) */}
+                      <div className="grid gap-4 md:grid-cols-2">
+                        <div className="space-y-2 rounded-xl border border-slate-200 bg-[#F8F9FC] p-3.5">
+                          <p className="text-xs font-bold text-[#1E2433]">
+                            Submit / Resubmit Final Out (Stage 7)
+                          </p>
+                          <input
+                            type="url"
+                            value={
+                              finalOutAssetDraft[t.id] ??
+                              t.finalOutAssetUrl ??
+                              ""
+                            }
+                            onChange={(e) =>
+                              setFinalOutAssetDraft((prev) => ({
+                                ...prev,
+                                [t.id]: e.target.value,
+                              }))
+                            }
+                            placeholder="Final deliverable URL (Drive, Frame.io, etc.)"
+                            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 outline-none focus:border-[#4C499E]"
+                          />
+                          <input
+                            type="text"
+                            value={finalOutRemarkDraft[t.id] ?? ""}
+                            onChange={(e) =>
+                              setFinalOutRemarkDraft((prev) => ({
+                                ...prev,
+                                [t.id]: e.target.value,
+                              }))
+                            }
+                            placeholder="Submission notes or revision summary..."
+                            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 outline-none focus:border-[#4C499E]"
+                          />
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleSubmitFinalOut(t)}
+                            className="rounded-full bg-[#4C499E] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#3F3C87] disabled:opacity-50"
+                          >
+                            Submit Final Out for Admin Approval
+                          </button>
+                        </div>
+
+                        {isAdmin && (
+                          <div className="space-y-2 rounded-xl border border-[#4C499E]/20 bg-[#EEF2FF]/50 p-3.5">
+                            <div className="flex flex-wrap items-center justify-between gap-1">
+                              <p className="text-xs font-bold text-[#4C499E]">
+                                Admin Final Out Gate (Unlocks Client Approval)
+                              </p>
+                              <span className="text-[11px] font-semibold text-[#525B6E]">
+                                Revs: {clientRevs}/{taskPolicy.includedRevisionRounds}
+                              </span>
+                            </div>
+                            {foStatus === "PENDING_CLIENT_APPROVAL" && (
+                              <div className="rounded-lg border border-amber-200 bg-amber-50/80 px-2.5 py-1.5 text-[11px] text-amber-900">
+                                <span>
+                                  1-Day Window:{" "}
+                                  <strong>
+                                    {t.approvalDueAt
+                                      ? t.approvalDueAt.slice(0, 16).replace("T", " ")
+                                      : "24h active"}
+                                  </strong>
+                                  {isWindowElapsed ? " (Elapsed)" : ""}
+                                </span>{" "}
+                                · Follow-ups: <strong>{t.followUpCount ?? 0}</strong>
+                              </div>
+                            )}
+                            <input
+                              type="text"
+                              value={adminReviewRemarkDraft[t.id] ?? ""}
+                              onChange={(e) =>
+                                setAdminReviewRemarkDraft((prev) => ({
+                                  ...prev,
+                                  [t.id]: e.target.value,
+                                }))
+                              }
+                              placeholder="Approval note, follow-up log, or revision feedback..."
+                              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 outline-none focus:border-[#4C499E]"
+                            />
+                            <div className="flex flex-wrap gap-2">
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() =>
+                                  handleAdminFinalOutDecision(t.id, "APPROVED")
+                                }
+                                className="rounded-full bg-[#4C499E] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#3F3C87] disabled:opacity-50"
+                              >
+                                Approve for Client
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() =>
+                                  handleAdminFinalOutDecision(
+                                    t.id,
+                                    "CHANGES_REQUESTED"
+                                  )
+                                }
+                                className="rounded-full border border-rose-200 bg-rose-50 px-4 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+                              >
+                                Request Revisions
+                              </button>
+                              {foStatus === "PENDING_CLIENT_APPROVAL" && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      handleAdminFinalOutDecision(
+                                        t.id,
+                                        "LOG_FOLLOW_UP"
+                                      )
+                                    }
+                                    className="rounded-full border border-amber-300 bg-white px-3 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-50 disabled:opacity-50"
+                                  >
+                                    Log Follow-up
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={
+                                      busy ||
+                                      ((t.followUpCount ?? 0) === 0 &&
+                                        !isWindowElapsed)
+                                    }
+                                    title="Available after logging follow-up or once the 1-day approval window elapses"
+                                    onClick={() =>
+                                      handleAdminFinalOutDecision(
+                                        t.id,
+                                        "ADVANCE_NO_RESPONSE"
+                                      )
+                                    }
+                                    className="rounded-full bg-[#FACC15] px-3.5 py-1.5 text-xs font-bold text-[#1E293B] hover:bg-[#EAB308] disabled:opacity-50"
+                                  >
+                                    Advance (No Response)
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Policy Scope & Extra-Charge Tracking (Non-blocking) */}
+                      <div className="space-y-2 rounded-xl border border-slate-200 bg-[#F8F9FC] p-3.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p className="text-xs font-bold text-[#1E2433]">
+                            Production Scope &amp; Extra-Charge Flags
+                          </p>
+                          <span className="text-[11px] text-[#64748B]">
+                            Package baseline: {taskPolicy.shootDaysPerMonth} shoot day ·{" "}
+                            {taskPolicy.includedReels} reels +{" "}
+                            {taskPolicy.includedPosters} posters · ≤
+                            {taskPolicy.locationRadiusKm} km (Content Month fixed)
+                          </span>
+                        </div>
+                        {isAdmin ? (
+                          <>
+                            <div className="flex flex-wrap gap-1.5">
+                              {OUT_OF_SCOPE_OPTIONS.map((opt) => {
+                                const active = outOfScopeList.some(
+                                  (f) => f.code === opt.code
+                                );
+                                return (
+                                  <button
+                                    key={opt.code}
+                                    type="button"
+                                    disabled={busy}
+                                    title={opt.description}
+                                    onClick={() =>
+                                      handleToggleOutOfScopeFlag(
+                                        t,
+                                        opt.code,
+                                        opt.label
+                                      )
+                                    }
+                                    className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition ${
+                                      active
+                                        ? "border-[#E06D53] bg-[#E06D53] text-white"
+                                        : "border-slate-200 bg-white text-[#525B6E] hover:border-[#4C499E]"
+                                    }`}
+                                  >
+                                    {active ? "✓ " : "+ "}
+                                    {opt.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            <div className="flex flex-wrap gap-2 pt-1">
+                              <input
+                                type="text"
+                                value={
+                                  extraScopeNoteDraft[t.id] ??
+                                  t.extraScopeNotes ??
+                                  ""
+                                }
+                                onChange={(e) =>
+                                  setExtraScopeNoteDraft((prev) => ({
+                                    ...prev,
+                                    [t.id]: e.target.value,
+                                  }))
+                                }
+                                placeholder="Extra-scope details (e.g., extra location distance, talent cost, > 2 rev rounds)..."
+                                className="flex-1 min-w-[220px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 outline-none focus:border-[#4C499E]"
+                              />
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => handleSaveExtraScopeNotes(t)}
+                                className="rounded-full border border-[#4C499E] bg-white px-3.5 py-1.5 text-xs font-semibold text-[#4C499E] hover:bg-[#EEF2FF] disabled:opacity-50"
+                              >
+                                Save Notes
+                              </button>
+                            </div>
+                          </>
+                        ) : (
+                          outOfScopeList.length > 0 && (
+                            <p className="text-xs text-[#525B6E]">
+                              Flagged:{" "}
+                              {outOfScopeList.map((f) => f.label).join(", ")}
+                              {t.extraScopeNotes ? ` — ${t.extraScopeNotes}` : ""}
+                            </p>
+                          )
+                        )}
+                      </div>
+
+                      {history.length > 0 && (
+                        <div className="space-y-2">
+                          <p className="text-xs font-bold uppercase tracking-wider text-[#64748B]">
+                            Approval &amp; Revision History
+                          </p>
+                          <div className="space-y-1.5">
+                            {history.map((h) => (
+                              <div
+                                key={h.id}
+                                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-100 bg-[#F8F9FC] px-3 py-2 text-xs"
+                              >
+                                <div>
+                                  <span className="font-bold text-[#1E2433]">
+                                    Round {h.roundNumber} · {h.action.replaceAll("_", " ")}
+                                  </span>{" "}
+                                  <span className="text-[#64748B]">
+                                    by {h.actorUsername} ({h.actorRole})
+                                  </span>
+                                  {h.remarks && (
+                                    <p className="text-[#525B6E]">{h.remarks}</p>
+                                  )}
+                                </div>
+                                {h.assetUrl && (
+                                  <a
+                                    href={h.assetUrl}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="font-semibold text-[#4C499E] hover:underline"
+                                  >
+                                    Asset ↗
+                                  </a>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

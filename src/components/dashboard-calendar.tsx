@@ -1,0 +1,830 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import {
+  buildCrossMonthCycleDates,
+  formatContentCycleRange,
+  formatShortDateLabel,
+  getOperationalTrackMeta,
+  getUtcDayOfWeek,
+  getWeek3HandoverWindow,
+  getWeekdayNameUtc,
+} from "@/lib/content-rollout";
+
+export interface DashboardCalendarClient {
+  id: number;
+  name: string;
+  timelineLabel: string;
+  startDate: string | null;
+  endDate: string | null;
+  clientGroup?: string | null;
+}
+
+export interface DashboardCalendarTask {
+  id: number;
+  clientId: number;
+  clientName: string;
+  assignedUsername: string | null;
+  title: string;
+  weekNumber: number | null;
+  platform: string | null;
+  contentType: string | null;
+  stageKey?: string | null;
+  operationalTrack?: string | null;
+  cadenceSlot?: string | null;
+  isPieceWork?: boolean;
+  finalOutStatus?: string | null;
+  scheduleDate: string; // YYYY-MM-DD
+  productionDeadline?: string | null;
+  executionDate?: string | null;
+  publishDate?: string | null;
+  approvedAt?: string | null;
+  calendarColorState: string;
+  executionStatus: string;
+}
+
+interface DashboardCalendarProps {
+  tasks: DashboardCalendarTask[];
+  clients?: DashboardCalendarClient[];
+  isAdmin?: boolean;
+}
+
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+function toDateKey(year: number, monthIndex: number, day: number): string {
+  const m = String(monthIndex + 1).padStart(2, "0");
+  const d = String(day).padStart(2, "0");
+  return `${year}-${m}-${d}`;
+}
+
+function getTodayKey(): string {
+  const now = new Date();
+  return toDateKey(now.getFullYear(), now.getMonth(), now.getDate());
+}
+
+function normalizeTaskDate(raw: unknown): string {
+  if (typeof raw === "string") return raw.slice(0, 10);
+  if (raw instanceof Date) return raw.toISOString().slice(0, 10);
+  return String(raw ?? "").slice(0, 10);
+}
+
+function resolveInitialFocusDate(tasks: DashboardCalendarTask[]): Date {
+  const todayKey = getTodayKey();
+  const match = tasks.find((t) => t.scheduleDate >= todayKey) ?? tasks[0];
+  if (match?.scheduleDate) {
+    const [y, m, d] = match.scheduleDate.split("-").map(Number);
+    if (y && m && d) {
+      return new Date(y, m - 1, d);
+    }
+  }
+  return new Date();
+}
+
+function getTodaySopSummary(): string {
+  const day = new Date().getDay();
+  switch (day) {
+    case 1:
+    case 2:
+      return "Mon–Tue SOP: Permanent client shoots & immediate same-day editing initialization.";
+    case 3:
+      return "Wednesday SOP: Initiate upcoming week's content plan & strategy alongside pre-production.";
+    case 4:
+      return "Thursday SOP: Pre-production & scripts for Friday piece work + Primary client video edits confirmed (EOD).";
+    case 5:
+      return "Friday SOP: Execute Friday piece work shoots; use remaining bandwidth for next week's content prep.";
+    case 6:
+      return "Saturday (EOD) SOP: Complete piece work edits, lock next week's pre-prod, & compile client performance metrics.";
+    default:
+      return "Sunday: Rollout publishing & prep review for Monday retainer shoots.";
+  }
+}
+
+export function DashboardCalendar({
+  tasks,
+  clients = [],
+  isAdmin = false,
+}: DashboardCalendarProps) {
+  const router = useRouter();
+  const [prevTasksProp, setPrevTasksProp] = useState(tasks);
+  const [liveTasks, setLiveTasks] = useState<DashboardCalendarTask[]>(tasks);
+  const [refreshing, setRefreshing] = useState(false);
+  const [deletingTaskId, setDeletingTaskId] = useState<number | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  const cycleClients = useMemo(
+    () => clients.filter((c) => Boolean(c.startDate && c.endDate)),
+    [clients]
+  );
+  const [viewMode, setViewMode] = useState<"month" | "cycle">("month");
+  const [selectedCycleClientId, setSelectedCycleClientId] = useState<number>(
+    cycleClients[0]?.id ?? 0
+  );
+  const effectiveCycleClient = useMemo(
+    () =>
+      cycleClients.find((c) => c.id === selectedCycleClientId) ??
+      cycleClients[0] ??
+      null,
+    [cycleClients, selectedCycleClientId]
+  );
+
+  if (prevTasksProp !== tasks) {
+    setPrevTasksProp(tasks);
+    setLiveTasks(tasks);
+  }
+
+  const [initialFocus] = useState<Date>(() => resolveInitialFocusDate(tasks));
+  const [viewYear, setViewYear] = useState<number>(initialFocus.getFullYear());
+  const [viewMonth, setViewMonth] = useState<number>(initialFocus.getMonth());
+  const [selectedDateKey, setSelectedDateKey] = useState<string>(
+    toDateKey(
+      initialFocus.getFullYear(),
+      initialFocus.getMonth(),
+      initialFocus.getDate()
+    )
+  );
+
+  const fetchLatestTasks = useCallback(async () => {
+    const res = await fetch("/api/tasks", { cache: "no-store" });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (Array.isArray(data.tasks)) {
+      setLiveTasks(
+        data.tasks.map((t: DashboardCalendarTask) => ({
+          ...t,
+          scheduleDate: normalizeTaskDate(t.scheduleDate),
+        }))
+      );
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const sync = async () => {
+      try {
+        const res = await fetch("/api/tasks", { cache: "no-store" });
+        if (!active || !res.ok) return;
+        const data = await res.json();
+        if (active && Array.isArray(data.tasks)) {
+          setLiveTasks(
+            data.tasks.map((t: DashboardCalendarTask) => ({
+              ...t,
+              scheduleDate: normalizeTaskDate(t.scheduleDate),
+            }))
+          );
+        }
+      } catch {
+        // Keep existing list if offline/transient error
+      }
+    };
+
+    void sync();
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === "visible") {
+        void sync();
+      }
+    };
+
+    window.addEventListener("focus", handleVisibilityOrFocus);
+    document.addEventListener("visibilitychange", handleVisibilityOrFocus);
+    return () => {
+      active = false;
+      window.removeEventListener("focus", handleVisibilityOrFocus);
+      document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
+    };
+  }, []);
+
+  async function handleManualRefresh() {
+    setRefreshing(true);
+    try {
+      await fetchLatestTasks();
+      router.refresh();
+    } catch {
+      // Keep existing list if offline/transient error
+    } finally {
+      setRefreshing(false);
+    }
+  }
+
+  async function handleDeleteScheduledTask(taskId: number) {
+    if (!isAdmin) return;
+    setDeletingTaskId(taskId);
+    setDeleteError(null);
+    try {
+      const res = await fetch(`/api/tasks/${taskId}`, { method: "DELETE" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setDeleteError(data.error || "Failed to delete scheduled task.");
+        return;
+      }
+      setLiveTasks((prev) => prev.filter((t) => t.id !== taskId));
+      setConfirmDeleteId(null);
+      router.refresh();
+    } catch {
+      setDeleteError("Network error while deleting task.");
+    } finally {
+      setDeletingTaskId(null);
+    }
+  }
+
+  const tasksByDate = useMemo(() => {
+    const map = new Map<string, DashboardCalendarTask[]>();
+    const filteredForCycle =
+      viewMode === "cycle" && effectiveCycleClient
+        ? liveTasks.filter((t) => t.clientId === effectiveCycleClient.id)
+        : liveTasks;
+    for (const task of filteredForCycle) {
+      const key = (task.publishDate || task.scheduleDate)?.slice(0, 10);
+      if (!key) continue;
+      const list = map.get(key) ?? [];
+      list.push(task);
+      map.set(key, list);
+    }
+    return map;
+  }, [liveTasks, viewMode, effectiveCycleClient]);
+
+  const cycleWeeks = useMemo(() => {
+    if (
+      viewMode !== "cycle" ||
+      !effectiveCycleClient?.startDate ||
+      !effectiveCycleClient?.endDate
+    ) {
+      return [];
+    }
+    const allDates = buildCrossMonthCycleDates(
+      effectiveCycleClient.startDate,
+      effectiveCycleClient.endDate
+    );
+    const weeks: Array<{
+      weekNumber: number;
+      days: Array<{
+        dateKey: string;
+        shortLabel: string;
+        weekday: string;
+        isFriday: boolean;
+        dayTasks: DashboardCalendarTask[];
+      }>;
+    }> = [];
+    for (let i = 0; i < allDates.length; i += 7) {
+      const chunk = allDates.slice(i, i + 7);
+      weeks.push({
+        weekNumber: Math.floor(i / 7) + 1,
+        days: chunk.map((dateKey) => ({
+          dateKey,
+          shortLabel: formatShortDateLabel(dateKey),
+          weekday: getWeekdayNameUtc(dateKey),
+          isFriday: getUtcDayOfWeek(dateKey) === 5,
+          dayTasks: tasksByDate.get(dateKey) ?? [],
+        })),
+      });
+    }
+    return weeks;
+  }, [viewMode, effectiveCycleClient, tasksByDate]);
+
+  const week3Window = useMemo(
+    () =>
+      effectiveCycleClient?.startDate
+        ? getWeek3HandoverWindow(effectiveCycleClient.startDate)
+        : null,
+    [effectiveCycleClient]
+  );
+
+  const clientsInWeek3Today = useMemo(() => {
+    const today = getTodayKey();
+    return cycleClients.filter((c) => {
+      const w3 = getWeek3HandoverWindow(c.startDate);
+      return w3 ? today >= w3.startDate && today <= w3.endDate : false;
+    });
+  }, [cycleClients]);
+
+  const calendarCells = useMemo(() => {
+    const firstDayOfMonth = new Date(viewYear, viewMonth, 1).getDay();
+    const daysInMonth = new Date(viewYear, viewMonth + 1, 0).getDate();
+    const cells: Array<{
+      day: number | null;
+      dateKey: string | null;
+      dayTasks: DashboardCalendarTask[];
+    }> = [];
+
+    for (let i = 0; i < firstDayOfMonth; i++) {
+      cells.push({ day: null, dateKey: null, dayTasks: [] });
+    }
+
+    for (let day = 1; day <= daysInMonth; day++) {
+      const dateKey = toDateKey(viewYear, viewMonth, day);
+      cells.push({
+        day,
+        dateKey,
+        dayTasks: tasksByDate.get(dateKey) ?? [],
+      });
+    }
+
+    return cells;
+  }, [viewYear, viewMonth, tasksByDate]);
+
+  const selectedTasks = tasksByDate.get(selectedDateKey) ?? [];
+  const todayKey = getTodayKey();
+
+  const monthLabel = new Date(viewYear, viewMonth, 1).toLocaleDateString(
+    "en-US",
+    { month: "long", year: "numeric" }
+  );
+
+  function goToPrevMonth() {
+    if (viewMonth === 0) {
+      setViewYear((y) => y - 1);
+      setViewMonth(11);
+    } else {
+      setViewMonth((m) => m - 1);
+    }
+  }
+
+  function goToNextMonth() {
+    if (viewMonth === 11) {
+      setViewYear((y) => y + 1);
+      setViewMonth(0);
+    } else {
+      setViewMonth((m) => m + 1);
+    }
+  }
+
+  function jumpToToday() {
+    const now = new Date();
+    setViewYear(now.getFullYear());
+    setViewMonth(now.getMonth());
+    setSelectedDateKey(toDateKey(now.getFullYear(), now.getMonth(), now.getDate()));
+  }
+
+  return (
+    <section className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-[0_4px_20px_rgba(15,23,42,0.05)]">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-4">
+        <div>
+          <p className="text-xs font-bold uppercase tracking-wider text-[#4C499E]">
+            Schedule Overview
+          </p>
+          <h2 className="mt-1 text-lg font-bold tracking-tight text-[#1E2433]">
+            {viewMode === "cycle" && effectiveCycleClient
+              ? `${effectiveCycleClient.name} · ${formatContentCycleRange(
+                  effectiveCycleClient.startDate,
+                  effectiveCycleClient.endDate,
+                  effectiveCycleClient.timelineLabel
+                )}`
+              : monthLabel}
+          </h2>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {cycleClients.length > 0 && (
+            <div className="inline-flex rounded-full border border-slate-200 bg-[#F8F9FC] p-0.5">
+              <button
+                type="button"
+                onClick={() => setViewMode("month")}
+                className={`rounded-full px-3 py-1 text-xs font-semibold transition ${
+                  viewMode === "month"
+                    ? "bg-[#4C499E] text-white"
+                    : "text-[#525B6E] hover:text-[#4C499E]"
+                }`}
+              >
+                Calendar Month
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setViewMode("cycle");
+                  if (effectiveCycleClient?.startDate) {
+                    setSelectedDateKey(effectiveCycleClient.startDate);
+                  }
+                }}
+                className={`rounded-full px-3 py-1 text-xs font-semibold transition ${
+                  viewMode === "cycle"
+                    ? "bg-[#4C499E] text-white"
+                    : "text-[#525B6E] hover:text-[#4C499E]"
+                }`}
+              >
+                Content Cycle
+              </button>
+            </div>
+          )}
+          {viewMode === "cycle" && cycleClients.length > 0 && (
+            <select
+              aria-label="Select client content cycle"
+              value={effectiveCycleClient?.id ?? ""}
+              onChange={(e) => {
+                const nextId = Number(e.target.value);
+                setSelectedCycleClientId(nextId);
+                const nextClient = cycleClients.find((c) => c.id === nextId);
+                if (nextClient?.startDate) {
+                  setSelectedDateKey(nextClient.startDate);
+                }
+              }}
+              className="rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-[#1E2433] outline-none focus:border-[#4C499E]"
+            >
+              {cycleClients.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name} ({formatContentCycleRange(c.startDate, c.endDate, c.timelineLabel)})
+                </option>
+              ))}
+            </select>
+          )}
+          <button
+            type="button"
+            onClick={handleManualRefresh}
+            disabled={refreshing}
+            className="rounded-full border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-semibold text-[#525B6E] transition hover:border-[#4C499E] hover:bg-slate-50 hover:text-[#4C499E] disabled:opacity-50"
+          >
+            {refreshing ? "Refreshing..." : "Refresh"}
+          </button>
+          {viewMode === "month" && (
+            <>
+              <button
+                type="button"
+                onClick={jumpToToday}
+                className="rounded-full border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-semibold text-[#525B6E] transition hover:border-[#4C499E] hover:bg-slate-50 hover:text-[#4C499E]"
+              >
+                Today
+              </button>
+              <button
+                type="button"
+                onClick={goToPrevMonth}
+                aria-label="Previous month"
+                className="rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-[#525B6E] transition hover:border-[#4C499E] hover:bg-slate-50 hover:text-[#4C499E]"
+              >
+                ←
+              </button>
+              <button
+                type="button"
+                onClick={goToNextMonth}
+                aria-label="Next month"
+                className="rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-[#525B6E] transition hover:border-[#4C499E] hover:bg-slate-50 hover:text-[#4C499E]"
+              >
+                →
+              </button>
+            </>
+          )}
+          <Link
+            href="/tasks"
+            className="ml-1 rounded-full bg-[#4C499E] px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-[#3F3C87]"
+          >
+            Full Board →
+          </Link>
+        </div>
+      </div>
+
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#4C499E]/15 bg-[#EEF2FF]/60 px-3.5 py-2 text-xs text-[#1E2433]">
+        <span>
+          <strong className="text-[#4C499E]">Weekly Rhythm:</strong>{" "}
+          {getTodaySopSummary()}
+        </span>
+        {clientsInWeek3Today.length > 0 && (
+          <span className="rounded-full bg-[#FACC15] px-2.5 py-0.5 text-[11px] font-bold text-[#1E293B]">
+            Week 3 Handover Due:{" "}
+            {clientsInWeek3Today.map((c) => c.name).join(", ")}
+          </span>
+        )}
+      </div>
+
+      <div className="mt-5 grid gap-6 lg:grid-cols-3">
+        {/* Calendar View: Month Grid OR Cross-Month Content Cycle */}
+        <div className="lg:col-span-2">
+          {viewMode === "cycle" && effectiveCycleClient ? (
+            <div className="space-y-3">
+              {week3Window && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#D8BE18]/50 bg-[#D8BE18]/10 px-3.5 py-2 text-xs text-[#7A6600]">
+                  <span>
+                    <strong>Cross-Month Content Month:</strong>{" "}
+                    {formatShortDateLabel(effectiveCycleClient.startDate)} –{" "}
+                    {formatShortDateLabel(effectiveCycleClient.endDate)}
+                  </span>
+                  <span>
+                    <strong>Week 3 Analytics &amp; Monthly Plan Handover:</strong>{" "}
+                    {formatShortDateLabel(week3Window.startDate)} –{" "}
+                    {formatShortDateLabel(week3Window.endDate)}
+                  </span>
+                </div>
+              )}
+
+              {cycleWeeks.map((wk) => (
+                <div
+                  key={wk.weekNumber}
+                  className={`rounded-xl border p-3 ${
+                    wk.weekNumber === 3
+                      ? "border-[#D8BE18] bg-[#D8BE18]/8"
+                      : "border-slate-200 bg-[#F8F9FC]/60"
+                  }`}
+                >
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold uppercase tracking-wider text-[#4C499E]">
+                      Content Week {wk.weekNumber}
+                      {wk.weekNumber === 3 && (
+                        <span className="ml-2 rounded-full bg-[#FACC15] px-2 py-0.5 text-[10px] font-bold text-[#1E293B]">
+                          Week 3: Monthly Report &amp; Plan Handover
+                        </span>
+                      )}
+                    </span>
+                    <span className="text-[11px] text-[#64748B]">
+                      {wk.days[0]?.shortLabel} –{" "}
+                      {wk.days[wk.days.length - 1]?.shortLabel}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 md:grid-cols-7">
+                    {wk.days.map((dayCell) => {
+                      const isSelected = dayCell.dateKey === selectedDateKey;
+                      const isToday = dayCell.dateKey === todayKey;
+                      return (
+                        <button
+                          key={dayCell.dateKey}
+                          type="button"
+                          onClick={() => setSelectedDateKey(dayCell.dateKey)}
+                          className={`flex min-h-[84px] flex-col justify-between rounded-xl border p-2 text-left transition ${
+                            isSelected
+                              ? "border-[#4C499E] bg-[#EEF2FF] shadow-xs"
+                              : isToday
+                                ? "border-[#4C499E]/50 bg-white ring-1 ring-[#4C499E]/30"
+                                : dayCell.isFriday
+                                  ? "border-amber-200 bg-amber-50/50 hover:border-[#4C499E]/40"
+                                  : "border-slate-200 bg-white hover:border-[#4C499E]/40"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <div>
+                              <span className="block text-[10px] font-semibold uppercase text-[#64748B]">
+                                {dayCell.weekday}
+                              </span>
+                              <span className="text-xs font-bold text-[#1E2433]">
+                                {dayCell.shortLabel}
+                              </span>
+                            </div>
+                            {dayCell.dayTasks.length > 0 && (
+                              <span className="rounded-full bg-[#F2B705]/20 px-1.5 py-0.5 text-[10px] font-bold text-[#9A6B00]">
+                                {dayCell.dayTasks.length}
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-1 space-y-0.5 overflow-hidden">
+                            {dayCell.dayTasks.slice(0, 2).map((task) => (
+                              <div
+                                key={task.id}
+                                className="truncate rounded-md bg-[#F8F9FC] px-1 py-0.5 text-[10px] font-medium text-[#525B6E]"
+                              >
+                                {task.title}
+                              </div>
+                            ))}
+                            {dayCell.isFriday && dayCell.dayTasks.length === 0 && (
+                              <span className="block text-[9px] font-semibold text-amber-700">
+                                Piece Work Slot
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <>
+              <div className="grid grid-cols-7 gap-1.5 text-center text-xs font-semibold uppercase tracking-wider text-[#64748B]">
+                {WEEKDAYS.map((dayName) => (
+                  <div key={dayName} className="py-1.5">
+                    {dayName}
+                  </div>
+                ))}
+              </div>
+
+              <div className="mt-1.5 grid grid-cols-7 gap-1.5">
+            {calendarCells.map((cell, idx) => {
+              if (!cell.day || !cell.dateKey) {
+                return (
+                  <div
+                    key={`empty-${idx}`}
+                    className="h-22 rounded-xl border border-transparent bg-[#F8F9FC]/60"
+                  />
+                );
+              }
+
+              const isSelected = cell.dateKey === selectedDateKey;
+              const isToday = cell.dateKey === todayKey;
+              const hasTasks = cell.dayTasks.length > 0;
+
+              return (
+                <button
+                  key={cell.dateKey}
+                  type="button"
+                  onClick={() => setSelectedDateKey(cell.dateKey!)}
+                  className={`flex h-22 flex-col justify-between rounded-xl border p-2 text-left transition ${
+                    isSelected
+                      ? "border-[#4C499E] bg-[#EEF2FF] shadow-xs"
+                      : isToday
+                        ? "border-[#4C499E]/50 bg-white ring-1 ring-[#4C499E]/30 hover:bg-[#F8F9FC]"
+                        : "border-slate-200 bg-white hover:border-[#4C499E]/40 hover:bg-[#F8F9FC]"
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span
+                      className={`inline-flex h-5 min-w-5 items-center justify-center rounded-full px-1 text-xs font-bold ${
+                        isToday
+                          ? "bg-[#4C499E] text-white"
+                          : isSelected
+                            ? "text-[#4C499E]"
+                            : "text-[#1E2433]"
+                      }`}
+                    >
+                      {cell.day}
+                    </span>
+                    {hasTasks && (
+                      <span className="rounded-full bg-[#F2B705]/20 px-1.5 py-0.5 text-[10px] font-bold text-[#9A6B00]">
+                        {cell.dayTasks.length}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="space-y-0.5 overflow-hidden">
+                    {cell.dayTasks.slice(0, 2).map((task) => (
+                      <div
+                        key={task.id}
+                        className={`truncate rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+                          isSelected
+                            ? "bg-white/90 text-[#4C499E]"
+                            : "bg-[#F8F9FC] text-[#525B6E]"
+                        }`}
+                      >
+                        {task.title}
+                      </div>
+                    ))}
+                    {cell.dayTasks.length > 2 && (
+                      <div className="text-[10px] font-semibold text-[#4C499E]">
+                        +{cell.dayTasks.length - 2} more
+                      </div>
+                    )}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+            </>
+          )}
+        </div>
+
+        {/* Selected Date Agenda */}
+        <div className="rounded-2xl border border-slate-200 bg-[#F8F9FC] p-4">
+          <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+            <div>
+              <p className="text-[11px] font-bold uppercase tracking-wider text-[#64748B]">
+                Selected Date
+              </p>
+              <h3 className="text-sm font-bold text-[#1E2433]">
+                {selectedDateKey}
+              </h3>
+            </div>
+            <span className="rounded-full border border-slate-200 bg-white px-2.5 py-0.5 text-xs font-semibold text-[#4C499E]">
+              {selectedTasks.length}{" "}
+              {selectedTasks.length === 1 ? "task" : "tasks"}
+            </span>
+          </div>
+
+          <div className="mt-3 space-y-2.5">
+            {deleteError && (
+              <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700">
+                {deleteError}
+              </div>
+            )}
+            {selectedTasks.length === 0 ? (
+              <p className="py-8 text-center text-xs text-[#64748B]">
+                No scheduled tasks on this date.
+              </p>
+            ) : (
+              selectedTasks.map((task) => (
+                <div
+                  key={task.id}
+                  className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-2xs"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <p className="text-sm font-semibold text-[#1E2433]">
+                      {task.title}
+                    </p>
+                    <span
+                      className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                        task.executionStatus === "COMPLETE"
+                          ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                          : task.executionStatus === "IN_REVIEW"
+                            ? "border-[#4C499E]/25 bg-[#EEF2FF] text-[#4C499E]"
+                            : task.executionStatus === "PENDING"
+                              ? "border-amber-200 bg-amber-50 text-amber-800"
+                              : "border-slate-200 bg-slate-100 text-slate-600"
+                      }`}
+                    >
+                      {task.executionStatus.replaceAll("_", " ")}
+                    </span>
+                  </div>
+
+                  <p className="mt-1 text-xs text-[#525B6E]">
+                    Client:{" "}
+                    <span className="font-semibold text-[#1E2433]">
+                      {task.clientName}
+                    </span>
+                    {task.platform ? ` · ${task.platform}` : ""}
+                    {task.contentType ? ` · ${task.contentType}` : ""}
+                  </p>
+
+                  {task.assignedUsername && (
+                    <p className="mt-1 text-[11px] font-medium text-[#64748B]">
+                      Assignee: {task.assignedUsername}
+                    </p>
+                  )}
+
+                  {(task.productionDeadline ||
+                    task.executionDate ||
+                    task.publishDate ||
+                    task.approvedAt) && (
+                    <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-[#525B6E]">
+                      {task.publishDate && (
+                        <span>Publish: {task.publishDate}</span>
+                      )}
+                      {task.productionDeadline && (
+                        <span>Deadline: {task.productionDeadline}</span>
+                      )}
+                      {task.executionDate && (
+                        <span>Shoot/Exec: {task.executionDate}</span>
+                      )}
+                      {task.approvedAt && (
+                        <span>Approved: {task.approvedAt.slice(0, 10)}</span>
+                      )}
+                    </div>
+                  )}
+
+                  {(task.stageKey ||
+                    task.operationalTrack ||
+                    task.isPieceWork ||
+                    (task.finalOutStatus && task.finalOutStatus !== "NOT_READY")) && (
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      {task.stageKey && (
+                        <span className="rounded-full bg-[#EEF2FF] px-2 py-0.5 text-[10px] font-semibold text-[#4C499E]">
+                          {task.stageKey.replaceAll("_", " ")}
+                        </span>
+                      )}
+                      {task.operationalTrack && (
+                        <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-semibold text-[#525B6E]">
+                          {getOperationalTrackMeta(task.operationalTrack)?.shortLabel ??
+                            task.operationalTrack}
+                        </span>
+                      )}
+                      {task.isPieceWork && (
+                        <span className="rounded-full border border-[#D8BE18] bg-[#D8BE18]/20 px-2 py-0.5 text-[10px] font-bold text-[#7A6600]">
+                          Friday Piece Work
+                        </span>
+                      )}
+                      {task.finalOutStatus && task.finalOutStatus !== "NOT_READY" && (
+                        <span className="rounded-full border border-slate-200 bg-[#F8F9FC] px-2 py-0.5 text-[10px] font-semibold text-[#525B6E]">
+                          Final Out: {task.finalOutStatus.replaceAll("_", " ")}
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {isAdmin && (
+                    <div className="mt-2.5 flex items-center justify-end gap-1.5 border-t border-slate-100 pt-2">
+                      {confirmDeleteId === task.id ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={deletingTaskId === task.id}
+                            onClick={() => handleDeleteScheduledTask(task.id)}
+                            className="rounded-full bg-rose-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-rose-700 disabled:opacity-50"
+                          >
+                            {deletingTaskId === task.id ? "Deleting..." : "Confirm Delete"}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={deletingTaskId === task.id}
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="rounded-full border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-[#525B6E] hover:bg-slate-100 disabled:opacity-50"
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={deletingTaskId === task.id}
+                          onClick={() => setConfirmDeleteId(task.id)}
+                          className="rounded-full border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+                        >
+                          Delete
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
