@@ -6,9 +6,11 @@ import {
   formatContentCycleRange,
   formatShortDateLabel,
   getClientGroupMeta,
+  getEmployeeRoleScopeMeta,
   getWeek3HandoverWindow,
   OPERATIONAL_TRACKS,
   SOP_WEEKLY_CADENCE,
+  type EmployeeRoleScope,
   type ReminderStage,
   type WaveType,
 } from "@/lib/content-rollout";
@@ -59,6 +61,10 @@ interface TaskOption {
   finalOutStatus?: string;
   finalOutAssetUrl?: string | null;
   stageKey?: string | null;
+  assignedUserId?: number | null;
+  requiredRole?: string | null;
+  prerequisiteTaskId?: number | null;
+  autoAssignmentNote?: string | null;
   approvalDueAt?: string | null;
   approvalDueDate?: string | null;
   followUpCount?: number;
@@ -113,7 +119,13 @@ interface OperationsPanelProps {
   initialHandovers: HandoverItem[];
   clients: ClientSummaryOption[];
   tasks: TaskOption[];
-  activeUsers: { id: number; username: string }[];
+  activeUsers: {
+    id: number;
+    username: string;
+    staffTrack?: string | null;
+    roleScopes?: EmployeeRoleScope[] | null;
+    weeklyCapacityHours?: number;
+  }[];
   isAdmin: boolean;
 }
 
@@ -151,6 +163,46 @@ export function OperationsPanel({
   const [todayYmd] = useState<string>(() =>
     new Date().toISOString().slice(0, 10)
   );
+  const [schedulerSnapshot, setSchedulerSnapshot] = useState<{
+    preview: {
+      assignments: Array<{
+        taskId: number;
+        clientName: string;
+        title: string;
+        requiredRole: string;
+        assignedUsername: string;
+        utilizationAfterPct: number;
+        weekStart: string;
+      }>;
+      conflicts: Array<{
+        taskId: number;
+        clientName: string;
+        title: string;
+        requiredRole: string;
+        reason: string;
+        recommendedAction: string;
+      }>;
+      staffUtilization: Array<{
+        userId: number;
+        username: string;
+        roleScopes: string[];
+        weeklyCapacityHours: number;
+        weekStart: string;
+        assignedHours: number;
+        utilizationPct: number;
+        taskCount: number;
+      }>;
+    };
+    conflictAndBlockedTasks: Array<{
+      taskId: number;
+      clientName: string;
+      title: string;
+      requiredRole: string;
+      exceptionStatus: string | null;
+      autoAssignmentNote: string | null;
+      assignedUserId: number | null;
+    }>;
+  } | null>(null);
   const [showSopGuide, setShowSopGuide] = useState(false);
   const [monthlyPlans, setMonthlyPlans] = useState<MonthlyPlanSummary[]>([]);
   const [planClientId, setPlanClientId] = useState<number>(clients[0]?.id ?? 0);
@@ -188,12 +240,15 @@ export function OperationsPanel({
     let active = true;
     const sync = async () => {
       try {
-        const [uRes, iRes, hRes, tRes, mpRes] = await Promise.all([
+        const [uRes, iRes, hRes, tRes, mpRes, schRes] = await Promise.all([
           fetch("/api/status-updates", { cache: "no-store" }),
           fetch("/api/issues", { cache: "no-store" }),
           fetch("/api/handovers", { cache: "no-store" }),
           fetch("/api/tasks", { cache: "no-store" }),
           fetch("/api/monthly-plans", { cache: "no-store" }),
+          isAdmin
+            ? fetch("/api/scheduler", { cache: "no-store" })
+            : Promise.resolve(null),
         ]);
         if (!active) return;
         if (uRes.ok) {
@@ -226,6 +281,12 @@ export function OperationsPanel({
             setMonthlyPlans(data.plans);
           }
         }
+        if (schRes && schRes.ok) {
+          const data = await schRes.json();
+          if (active && data.preview) {
+            setSchedulerSnapshot(data);
+          }
+        }
       } catch {
         // Keep current list on transient error
       }
@@ -246,7 +307,41 @@ export function OperationsPanel({
       window.removeEventListener("focus", handleVisibilityOrFocus);
       document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
     };
-  }, []);
+  }, [isAdmin]);
+
+  async function triggerOperationsScheduler(
+    action: "AUTO_ASSIGN_PENDING" | "SYNC_HANDOFFS"
+  ) {
+    if (!isAdmin) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await fetch("/api/scheduler", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "APPLY", action }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setNotice({ type: "error", text: data.error || "Scheduler action failed." });
+        return;
+      }
+      const snapRes = await fetch("/api/scheduler", { cache: "no-store" });
+      if (snapRes.ok) {
+        setSchedulerSnapshot(await snapRes.json());
+      }
+      setNotice({
+        type: "success",
+        text:
+          action === "SYNC_HANDOFFS"
+            ? `Synced downstream handoffs (${(data.handoffs ?? []).length} updates).`
+            : `Auto-scheduler applied ${(data.assignments ?? []).length} assignments (${(data.conflicts ?? []).length} conflicts escalated).`,
+      });
+      router.refresh();
+    } finally {
+      setBusy(false);
+    }
+  }
 
   // Status update form state
   const [suTaskId, setSuTaskId] = useState<number>(tasks[0]?.id ?? 0);
@@ -754,6 +849,108 @@ export function OperationsPanel({
           </p>
         </div>
       </section>
+
+      {isAdmin && schedulerSnapshot && (
+        <section className="space-y-4 rounded-2xl border border-[#4C499E]/25 bg-white p-5 shadow-[0_4px_20px_rgba(15,23,42,0.05)]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="text-[11px] font-bold uppercase tracking-wider text-[#4C499E]">
+                Multi-Role Capacity &amp; Downstream Handoff Monitor
+              </p>
+              <h2 className="mt-0.5 text-base font-bold text-[#1E2433]">
+                Staff Load Balancing &amp; Escalated Conflicts (
+                {schedulerSnapshot.conflictAndBlockedTasks.length} needing review)
+              </h2>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => triggerOperationsScheduler("AUTO_ASSIGN_PENDING")}
+                className="rounded-full bg-[#4C499E] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#3F3C87] disabled:opacity-50"
+              >
+                Auto-Assign Eligible
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => triggerOperationsScheduler("SYNC_HANDOFFS")}
+                className="rounded-full border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-[#1E2433] hover:border-[#4C499E] disabled:opacity-50"
+              >
+                Sync Handoffs
+              </button>
+            </div>
+          </div>
+
+          {schedulerSnapshot.preview.staffUtilization.length > 0 && (
+            <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+              {schedulerSnapshot.preview.staffUtilization.map((u) => (
+                <div
+                  key={`${u.userId}-${u.weekStart}`}
+                  className="rounded-xl border border-slate-200 bg-[#F8F9FC] p-3 text-xs space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-[#1E2433]">{u.username}</span>
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                        u.utilizationPct >= 90
+                          ? "bg-rose-100 text-rose-700"
+                          : "bg-[#EEF2FF] text-[#4C499E]"
+                      }`}
+                    >
+                      {u.assignedHours}/{u.weeklyCapacityHours}h ({u.utilizationPct}%) · {u.weekStart}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {u.roleScopes.map((sc) => (
+                      <span
+                        key={sc}
+                        className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-semibold text-[#525B6E]"
+                      >
+                        {getEmployeeRoleScopeMeta(sc)?.shortLabel ?? sc}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {schedulerSnapshot.conflictAndBlockedTasks.length > 0 && (
+            <div className="space-y-1.5 border-t border-slate-100 pt-3">
+              <p className="text-xs font-bold uppercase tracking-wider text-rose-700">
+                Unassigned / Blocked / Overdue Tasks Requiring Admin Resolution
+              </p>
+              <div className="space-y-1.5 text-xs">
+                {schedulerSnapshot.conflictAndBlockedTasks.map((item) => (
+                  <div
+                    key={item.taskId}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50/70 px-3 py-2"
+                  >
+                    <div>
+                      <span className="font-bold text-[#1E2433]">
+                        {item.clientName} · {item.title}
+                      </span>{" "}
+                      <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-semibold text-[#4C499E]">
+                        {getEmployeeRoleScopeMeta(item.requiredRole)?.shortLabel ??
+                          item.requiredRole}
+                      </span>
+                      {item.autoAssignmentNote && (
+                        <p className="mt-0.5 text-[11px] text-rose-800">
+                          {item.autoAssignmentNote}
+                        </p>
+                      )}
+                    </div>
+                    <span className="rounded-full border border-rose-300 bg-white px-2.5 py-0.5 text-[10px] font-bold text-rose-700">
+                      {item.exceptionStatus ?? "UNASSIGNED"}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* SOP Weekly Rhythm & Week 3 Handover Tracker */}
       <section className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-[0_4px_20px_rgba(15,23,42,0.05)]">

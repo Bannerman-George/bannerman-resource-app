@@ -4,6 +4,7 @@ import { db } from "@/db";
 import { calendarTasks, clients, users } from "@/db/schema";
 import {
   DEFAULT_CONTENT_PREP_SUBACTIVITIES,
+  getRequiredRoleForTask,
   OUT_OF_SCOPE_OPTIONS,
   parseYmdUtcMs,
   resolveClientProductionPolicy,
@@ -12,6 +13,7 @@ import {
   type OutOfScopeFlag,
   type TaskAuditEntry,
 } from "@/lib/content-rollout";
+import { syncDownstreamHandoffs } from "@/lib/auto-scheduler";
 import { evaluateTaskSchedulingConflicts } from "@/lib/scheduling-conflicts";
 import { AuthGuardError, requireActiveUser } from "@/lib/session-guard";
 
@@ -141,6 +143,22 @@ export async function PATCH(
         typeof body.waveType === "string" && body.waveType.trim()
           ? body.waveType.trim().toUpperCase()
           : null;
+    }
+
+    if (body.requiredRole === null || typeof body.requiredRole === "string") {
+      updates.requiredRole =
+        typeof body.requiredRole === "string" && body.requiredRole.trim()
+          ? body.requiredRole.trim().toUpperCase()
+          : null;
+    }
+
+    if (body.prerequisiteTaskId === null || body.prerequisiteTaskId === "") {
+      updates.prerequisiteTaskId = null;
+    } else if (body.prerequisiteTaskId !== undefined) {
+      const pid = Number(body.prerequisiteTaskId);
+      if (Number.isInteger(pid) && pid > 0 && pid !== taskId) {
+        updates.prerequisiteTaskId = pid;
+      }
     }
 
     if (body.estimatedHours === null || body.estimatedHours === "") {
@@ -461,12 +479,38 @@ export async function PATCH(
       updates.productionCategory !== undefined ||
       updates.estimatedHours !== undefined;
 
+    const nextRequiredRole = getRequiredRoleForTask({
+      requiredRole:
+        updates.requiredRole !== undefined
+          ? updates.requiredRole
+          : existing.requiredRole,
+      stageKey:
+        updates.stageKey !== undefined ? updates.stageKey : existing.stageKey,
+      operationalTrack:
+        updates.operationalTrack !== undefined
+          ? updates.operationalTrack
+          : existing.operationalTrack,
+      contentType:
+        updates.contentType !== undefined
+          ? updates.contentType
+          : existing.contentType,
+      cadenceSlot:
+        updates.cadenceSlot !== undefined
+          ? updates.cadenceSlot
+          : existing.cadenceSlot,
+      approverRole:
+        updates.approverRole !== undefined
+          ? updates.approverRole
+          : existing.approverRole,
+    });
+
     let evaluation = null;
     if (shouldEvaluateConflicts) {
       evaluation = await evaluateTaskSchedulingConflicts({
         clientId: existing.clientId,
         excludeTaskId: taskId,
         assignedUserId: nextAssignedUserId,
+        requiredRole: nextRequiredRole,
         productionDeadline: nextProdDeadline ? String(nextProdDeadline).slice(0, 10) : null,
         executionDate: nextExecDate ? String(nextExecDate).slice(0, 10) : null,
         approvalDueDate: nextApprovalDue ? String(nextApprovalDue).slice(0, 10) : null,
@@ -559,7 +603,20 @@ export async function PATCH(
       return NextResponse.json({ error: "Task not found." }, { status: 404 });
     }
 
-    return NextResponse.json({ task: updated, evaluation });
+    const handoffs =
+      updates.executionStatus !== undefined ||
+      updates.exceptionStatus !== undefined ||
+      updates.finalOutStatus !== undefined ||
+      updates.isAdminVerified !== undefined
+        ? await syncDownstreamHandoffs({
+            clientId: existing.clientId,
+            actorUsername: admin.username,
+            actorRole: admin.role,
+            apply: true,
+          })
+        : [];
+
+    return NextResponse.json({ task: updated, evaluation, handoffs });
   } catch (error) {
     if (error instanceof AuthGuardError) {
       return NextResponse.json({ error: error.message }, { status: error.status });

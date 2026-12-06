@@ -13,6 +13,12 @@ import {
 } from "@/db/schema";
 import { AuthGuardError, requireActiveUser } from "@/lib/session-guard";
 import type { SessionAccountStatus, SessionRole } from "@/lib/auth";
+import {
+  normalizeEmployeeRoleScopes,
+  roleScopeToLegacyTrack,
+  VALID_EMPLOYEE_ROLE_SCOPES,
+  type EmployeeRoleScope,
+} from "@/lib/content-rollout";
 
 const VALID_ROLES = new Set<SessionRole>(["ADMIN", "USER", "CLIENT"]);
 const VALID_STATUSES = new Set<SessionAccountStatus>([
@@ -49,6 +55,10 @@ export async function PATCH(
     const hasStaffTrack = Object.prototype.hasOwnProperty.call(
       rawBody,
       "staffTrack"
+    );
+    const hasRoleScopes = Object.prototype.hasOwnProperty.call(
+      rawBody,
+      "roleScopes"
     );
     const hasCapacity = Object.prototype.hasOwnProperty.call(
       rawBody,
@@ -95,6 +105,41 @@ export async function PATCH(
           : null;
     }
 
+    let parsedRoleScopes: EmployeeRoleScope[] | null | undefined = undefined;
+    if (hasRoleScopes) {
+      if (rawBody.roleScopes === null) {
+        parsedRoleScopes = null;
+      } else if (Array.isArray(rawBody.roleScopes)) {
+        const cleaned = rawBody.roleScopes
+          .filter((item: unknown): item is string => typeof item === "string")
+          .map((s: string) => s.trim().toUpperCase() as EmployeeRoleScope);
+        const invalid = cleaned.filter(
+          (s) => !VALID_EMPLOYEE_ROLE_SCOPES.has(s)
+        );
+        if (invalid.length > 0) {
+          return NextResponse.json(
+            { error: `Invalid roleScopes value(s): ${invalid.join(", ")}` },
+            { status: 400 }
+          );
+        }
+        parsedRoleScopes = Array.from(new Set(cleaned));
+        if (parsedStaffTrack === undefined) {
+          parsedStaffTrack =
+            parsedRoleScopes.length > 0
+              ? roleScopeToLegacyTrack(parsedRoleScopes[0])
+              : null;
+        }
+      } else {
+        return NextResponse.json(
+          { error: "roleScopes must be an array of valid employee role scopes." },
+          { status: 400 }
+        );
+      }
+    } else if (parsedStaffTrack !== undefined) {
+      const normalized = normalizeEmployeeRoleScopes(null, parsedStaffTrack);
+      parsedRoleScopes = normalized.length > 0 ? normalized : null;
+    }
+
     let parsedWeeklyCapacity: number | undefined = undefined;
     if (hasCapacity) {
       const cap = Number(rawBody.weeklyCapacityHours);
@@ -128,13 +173,14 @@ export async function PATCH(
       nextStatus === undefined &&
       parsedClientId === undefined &&
       parsedStaffTrack === undefined &&
+      parsedRoleScopes === undefined &&
       parsedWeeklyCapacity === undefined &&
       parsedUnavailableDates === undefined
     ) {
       return NextResponse.json(
         {
           error:
-            "Provide role, accountStatus, clientId, staffTrack, weeklyCapacityHours, or unavailableDates to update.",
+            "Provide role, accountStatus, clientId, staffTrack, roleScopes, weeklyCapacityHours, or unavailableDates to update.",
         },
         { status: 400 }
       );
@@ -251,6 +297,11 @@ export async function PATCH(
           ? { clientId: resolvedClientId }
           : {}),
         ...(parsedStaffTrack !== undefined ? { staffTrack: parsedStaffTrack } : {}),
+        ...(effectiveRole === "CLIENT"
+          ? { roleScopes: null }
+          : parsedRoleScopes !== undefined
+            ? { roleScopes: parsedRoleScopes }
+            : {}),
         ...(parsedWeeklyCapacity !== undefined
           ? { weeklyCapacityHours: parsedWeeklyCapacity }
           : {}),
@@ -267,6 +318,7 @@ export async function PATCH(
         accountStatus: users.accountStatus,
         clientId: users.clientId,
         staffTrack: users.staffTrack,
+        roleScopes: users.roleScopes,
         weeklyCapacityHours: users.weeklyCapacityHours,
         unavailableDates: users.unavailableDates,
         createdAt: users.createdAt,

@@ -166,6 +166,7 @@ async function DashboardContent() {
       operationalTrack: calendarTasks.operationalTrack,
       cadenceSlot: calendarTasks.cadenceSlot,
       productionCategory: calendarTasks.productionCategory,
+      assignedUserId: calendarTasks.assignedUserId,
       isPieceWork: calendarTasks.isPieceWork,
       finalOutStatus: calendarTasks.finalOutStatus,
       scheduleDate: calendarTasks.scheduleDate,
@@ -214,6 +215,11 @@ async function DashboardContent() {
     (t) => t.exceptionStatus === "OVERDUE"
   ).length;
   const atRiskTaskCount = calendarTasksForView.filter((t) => t.isAtRisk).length;
+  const blockedOrUnassignedCount = rawCalendarTasks.filter(
+    (t) =>
+      t.exceptionStatus === "BLOCKED" ||
+      (t.assignedUserId === null && t.exceptionStatus !== "CANCELLED")
+  ).length;
   const closedCycleCount = calendarClients.filter(
     (c) => c.cycleStatus === "CLOSED"
   ).length;
@@ -292,9 +298,10 @@ async function DashboardContent() {
               <span className="h-2 w-2 rounded-full bg-[#4C499E]" />
               {taskCount} scheduled tasks
             </span>
-            {(overdueTaskCount > 0 || atRiskTaskCount > 0) && (
+            {(overdueTaskCount > 0 || atRiskTaskCount > 0 || (isAdmin && blockedOrUnassignedCount > 0)) && (
               <span className="inline-flex items-center gap-1.5 rounded-full border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-bold text-rose-700">
                 {overdueTaskCount} overdue · {atRiskTaskCount} at risk
+                {isAdmin ? ` · ${blockedOrUnassignedCount} unassigned/blocked` : ""}
               </span>
             )}
             {closedCycleCount > 0 && (

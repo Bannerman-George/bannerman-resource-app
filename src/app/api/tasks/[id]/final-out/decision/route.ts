@@ -3,6 +3,7 @@ import { desc, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { calendarTasks, clients, finalOutApprovals } from "@/db/schema";
 import { addDaysYmd, resolveClientProductionPolicy } from "@/lib/content-rollout";
+import { syncDownstreamHandoffs } from "@/lib/auto-scheduler";
 import { AuthGuardError, requireActiveUser } from "@/lib/session-guard";
 
 export async function POST(
@@ -185,7 +186,14 @@ export async function POST(
         })
         .returning();
 
-      return NextResponse.json({ task: updatedTask, approvalEvent });
+      const handoffs = await syncDownstreamHandoffs({
+        clientId: existing.clientId,
+        actorUsername: admin.username,
+        actorRole: admin.role,
+        apply: true,
+      });
+
+      return NextResponse.json({ task: updatedTask, approvalEvent, handoffs });
     }
 
     if (decision === "LOG_WRITTEN_EXCEPTION") {
@@ -225,7 +233,14 @@ export async function POST(
         })
         .returning();
 
-      return NextResponse.json({ task: updatedTask, approvalEvent });
+      const handoffs = await syncDownstreamHandoffs({
+        clientId: existing.clientId,
+        actorUsername: admin.username,
+        actorRole: admin.role,
+        apply: true,
+      });
+
+      return NextResponse.json({ task: updatedTask, approvalEvent, handoffs });
     }
 
     const isApproved = decision === "APPROVED";
@@ -294,7 +309,14 @@ export async function POST(
       })
       .returning();
 
-    return NextResponse.json({ task: updatedTask, approvalEvent });
+    const handoffs = await syncDownstreamHandoffs({
+      clientId: existing.clientId,
+      actorUsername: admin.username,
+      actorRole: admin.role,
+      apply: true,
+    });
+
+    return NextResponse.json({ task: updatedTask, approvalEvent, handoffs });
   } catch (error) {
     if (error instanceof AuthGuardError) {
       return NextResponse.json({ error: error.message }, { status: error.status });

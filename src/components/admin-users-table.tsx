@@ -3,7 +3,13 @@
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import type { SessionAccountStatus, SessionRole } from "@/lib/auth";
-import { OPERATIONAL_TRACKS } from "@/lib/content-rollout";
+import {
+  EMPLOYEE_ROLE_SCOPE_OPTIONS,
+  getEmployeeRoleScopeMeta,
+  normalizeEmployeeRoleScopes,
+  OPERATIONAL_TRACKS,
+  type EmployeeRoleScope,
+} from "@/lib/content-rollout";
 
 export interface AdminClientOption {
   id: number;
@@ -19,6 +25,7 @@ export interface AdminUserRow {
   accountStatus: SessionAccountStatus;
   clientId?: number | null;
   staffTrack?: string | null;
+  roleScopes?: EmployeeRoleScope[] | null;
   weeklyCapacityHours?: number;
   unavailableDates?: string[] | null;
   createdAt: string;
@@ -72,7 +79,12 @@ export function AdminUsersTable({
   const [capacityDraft, setCapacityDraft] = useState<
     Record<
       number,
-      { staffTrack: string; weeklyCapacityHours: number; unavailableText: string }
+      {
+        staffTrack: string;
+        roleScopes: EmployeeRoleScope[];
+        weeklyCapacityHours: number;
+        unavailableText: string;
+      }
     >
   >({});
   const [editingCapacityUserId, setEditingCapacityUserId] = useState<
@@ -119,6 +131,7 @@ export function AdminUsersTable({
   async function saveStaffCapacity(user: AdminUserRow) {
     const draft = capacityDraft[user.id] ?? {
       staffTrack: user.staffTrack ?? "",
+      roleScopes: normalizeEmployeeRoleScopes(user.roleScopes, user.staffTrack),
       weeklyCapacityHours: user.weeklyCapacityHours ?? 40,
       unavailableText: (user.unavailableDates ?? []).join(", "),
     };
@@ -129,6 +142,7 @@ export function AdminUsersTable({
 
     await updateUser(user.id, {
       staffTrack: draft.staffTrack || null,
+      roleScopes: draft.roleScopes,
       weeklyCapacityHours: draft.weeklyCapacityHours,
       unavailableDates,
     });
@@ -142,6 +156,7 @@ export function AdminUsersTable({
       accountStatus?: SessionAccountStatus;
       clientId?: number | null;
       staffTrack?: string | null;
+      roleScopes?: EmployeeRoleScope[] | null;
       weeklyCapacityHours?: number;
       unavailableDates?: string[] | null;
     }
@@ -202,6 +217,7 @@ export function AdminUsersTable({
         accountStatus?: SessionAccountStatus;
         clientId?: number | null;
         staffTrack?: string | null;
+        roleScopes?: EmployeeRoleScope[] | null;
         weeklyCapacityHours?: number;
         unavailableDates?: string[] | null;
       } = { ...patch };
@@ -247,6 +263,10 @@ export function AdminUsersTable({
                   updatedUser.staffTrack !== undefined
                     ? updatedUser.staffTrack
                     : u.staffTrack,
+                roleScopes:
+                  updatedUser.roleScopes !== undefined
+                    ? updatedUser.roleScopes
+                    : u.roleScopes,
                 weeklyCapacityHours:
                   updatedUser.weeklyCapacityHours !== undefined
                     ? updatedUser.weeklyCapacityHours
@@ -464,12 +484,23 @@ export function AdminUsersTable({
                           <span>
                             Cap: <strong>{u.weeklyCapacityHours ?? 40}h/wk</strong>
                           </span>
-                          {u.staffTrack && (
-                            <span className="rounded-full bg-[#EEF2FF] px-2 py-0.5 text-[10px] font-semibold text-[#4C499E]">
-                              {OPERATIONAL_TRACKS.find((t) => t.key === u.staffTrack)
-                                ?.shortLabel ?? u.staffTrack}
-                            </span>
-                          )}
+                          {normalizeEmployeeRoleScopes(
+                            u.roleScopes,
+                            u.staffTrack
+                          ).map((scope) => {
+                            const meta = getEmployeeRoleScopeMeta(scope);
+                            return (
+                              <span
+                                key={scope}
+                                className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                                  meta?.badgeStyle ??
+                                  "border-slate-200 bg-[#EEF2FF] text-[#4C499E]"
+                                }`}
+                              >
+                                {meta?.shortLabel ?? scope}
+                              </span>
+                            );
+                          })}
                           {(u.unavailableDates?.length ?? 0) > 0 && (
                             <span className="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
                               Leave: {u.unavailableDates!.join(", ")}
@@ -485,6 +516,10 @@ export function AdminUsersTable({
                                   ...prev,
                                   [u.id]: {
                                     staffTrack: u.staffTrack ?? "",
+                                    roleScopes: normalizeEmployeeRoleScopes(
+                                      u.roleScopes,
+                                      u.staffTrack
+                                    ),
                                     weeklyCapacityHours:
                                       u.weeklyCapacityHours ?? 40,
                                     unavailableText: (
@@ -499,12 +534,72 @@ export function AdminUsersTable({
                           >
                             {editingCapacityUserId === u.id
                               ? "Close"
-                              : "Edit Capacity"}
+                              : "Edit Roles & Capacity"}
                           </button>
                         </div>
                       )}
                       {u.role !== "CLIENT" && editingCapacityUserId === u.id && (
-                        <div className="mt-2 grid gap-2 rounded-xl border border-slate-200 bg-[#F8F9FC] p-2.5 sm:grid-cols-3">
+                        <div className="mt-2 space-y-2.5 rounded-xl border border-slate-200 bg-[#F8F9FC] p-3">
+                          <div>
+                            <p className="mb-1.5 text-[10px] font-bold uppercase tracking-wider text-[#64748B]">
+                              Multi-Role Scopes (select all that apply)
+                            </p>
+                            <div className="flex flex-wrap gap-1.5">
+                              {EMPLOYEE_ROLE_SCOPE_OPTIONS.map((opt) => {
+                                const currentScopes =
+                                  capacityDraft[u.id]?.roleScopes ??
+                                  normalizeEmployeeRoleScopes(
+                                    u.roleScopes,
+                                    u.staffTrack
+                                  );
+                                const active = currentScopes.includes(opt.code);
+                                return (
+                                  <button
+                                    key={opt.code}
+                                    type="button"
+                                    title={opt.description}
+                                    onClick={() =>
+                                      setCapacityDraft((prev) => {
+                                        const cur = prev[u.id] ?? {
+                                          staffTrack: u.staffTrack ?? "",
+                                          roleScopes: normalizeEmployeeRoleScopes(
+                                            u.roleScopes,
+                                            u.staffTrack
+                                          ),
+                                          weeklyCapacityHours:
+                                            u.weeklyCapacityHours ?? 40,
+                                          unavailableText: (
+                                            u.unavailableDates ?? []
+                                          ).join(", "),
+                                        };
+                                        const nextScopes = active
+                                          ? cur.roleScopes.filter(
+                                              (s) => s !== opt.code
+                                            )
+                                          : [...cur.roleScopes, opt.code];
+                                        return {
+                                          ...prev,
+                                          [u.id]: {
+                                            ...cur,
+                                            roleScopes: nextScopes,
+                                          },
+                                        };
+                                      })
+                                    }
+                                    className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition ${
+                                      active
+                                        ? "border-[#4C499E] bg-[#4C499E] text-white"
+                                        : "border-slate-300 bg-white text-[#525B6E] hover:border-[#4C499E]"
+                                    }`}
+                                  >
+                                    {active ? "✓ " : "+ "}
+                                    {opt.shortLabel}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                          <div className="grid gap-2 sm:grid-cols-3">
                           <select
                             aria-label={`Track for ${u.username}`}
                             value={capacityDraft[u.id]?.staffTrack ?? ""}
@@ -514,6 +609,7 @@ export function AdminUsersTable({
                                 [u.id]: {
                                   ...(prev[u.id] ?? {
                                     staffTrack: "",
+                                    roleScopes: [],
                                     weeklyCapacityHours: 40,
                                     unavailableText: "",
                                   }),
@@ -544,6 +640,7 @@ export function AdminUsersTable({
                                 [u.id]: {
                                   ...(prev[u.id] ?? {
                                     staffTrack: "",
+                                    roleScopes: [],
                                     weeklyCapacityHours: 40,
                                     unavailableText: "",
                                   }),
@@ -566,6 +663,7 @@ export function AdminUsersTable({
                                   [u.id]: {
                                     ...(prev[u.id] ?? {
                                       staffTrack: "",
+                                      roleScopes: [],
                                       weeklyCapacityHours: 40,
                                       unavailableText: "",
                                     }),
@@ -583,6 +681,7 @@ export function AdminUsersTable({
                             >
                               Save
                             </button>
+                          </div>
                           </div>
                         </div>
                       )}

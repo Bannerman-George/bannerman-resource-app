@@ -5,11 +5,13 @@ import { useRouter } from "next/navigation";
 import {
   addDaysYmd,
   DELAY_ATTRIBUTION_OPTIONS,
+  EMPLOYEE_ROLE_SCOPE_OPTIONS,
   EXCEPTION_STATUS_OPTIONS,
   formatContentCycleRange,
   formatShortDateLabel,
   getCadenceSlotMeta,
   getContentCycleWeekNumber,
+  getEmployeeRoleScopeMeta,
   getExceptionStatusMeta,
   getOperationalTrackMeta,
   getProductionCategoryLabel,
@@ -17,6 +19,7 @@ import {
   getRolloutDateForWeek,
   getStageLabel,
   getWeek3HandoverWindow,
+  normalizeEmployeeRoleScopes,
   OPERATIONAL_TRACKS,
   OUT_OF_SCOPE_OPTIONS,
   PRODUCTION_CATEGORY_OPTIONS,
@@ -26,6 +29,7 @@ import {
   type ClientPlanTier,
   type ClientProductionPolicy,
   type DelayAttribution,
+  type EmployeeRoleScope,
   type OutOfScopeFlag,
   type ProductionCategory,
   type ReminderStage,
@@ -76,6 +80,9 @@ export interface TaskRow {
   stageOrder?: number | null;
   operationalTrack?: string | null;
   cadenceSlot?: string | null;
+  requiredRole?: EmployeeRoleScope | null;
+  prerequisiteTaskId?: number | null;
+  autoAssignmentNote?: string | null;
   productionCategory?: ProductionCategory | null;
   waveType?: WaveType | null;
   estimatedHours?: number | null;
@@ -150,6 +157,9 @@ interface StageOption {
 interface UserOption {
   id: number;
   username: string;
+  staffTrack?: string | null;
+  roleScopes?: EmployeeRoleScope[] | null;
+  weeklyCapacityHours?: number;
 }
 
 interface TasksBoardProps {
@@ -266,6 +276,38 @@ export function TasksBoard({
     : (availableStagesForSelectedClient[0]?.key ?? "");
 
   const [assignedUserId, setAssignedUserId] = useState<string>("");
+  const [requiredRole, setRequiredRole] = useState<string>("");
+  const [autoAssignOnCreate, setAutoAssignOnCreate] = useState<boolean>(true);
+  const [schedulerReport, setSchedulerReport] = useState<{
+    mode: "PREVIEW" | "APPLY";
+    generatedTaskCount?: number;
+    assignments?: Array<{
+      taskId: number;
+      clientName: string;
+      title: string;
+      requiredRole: string;
+      assignedUsername: string;
+      weekStart: string;
+      utilizationBeforePct: number;
+      utilizationAfterPct: number;
+      reason: string;
+    }>;
+    conflicts?: Array<{
+      taskId: number;
+      clientName: string;
+      title: string;
+      requiredRole: string;
+      reason: string;
+      recommendedAction: string;
+    }>;
+    handoffs?: Array<{
+      taskId: number;
+      clientName: string;
+      title: string;
+      action: string;
+      detail: string;
+    }>;
+  } | null>(null);
   const [title, setTitle] = useState("");
   const [productionDeadline, setProductionDeadline] = useState("");
   const [executionDate, setExecutionDate] = useState("");
@@ -629,6 +671,8 @@ export function TasksBoard({
           stageOrder: selectedStageObj?.order ?? null,
           operationalTrack: operationalTrack || null,
           cadenceSlot: cadenceSlot || null,
+          requiredRole: requiredRole || undefined,
+          autoAssign: !assignedUserId && autoAssignOnCreate,
           productionCategory,
           waveType: waveType || null,
           estimatedHours: estimatedHours ? Number(estimatedHours) : 4,
@@ -666,6 +710,7 @@ export function TasksBoard({
       setPendingCreateEvaluation(null);
       await fetchLatestTasksAndClients();
       setTitle("");
+      setRequiredRole("");
       setProductionDeadline("");
       setExecutionDate("");
       setApprovalDueDate("");
@@ -682,6 +727,50 @@ export function TasksBoard({
       router.refresh();
     } catch {
       setFeedback({ type: "error", text: "Network error creating task." });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runSchedulerAction(
+    mode: "PREVIEW" | "APPLY",
+    action: "AUTO_ASSIGN_PENDING" | "GENERATE_CYCLES_AND_ASSIGN" | "SYNC_HANDOFFS"
+  ) {
+    if (!isAdmin) return;
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await fetch("/api/scheduler", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode,
+          action,
+          clientIds: clientFilter !== "ALL" ? [Number(clientFilter)] : undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeedback({
+          type: "error",
+          text: data.error || "Scheduler execution failed.",
+        });
+        return;
+      }
+      setSchedulerReport(data);
+      if (mode === "APPLY") {
+        await fetchLatestTasksAndClients();
+        router.refresh();
+      }
+      setFeedback({
+        type: "success",
+        text:
+          action === "SYNC_HANDOFFS"
+            ? `Synced downstream handoffs (${(data.handoffs ?? []).length} updates).`
+            : `${mode === "PREVIEW" ? "Previewed" : "Applied"} auto-scheduler: ${(data.assignments ?? []).length} assignments, ${(data.conflicts ?? []).length} conflicts, ${(data.handoffs ?? []).length} handoffs.`,
+      });
+    } catch {
+      setFeedback({ type: "error", text: "Network error running scheduler." });
     } finally {
       setBusy(false);
     }
@@ -1150,12 +1239,21 @@ export function TasksBoard({
                 onChange={(e) => setAssignedUserId(e.target.value)}
                 className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20"
               >
-                <option value="">Unassigned</option>
-                {activeUsers.map((u) => (
-                  <option key={u.id} value={u.id}>
-                    {u.username}
-                  </option>
-                ))}
+                <option value="">Unassigned / Auto-Assign</option>
+                {activeUsers.map((u) => {
+                  const scopes = normalizeEmployeeRoleScopes(
+                    u.roleScopes,
+                    u.staffTrack
+                  );
+                  return (
+                    <option key={u.id} value={u.id}>
+                      {u.username}
+                      {scopes.length > 0
+                        ? ` (${scopes.map((s) => getEmployeeRoleScopeMeta(s)?.shortLabel ?? s).join(", ")})`
+                        : ""}
+                    </option>
+                  );
+                })}
               </select>
             </div>
 
@@ -1504,7 +1602,44 @@ export function TasksBoard({
             />
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div>
+                <label className="block text-xs font-semibold text-[#525B6E]">
+                  Required Employee Role Scope
+                </label>
+                <select
+                  value={requiredRole}
+                  onChange={(e) => setRequiredRole(e.target.value)}
+                  className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-[#4C499E]"
+                >
+                  <option value="">Auto-detect from Stage / Content Type</option>
+                  {EMPLOYEE_ROLE_SCOPE_OPTIONS.map((opt) => (
+                    <option key={opt.code} value={opt.code}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="flex items-end pb-2">
+                {!assignedUserId ? (
+                  <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#4C499E]">
+                    <input
+                      type="checkbox"
+                      checked={autoAssignOnCreate}
+                      onChange={(e) => setAutoAssignOnCreate(e.target.checked)}
+                      className="h-4 w-4 rounded border-slate-300 text-[#4C499E]"
+                    />
+                    Auto-assign best available staff by role &amp; capacity
+                  </label>
+                ) : (
+                  <span className="text-[11px] text-[#64748B]">
+                    Manual assignee selected; conflict &amp; role scope check runs on save.
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
             <label className="inline-flex items-center gap-2 text-xs font-medium text-[#525B6E]">
               <input
                 type="checkbox"
@@ -1524,6 +1659,104 @@ export function TasksBoard({
             </button>
           </div>
         </form>
+      )}
+
+      {isAdmin && (
+        <section className="rounded-2xl border border-[#4C499E]/25 bg-white p-5 shadow-[0_4px_20px_rgba(15,23,42,0.05)] space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <p className="text-[11px] font-bold uppercase tracking-wider text-[#4C499E]">
+                Multi-Client Automation · Role &amp; Capacity Balancing
+              </p>
+              <h2 className="text-base font-bold text-[#1E2433]">
+                Automated Scheduler &amp; Downstream Handoffs
+              </h2>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => runSchedulerAction("PREVIEW", "AUTO_ASSIGN_PENDING")}
+                className="rounded-full border border-[#4C499E]/30 bg-[#EEF2FF] px-3.5 py-1.5 text-xs font-semibold text-[#4C499E] hover:bg-[#4C499E] hover:text-white disabled:opacity-50"
+              >
+                Preview Auto-Assign
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => runSchedulerAction("APPLY", "AUTO_ASSIGN_PENDING")}
+                className="rounded-full bg-[#4C499E] px-4 py-1.5 text-xs font-bold text-white hover:bg-[#3F3C87] disabled:opacity-50"
+              >
+                Run Auto-Assign
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => runSchedulerAction("APPLY", "GENERATE_CYCLES_AND_ASSIGN")}
+                className="rounded-full bg-[#FACC15] px-4 py-1.5 text-xs font-bold text-[#1E293B] hover:bg-[#EAB308] disabled:opacity-50"
+              >
+                Generate &amp; Assign Cycles
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => runSchedulerAction("APPLY", "SYNC_HANDOFFS")}
+                className="rounded-full border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-[#1E2433] hover:border-[#4C499E] disabled:opacity-50"
+              >
+                Sync Downstream Handoffs
+              </button>
+            </div>
+          </div>
+
+          {schedulerReport && (
+            <div className="space-y-2 rounded-xl border border-slate-200 bg-[#F8F9FC] p-3.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-bold text-[#1E2433]">
+                  {schedulerReport.mode === "PREVIEW" ? "Dry-Run Preview" : "Applied Schedule"} ·{" "}
+                  {(schedulerReport.assignments ?? []).length} assignments ·{" "}
+                  {(schedulerReport.conflicts ?? []).length} conflicts ·{" "}
+                  {(schedulerReport.handoffs ?? []).length} handoffs
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSchedulerReport(null)}
+                  className="text-[11px] font-semibold text-[#525B6E] hover:underline"
+                >
+                  Dismiss
+                </button>
+              </div>
+              {(schedulerReport.assignments ?? []).length > 0 && (
+                <ul className="space-y-1 text-[11px] text-emerald-800">
+                  {schedulerReport.assignments!.map((a) => (
+                    <li key={a.taskId} className="rounded-lg border border-emerald-200 bg-emerald-50/70 px-2.5 py-1">
+                      <strong>{a.clientName}</strong> · {a.title} → <strong>{a.assignedUsername}</strong>{" "}
+                      [{a.requiredRole}] ({a.utilizationBeforePct}% → {a.utilizationAfterPct}% wk {a.weekStart})
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {(schedulerReport.conflicts ?? []).length > 0 && (
+                <ul className="space-y-1 text-[11px] text-rose-800">
+                  {schedulerReport.conflicts!.map((c) => (
+                    <li key={c.taskId} className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1">
+                      <strong>{c.clientName}</strong> · {c.title} [{c.requiredRole}]: {c.reason}{" "}
+                      <span className="font-semibold">({c.recommendedAction})</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {(schedulerReport.handoffs ?? []).length > 0 && (
+                <ul className="space-y-1 text-[11px] text-[#4C499E]">
+                  {schedulerReport.handoffs!.map((h) => (
+                    <li key={h.taskId} className="rounded-lg border border-[#4C499E]/20 bg-[#EEF2FF]/70 px-2.5 py-1">
+                      <strong>{h.action}:</strong> {h.clientName} · {h.title} — {h.detail}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </section>
       )}
 
       <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-[0_4px_20px_rgba(15,23,42,0.05)]">
@@ -1697,6 +1930,21 @@ export function TasksBoard({
                             {outOfScopeList.length} Out-of-Scope
                           </span>
                         )}
+                        {t.requiredRole && (
+                          <span
+                            className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${
+                              getEmployeeRoleScopeMeta(t.requiredRole)?.badgeStyle ??
+                              "border-slate-200 bg-slate-100 text-slate-700"
+                            }`}
+                          >
+                            Role: {getEmployeeRoleScopeMeta(t.requiredRole)?.shortLabel ?? t.requiredRole}
+                          </span>
+                        )}
+                        {t.prerequisiteTaskId && (
+                          <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-semibold text-[#525B6E]">
+                            Depends on #{t.prerequisiteTaskId}
+                          </span>
+                        )}
                         {t.productionCategory && (
                           <span className="rounded-full border border-[#4C499E]/25 bg-[#EEF2FF] px-2 py-0.5 text-[10px] font-bold text-[#4C499E]">
                             {getProductionCategoryLabel(t.productionCategory)}
@@ -1773,6 +2021,11 @@ export function TasksBoard({
                           </span>
                         )}
                       </div>
+                      {t.autoAssignmentNote && (
+                        <p className="text-[11px] text-[#4C499E]">
+                          <strong>Scheduler:</strong> {t.autoAssignmentNote}
+                        </p>
+                      )}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">

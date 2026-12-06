@@ -14,12 +14,14 @@ import {
   getNextMondayYmd,
   getWeek3HandoverWindow,
   isMondayYmd,
+  normalizeEmployeeRoleScopes,
   PLAN_TIER_META,
   resolveClientProductionPolicy,
   STANDARD_WORKFLOW_STAGES,
   type ClientPlanTier,
   type ClientProductionPolicy,
   type CycleCloseoutSummary,
+  type EmployeeRoleScope,
 } from "@/lib/content-rollout";
 
 export interface ClientItem {
@@ -69,6 +71,9 @@ export interface ActiveUserOption {
   id: number;
   username: string;
   role: SessionRole;
+  staffTrack?: string | null;
+  roleScopes?: EmployeeRoleScope[] | null;
+  weeklyCapacityHours?: number;
 }
 
 interface ClientsManagerProps {
@@ -132,6 +137,7 @@ export function ClientsManager({
   const [showOnboardingPolicy, setShowOnboardingPolicy] = useState(false);
   const [onboardingAssigneeId, setOnboardingAssigneeId] = useState<string>("");
   const [createStarterTasks, setCreateStarterTasks] = useState<boolean>(false);
+  const [autoAssignOnboarding, setAutoAssignOnboarding] = useState<boolean>(true);
   const [groupFilter, setGroupFilter] = useState<string>("ALL");
 
   // Edit Content Month & SOP Group inline drawer
@@ -374,6 +380,7 @@ export function ClientsManager({
             : null,
           initializeWorkflow: true,
           createStarterTasks,
+          autoAssign: createStarterTasks && !onboardingAssigneeId && autoAssignOnboarding,
           selectedStandardStages:
             planTier === "CUSTOM" ? selectedStandardStages : undefined,
           customStages: planTier === "CUSTOM" ? customStagesInput : undefined,
@@ -823,6 +830,7 @@ export function ClientsManager({
             nextCycleLabel.trim() ||
             formatContentCycleRange(nextCycleStartDate, end),
           createStarterTasks: nextCycleStarterTasks,
+          autoAssign: nextCycleStarterTasks,
         }),
       });
       const data = await res.json();
@@ -1033,11 +1041,18 @@ export function ClientsManager({
                   className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20"
                 >
                   <option value="">Assign later</option>
-                  {activeUsers.map((u) => (
-                    <option key={u.id} value={u.id}>
-                      {u.username} ({u.role})
-                    </option>
-                  ))}
+                  {activeUsers.map((u) => {
+                    const scopes = normalizeEmployeeRoleScopes(
+                      u.roleScopes,
+                      u.staffTrack
+                    );
+                    return (
+                      <option key={u.id} value={u.id}>
+                        {u.username} ({u.role}
+                        {scopes.length > 0 ? ` · ${scopes.join(", ")}` : ""})
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
             </div>
@@ -1397,15 +1412,28 @@ export function ClientsManager({
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-              <label className="inline-flex items-center gap-2 text-xs font-medium text-[#525B6E]">
-                <input
-                  type="checkbox"
-                  checked={createStarterTasks}
-                  onChange={(e) => setCreateStarterTasks(e.target.checked)}
-                  className="h-4 w-4 rounded border-slate-300 text-[#4C499E] focus:ring-[#4C499E]"
-                />
-                Create initial starter tasks for enabled workflow stages
-              </label>
+              <div className="space-y-1.5">
+                <label className="inline-flex items-center gap-2 text-xs font-medium text-[#525B6E]">
+                  <input
+                    type="checkbox"
+                    checked={createStarterTasks}
+                    onChange={(e) => setCreateStarterTasks(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300 text-[#4C499E] focus:ring-[#4C499E]"
+                  />
+                  Create initial starter tasks for enabled workflow stages
+                </label>
+                {createStarterTasks && !onboardingAssigneeId && (
+                  <label className="flex items-center gap-2 text-xs font-medium text-[#4C499E]">
+                    <input
+                      type="checkbox"
+                      checked={autoAssignOnboarding}
+                      onChange={(e) => setAutoAssignOnboarding(e.target.checked)}
+                      className="h-4 w-4 rounded border-slate-300 text-[#4C499E]"
+                    />
+                    Auto-assign generated cycle tasks by multi-role capacity
+                  </label>
+                )}
+              </div>
 
               <button
                 type="submit"
@@ -1455,11 +1483,18 @@ export function ClientsManager({
                   onChange={(e) => setSelectedUserId(Number(e.target.value))}
                   className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20"
                 >
-                  {activeUsers.map((u) => (
-                    <option key={u.id} value={u.id}>
-                      {u.username} ({u.role})
-                    </option>
-                  ))}
+                  {activeUsers.map((u) => {
+                    const scopes = normalizeEmployeeRoleScopes(
+                      u.roleScopes,
+                      u.staffTrack
+                    );
+                    return (
+                      <option key={u.id} value={u.id}>
+                        {u.username} ({u.role}
+                        {scopes.length > 0 ? ` · ${scopes.join(", ")}` : ""})
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
             </div>

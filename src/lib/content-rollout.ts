@@ -58,6 +58,191 @@ export type ReminderStage =
   | "DUE_DATE"
   | "OVERDUE";
 
+export type EmployeeRoleScope =
+  | "CONTENT_WRITING"
+  | "EDITING_AND_PRODUCTION"
+  | "DESIGNING"
+  | "PERFORMANCE_ANALYST"
+  | "ADMIN_OPERATIONS";
+
+export const EMPLOYEE_ROLE_SCOPE_OPTIONS: readonly {
+  code: EmployeeRoleScope;
+  label: string;
+  shortLabel: string;
+  description: string;
+  badgeStyle: string;
+  legacyTrack: OperationalTrackKey | null;
+}[] = [
+  {
+    code: "CONTENT_WRITING",
+    label: "Content Writing & Strategy",
+    shortLabel: "Content Writing",
+    description:
+      "Content writing, hooks, scripts, briefs, Wave 1 & Wave 2 strategy prep.",
+    badgeStyle: "border-indigo-200 bg-indigo-50 text-indigo-800",
+    legacyTrack: "CONTENT_STRATEGY",
+  },
+  {
+    code: "EDITING_AND_PRODUCTION",
+    label: "Filming, Editing & Production",
+    shortLabel: "Editing & Prod",
+    description:
+      "Monthly/Growth/Piece-work shoots, video editing, and Final Out prep.",
+    badgeStyle: "border-amber-200 bg-amber-50 text-amber-800",
+    legacyTrack: "EDITING_PRODUCTION",
+  },
+  {
+    code: "DESIGNING",
+    label: "Designing (Posters & Visuals)",
+    shortLabel: "Designing",
+    description: "Posters, carousels, thumbnails, and supporting visual assets.",
+    badgeStyle: "border-fuchsia-200 bg-fuchsia-50 text-fuchsia-800",
+    legacyTrack: "BASIC_DESIGNING",
+  },
+  {
+    code: "PERFORMANCE_ANALYST",
+    label: "Performance Analyst & Rollout",
+    shortLabel: "Perf Analyst",
+    description:
+      "Approval windows, reminders, overdue flags, scheduling approved content, and performance reporting.",
+    badgeStyle: "border-emerald-200 bg-emerald-50 text-emerald-800",
+    legacyTrack: "PERFORMANCE_ANALYSIS",
+  },
+  {
+    code: "ADMIN_OPERATIONS",
+    label: "Admin Operations & Gates",
+    shortLabel: "Admin Ops",
+    description:
+      "Internal verification, conflict & exception resolution, portal release, and cycle closeout.",
+    badgeStyle: "border-slate-300 bg-slate-100 text-slate-800",
+    legacyTrack: null,
+  },
+];
+
+export const VALID_EMPLOYEE_ROLE_SCOPES = new Set<EmployeeRoleScope>(
+  EMPLOYEE_ROLE_SCOPE_OPTIONS.map((o) => o.code)
+);
+
+export function getEmployeeRoleScopeMeta(code: string | null | undefined) {
+  if (!code) return null;
+  return EMPLOYEE_ROLE_SCOPE_OPTIONS.find((o) => o.code === code) ?? null;
+}
+
+export function legacyTrackToRoleScope(
+  track: string | null | undefined
+): EmployeeRoleScope | null {
+  switch (track) {
+    case "CONTENT_STRATEGY":
+      return "CONTENT_WRITING";
+    case "EDITING_PRODUCTION":
+      return "EDITING_AND_PRODUCTION";
+    case "BASIC_DESIGNING":
+      return "DESIGNING";
+    case "PERFORMANCE_ANALYSIS":
+      return "PERFORMANCE_ANALYST";
+    default:
+      return null;
+  }
+}
+
+export function roleScopeToLegacyTrack(
+  scope: EmployeeRoleScope | null | undefined
+): OperationalTrackKey | null {
+  if (!scope) return null;
+  return getEmployeeRoleScopeMeta(scope)?.legacyTrack ?? null;
+}
+
+export function normalizeEmployeeRoleScopes(
+  rawScopes: unknown,
+  legacyStaffTrack?: string | null
+): EmployeeRoleScope[] {
+  const result = new Set<EmployeeRoleScope>();
+  if (Array.isArray(rawScopes)) {
+    for (const item of rawScopes) {
+      if (typeof item === "string") {
+        const clean = item.trim().toUpperCase() as EmployeeRoleScope;
+        if (VALID_EMPLOYEE_ROLE_SCOPES.has(clean)) {
+          result.add(clean);
+        }
+      }
+    }
+  }
+  if (result.size === 0 && legacyStaffTrack) {
+    const mapped = legacyTrackToRoleScope(legacyStaffTrack.trim().toUpperCase());
+    if (mapped) result.add(mapped);
+  }
+  return Array.from(result);
+}
+
+export function getRequiredRoleForTask(input: {
+  requiredRole?: string | null;
+  stageKey?: string | null;
+  operationalTrack?: string | null;
+  contentType?: string | null;
+  cadenceSlot?: string | null;
+  approverRole?: string | null;
+}): EmployeeRoleScope {
+  if (input.requiredRole) {
+    const clean = input.requiredRole.trim().toUpperCase() as EmployeeRoleScope;
+    if (VALID_EMPLOYEE_ROLE_SCOPES.has(clean)) {
+      return clean;
+    }
+  }
+  const typeLower = (input.contentType ?? "").trim().toLowerCase();
+  if (
+    input.operationalTrack === "BASIC_DESIGNING" ||
+    typeLower.includes("poster") ||
+    typeLower.includes("graphic") ||
+    typeLower.includes("design") ||
+    typeLower.includes("carousel") ||
+    typeLower.includes("thumbnail")
+  ) {
+    return "DESIGNING";
+  }
+  if (input.operationalTrack) {
+    const mapped = legacyTrackToRoleScope(input.operationalTrack);
+    if (mapped) return mapped;
+  }
+  switch (input.stageKey) {
+    case "PROFILE_OPTIMIZATION":
+    case "CONTENT_PREPARATION":
+    case "PRE_PRODUCTION":
+      return "CONTENT_WRITING";
+    case "SHOOT":
+    case "EDIT":
+    case "FINAL_OUT":
+      return "EDITING_AND_PRODUCTION";
+    case "CONTENT_CONFIRMATION":
+    case "SCHEDULING":
+      return "PERFORMANCE_ANALYST";
+    default:
+      break;
+  }
+  if (input.cadenceSlot === "WEEK4_SAT_CLOSEOUT" || input.approverRole === "ADMIN") {
+    return "ADMIN_OPERATIONS";
+  }
+  return "CONTENT_WRITING";
+}
+
+export function getDependsOnStageKey(stageKey: string | null | undefined): string | null {
+  switch (stageKey) {
+    case "CONTENT_CONFIRMATION":
+      return "CONTENT_PREPARATION";
+    case "PRE_PRODUCTION":
+      return "CONTENT_CONFIRMATION";
+    case "SHOOT":
+      return "PRE_PRODUCTION";
+    case "EDIT":
+      return "SHOOT";
+    case "FINAL_OUT":
+      return "EDIT";
+    case "SCHEDULING":
+      return "FINAL_OUT";
+    default:
+      return null;
+  }
+}
+
 export interface TaskAuditEntry {
   at: string;
   actorUsername: string;
@@ -1270,6 +1455,8 @@ export function buildStarterTasksForStages(params: {
     stageOrder: number;
     operationalTrack: OperationalTrackKey | null;
     cadenceSlot: CadenceSlotKey | null;
+    requiredRole: EmployeeRoleScope;
+    dependsOnStageKey: string | null;
     productionCategory: ProductionCategory;
     waveType: WaveType;
     estimatedHours: number;
@@ -1337,6 +1524,13 @@ export function buildStarterTasksForStages(params: {
       stageOrder: stage.sortOrder,
       operationalTrack: sop?.track ?? null,
       cadenceSlot: sop?.cadenceSlot ?? null,
+      requiredRole: getRequiredRoleForTask({
+        stageKey: stage.stageKey,
+        operationalTrack: sop?.track ?? null,
+        cadenceSlot: sop?.cadenceSlot ?? null,
+        approverRole: sop?.approverRole ?? null,
+      }),
+      dependsOnStageKey: getDependsOnStageKey(stage.stageKey),
       productionCategory: prodCategory,
       waveType: sop?.waveType ?? "MILESTONE",
       estimatedHours: sop?.estimatedHours ?? 4,
@@ -1402,6 +1596,8 @@ export function buildStarterTasksForStages(params: {
       stageOrder: 5,
       operationalTrack: "EDITING_PRODUCTION",
       cadenceSlot: "FRI_PIECE_WORK_SHOOT",
+      requiredRole: "EDITING_AND_PRODUCTION",
+      dependsOnStageKey: "PRE_PRODUCTION",
       productionCategory: "PIECE_WORK",
       waveType: "WAVE_2",
       estimatedHours: 4,
@@ -1449,6 +1645,8 @@ export function buildStarterTasksForStages(params: {
         stageOrder: 3,
         operationalTrack: "PERFORMANCE_ANALYSIS",
         cadenceSlot: "WEEK3_SAT_STRATEGY",
+        requiredRole: "PERFORMANCE_ANALYST",
+        dependsOnStageKey: null,
         productionCategory: "MONTHLY_SHOOT",
         waveType: "MILESTONE",
         estimatedHours: 3,
@@ -1485,6 +1683,8 @@ export function buildStarterTasksForStages(params: {
         stageOrder: 2,
         operationalTrack: "CONTENT_STRATEGY",
         cadenceSlot: "WEEK4_NEXT_CYCLE_WAVE1",
+        requiredRole: "CONTENT_WRITING",
+        dependsOnStageKey: null,
         productionCategory: "MONTHLY_SHOOT",
         waveType: "WAVE_1",
         estimatedHours: 5,
@@ -1521,6 +1721,8 @@ export function buildStarterTasksForStages(params: {
         stageOrder: 4,
         operationalTrack: "CONTENT_STRATEGY",
         cadenceSlot: "WEEK4_NEXT_CYCLE_WAVE2",
+        requiredRole: "CONTENT_WRITING",
+        dependsOnStageKey: null,
         productionCategory: "MONTHLY_SHOOT",
         waveType: "WAVE_2",
         estimatedHours: 5,
@@ -1557,6 +1759,8 @@ export function buildStarterTasksForStages(params: {
         stageOrder: 8,
         operationalTrack: "PERFORMANCE_ANALYSIS",
         cadenceSlot: "WEEK4_SAT_CLOSEOUT",
+        requiredRole: "ADMIN_OPERATIONS",
+        dependsOnStageKey: "FINAL_OUT",
         productionCategory: "MONTHLY_SHOOT",
         waveType: "MILESTONE",
         estimatedHours: 3,

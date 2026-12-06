@@ -14,6 +14,7 @@ import {
 import {
   resolveClientProductionPolicy,
   type DelayAttribution,
+  type EmployeeRoleScope,
   type ProductionCategory,
   type ReminderStage,
   type TaskExceptionStatus,
@@ -163,6 +164,9 @@ async function TasksContent() {
       stageOrder: calendarTasks.stageOrder,
       operationalTrack: calendarTasks.operationalTrack,
       cadenceSlot: calendarTasks.cadenceSlot,
+      requiredRole: calendarTasks.requiredRole,
+      prerequisiteTaskId: calendarTasks.prerequisiteTaskId,
+      autoAssignmentNote: calendarTasks.autoAssignmentNote,
       productionCategory: calendarTasks.productionCategory,
       waveType: calendarTasks.waveType,
       estimatedHours: calendarTasks.estimatedHours,
@@ -266,6 +270,7 @@ async function TasksContent() {
       ...t,
       productionCategory: (t.productionCategory ?? null) as ProductionCategory | null,
       waveType: (t.waveType ?? null) as WaveType | null,
+      requiredRole: (t.requiredRole ?? null) as EmployeeRoleScope | null,
       exceptionStatus: (t.exceptionStatus ?? null) as TaskExceptionStatus | null,
       delayAttribution: (t.delayAttribution ?? null) as DelayAttribution | null,
       reminderStage: (t.reminderStage ?? null) as ReminderStage | null,
@@ -297,6 +302,9 @@ async function TasksContent() {
         .select({
           id: users.id,
           username: users.username,
+          staffTrack: users.staffTrack,
+          roleScopes: users.roleScopes,
+          weeklyCapacityHours: users.weeklyCapacityHours,
         })
         .from(users)
         .where(and(eq(users.accountStatus, "ACTIVE"), ne(users.role, "CLIENT")))

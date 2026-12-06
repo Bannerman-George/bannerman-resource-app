@@ -20,6 +20,10 @@ import {
   type CycleCloseoutSummary,
 } from "@/lib/content-rollout";
 import { AuthGuardError, requireActiveUser } from "@/lib/session-guard";
+import {
+  runMultiClientAutoScheduler,
+  wireClientStageDependencies,
+} from "@/lib/auto-scheduler";
 
 const VALID_PLAN_TIERS = new Set<ClientPlanTier>([
   "MOMENTUM",
@@ -364,7 +368,22 @@ export async function PATCH(
           holidayDates: updated.holidayDates,
         });
         if (starterTasks.length > 0) {
-          await db.insert(calendarTasks).values(starterTasks);
+          const dbRows = starterTasks.map((item) => {
+            const { dependsOnStageKey: _dep, ...rest } = item;
+            void _dep;
+            return rest;
+          });
+          await db.insert(calendarTasks).values(dbRows);
+          await wireClientStageDependencies(db, clientId);
+          if (body.autoAssign === true) {
+            await runMultiClientAutoScheduler({
+              mode: "APPLY",
+              clientIds: [clientId],
+              actorId: admin.id,
+              actorUsername: admin.username,
+              actorRole: admin.role,
+            });
+          }
         }
       }
     }

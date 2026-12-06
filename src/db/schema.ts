@@ -15,6 +15,7 @@ import {
 import type {
   ClientProductionPolicy,
   CycleCloseoutSummary,
+  EmployeeRoleScope,
   OutOfScopeFlag,
   SubActivityItem,
   TaskAuditEntry,
@@ -123,6 +124,7 @@ export const users = pgTable(
       onDelete: "restrict",
     }),
     staffTrack: text("staff_track"),
+    roleScopes: jsonb("role_scopes").$type<EmployeeRoleScope[] | null>(),
     weeklyCapacityHours: integer("weekly_capacity_hours").notNull().default(40),
     unavailableDates: jsonb("unavailable_dates").$type<string[] | null>(),
     createdAt: timestamp("created_at", { withTimezone: true })
@@ -385,6 +387,9 @@ export const calendarTasks = pgTable(
     stageOrder: integer("stage_order"),
     operationalTrack: text("operational_track"),
     cadenceSlot: text("cadence_slot"),
+    requiredRole: text("required_role"),
+    prerequisiteTaskId: integer("prerequisite_task_id"),
+    autoAssignmentNote: text("auto_assignment_note"),
     productionCategory: text("production_category"),
     waveType: text("wave_type"),
     estimatedHours: integer("estimated_hours"),

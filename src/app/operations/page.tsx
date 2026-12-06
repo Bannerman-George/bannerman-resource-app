@@ -97,6 +97,10 @@ async function OperationsContent() {
       finalOutStatus: calendarTasks.finalOutStatus,
       finalOutAssetUrl: calendarTasks.finalOutAssetUrl,
       stageKey: calendarTasks.stageKey,
+      assignedUserId: calendarTasks.assignedUserId,
+      requiredRole: calendarTasks.requiredRole,
+      prerequisiteTaskId: calendarTasks.prerequisiteTaskId,
+      autoAssignmentNote: calendarTasks.autoAssignmentNote,
       followUpCount: calendarTasks.followUpCount,
       approvalDueAt: calendarTasks.approvalDueAt,
       approvalDueDate: calendarTasks.approvalDueDate,
@@ -121,7 +125,13 @@ async function OperationsContent() {
   }));
 
   const activeUsers = await db
-    .select({ id: users.id, username: users.username })
+    .select({
+      id: users.id,
+      username: users.username,
+      staffTrack: users.staffTrack,
+      roleScopes: users.roleScopes,
+      weeklyCapacityHours: users.weeklyCapacityHours,
+    })
     .from(users)
     .where(and(eq(users.accountStatus, "ACTIVE"), ne(users.role, "CLIENT")))
     .orderBy(asc(users.username));

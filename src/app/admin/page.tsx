@@ -42,6 +42,7 @@ async function AdminContent() {
         accountStatus: users.accountStatus,
         clientId: users.clientId,
         staffTrack: users.staffTrack,
+        roleScopes: users.roleScopes,
         weeklyCapacityHours: users.weeklyCapacityHours,
         unavailableDates: users.unavailableDates,
         createdAt: users.createdAt,

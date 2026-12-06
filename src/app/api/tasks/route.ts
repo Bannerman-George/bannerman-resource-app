@@ -10,6 +10,7 @@ import {
 import {
   DEFAULT_CONTENT_PREP_SUBACTIVITIES,
   getContentCycleWeekNumber,
+  getRequiredRoleForTask,
   OUT_OF_SCOPE_OPTIONS,
   resolveClientProductionPolicy,
   STANDARD_WORKFLOW_STAGES,
@@ -17,6 +18,7 @@ import {
   type SubActivityItem,
   type TaskAuditEntry,
 } from "@/lib/content-rollout";
+import { runMultiClientAutoScheduler } from "@/lib/auto-scheduler";
 import { buildTaskAccessCondition, getInternalScope } from "@/lib/internal-scope";
 import { evaluateTaskSchedulingConflicts } from "@/lib/scheduling-conflicts";
 import {
@@ -99,6 +101,9 @@ export async function GET(request: NextRequest) {
         stageOrder: calendarTasks.stageOrder,
         operationalTrack: calendarTasks.operationalTrack,
         cadenceSlot: calendarTasks.cadenceSlot,
+        requiredRole: calendarTasks.requiredRole,
+        prerequisiteTaskId: calendarTasks.prerequisiteTaskId,
+        autoAssignmentNote: calendarTasks.autoAssignmentNote,
         productionCategory: calendarTasks.productionCategory,
         waveType: calendarTasks.waveType,
         estimatedHours: calendarTasks.estimatedHours,
@@ -439,9 +444,28 @@ export async function POST(request: NextRequest) {
       }));
     }
 
+    const requiredRole = getRequiredRoleForTask({
+      requiredRole:
+        typeof body.requiredRole === "string" ? body.requiredRole : null,
+      stageKey,
+      operationalTrack,
+      contentType:
+        typeof body.contentType === "string" ? body.contentType.trim() : null,
+      cadenceSlot,
+      approverRole,
+    });
+    const prerequisiteTaskId =
+      body.prerequisiteTaskId !== undefined &&
+      body.prerequisiteTaskId !== null &&
+      Number.isInteger(Number(body.prerequisiteTaskId)) &&
+      Number(body.prerequisiteTaskId) > 0
+        ? Number(body.prerequisiteTaskId)
+        : null;
+
     const evaluation = await evaluateTaskSchedulingConflicts({
       clientId,
       assignedUserId,
+      requiredRole,
       productionDeadline,
       executionDate,
       approvalDueDate,
@@ -527,6 +551,8 @@ export async function POST(request: NextRequest) {
           stageOrder !== null && Number.isInteger(stageOrder) ? stageOrder : null,
         operationalTrack,
         cadenceSlot,
+        requiredRole,
+        prerequisiteTaskId,
         productionCategory,
         waveType,
         estimatedHours,
@@ -560,6 +586,29 @@ export async function POST(request: NextRequest) {
         createdBy: admin.id,
       })
       .returning();
+
+    if (body.autoAssign === true && assignedUserId === null) {
+      const scheduleRes = await runMultiClientAutoScheduler({
+        mode: "APPLY",
+        clientIds: [clientId],
+        actorId: admin.id,
+        actorUsername: admin.username,
+        actorRole: admin.role,
+      });
+      const [reloaded] = await db
+        .select()
+        .from(calendarTasks)
+        .where(eq(calendarTasks.id, created.id))
+        .limit(1);
+      return NextResponse.json(
+        {
+          task: reloaded ?? created,
+          evaluation,
+          autoScheduleResult: scheduleRes,
+        },
+        { status: 201 }
+      );
+    }
 
     return NextResponse.json({ task: created, evaluation }, { status: 201 });
   } catch (error) {

@@ -1,0 +1,81 @@
+import { NextRequest, NextResponse, connection } from "next/server";
+import {
+  getSchedulerOverviewSnapshot,
+  runMultiClientAutoScheduler,
+  syncDownstreamHandoffs,
+} from "@/lib/auto-scheduler";
+import { AuthGuardError, requireActiveUser } from "@/lib/session-guard";
+
+export async function GET() {
+  await connection();
+
+  try {
+    await requireActiveUser("ADMIN");
+    const snapshot = await getSchedulerOverviewSnapshot();
+    return NextResponse.json(snapshot);
+  } catch (error) {
+    if (error instanceof AuthGuardError) {
+      return NextResponse.json({ error: error.message }, { status: error.status });
+    }
+    console.error("GET /api/scheduler error:", error);
+    return NextResponse.json(
+      { error: "Failed to load scheduler overview." },
+      { status: 500 }
+    );
+  }
+}
+
+export async function POST(request: NextRequest) {
+  try {
+    const admin = await requireActiveUser("ADMIN");
+
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 });
+    }
+
+    const mode = body.mode === "APPLY" ? "APPLY" : "PREVIEW";
+    const action =
+      body.action === "GENERATE_CYCLES_AND_ASSIGN" ||
+      body.action === "SYNC_HANDOFFS"
+        ? body.action
+        : "AUTO_ASSIGN_PENDING";
+
+    const clientIds: number[] | undefined = Array.isArray(body.clientIds)
+      ? body.clientIds
+          .map((id: unknown) => Number(id))
+          .filter((n: number) => Number.isInteger(n) && n > 0)
+      : undefined;
+
+    if (action === "SYNC_HANDOFFS") {
+      const handoffs = await syncDownstreamHandoffs({
+        clientId:
+          clientIds && clientIds.length === 1 ? clientIds[0] : undefined,
+        actorUsername: admin.username,
+        actorRole: admin.role,
+        apply: mode === "APPLY",
+      });
+      return NextResponse.json({ mode, handoffs });
+    }
+
+    const result = await runMultiClientAutoScheduler({
+      mode,
+      action,
+      clientIds,
+      actorId: admin.id,
+      actorUsername: admin.username,
+      actorRole: admin.role,
+    });
+
+    return NextResponse.json(result);
+  } catch (error) {
+    if (error instanceof AuthGuardError) {
+      return NextResponse.json({ error: error.message }, { status: error.status });
+    }
+    console.error("POST /api/scheduler error:", error);
+    return NextResponse.json(
+      { error: "Failed to run multi-client scheduler." },
+      { status: 500 }
+    );
+  }
+}

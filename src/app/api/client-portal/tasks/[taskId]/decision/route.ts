@@ -2,7 +2,14 @@ import { NextRequest, NextResponse } from "next/server";
 import { and, desc, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { calendarTasks, finalOutApprovals } from "@/db/schema";
-import { OUT_OF_SCOPE_OPTIONS } from "@/lib/content-rollout";
+import {
+  getRequiredRoleForTask,
+  OUT_OF_SCOPE_OPTIONS,
+} from "@/lib/content-rollout";
+import {
+  runMultiClientAutoScheduler,
+  syncDownstreamHandoffs,
+} from "@/lib/auto-scheduler";
 import { AuthGuardError, requireClientTenant } from "@/lib/session-guard";
 
 export async function POST(
@@ -200,6 +207,8 @@ export async function POST(
               stageOrder: existing.stageOrder,
               operationalTrack: existing.operationalTrack,
               cadenceSlot: existing.cadenceSlot,
+              requiredRole: getRequiredRoleForTask(existing),
+              prerequisiteTaskId: existing.prerequisiteTaskId,
               productionCategory: existing.productionCategory,
               waveType: existing.waveType,
               estimatedHours: Math.max(2, Math.round((existing.estimatedHours ?? 4) / 2)),
@@ -243,10 +252,31 @@ export async function POST(
       }
     );
 
+    const handoffs = await syncDownstreamHandoffs({
+      clientId: tenant.clientId,
+      actorUsername: tenant.username,
+      actorRole: "CLIENT",
+      apply: true,
+    });
+
+    // When client explicitly approves Final Out, auto-assign any newly unblocked downstream tasks (e.g. SCHEDULING)
+    let autoScheduleResult = null;
+    if (isApproved) {
+      autoScheduleResult = await runMultiClientAutoScheduler({
+        mode: "APPLY",
+        clientIds: [tenant.clientId],
+        actorId: tenant.userId,
+        actorUsername: tenant.username,
+        actorRole: "CLIENT",
+      });
+    }
+
     return NextResponse.json({
       task: updatedTask,
       approvalEvent,
       revisionTask,
+      handoffs,
+      autoScheduleResult,
       clientRevisionCount: nextClientRevisionCount,
       includedRevisionRounds: tenant.productionPolicy.includedRevisionRounds,
       overRevisionLimit,

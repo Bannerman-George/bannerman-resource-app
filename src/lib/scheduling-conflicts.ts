@@ -4,6 +4,7 @@ import { calendarTasks, clients, users } from "@/db/schema";
 import {
   addDaysYmd,
   getUtcDayOfWeek,
+  normalizeEmployeeRoleScopes,
   parseYmdUtcMs,
   proposeNextValidOperationalDate,
   resolveClientProductionPolicy,
@@ -18,6 +19,7 @@ export interface SchedulingConflictItem {
     | "CAPACITY_EXCEEDED"
     | "CREW_SHOOT_CLASH"
     | "LOCATION_CLASH"
+    | "ROLE_SCOPE_MISMATCH"
     | "OUT_OF_SCOPE_SHOOT"
     | "OUT_OF_SCOPE_DELIVERABLES";
   severity: "warning" | "conflict";
@@ -42,7 +44,7 @@ export interface SchedulingEvaluationResult {
   weeklyCapacityHours: number | null;
 }
 
-function getMondayOfWeek(ymd: string): string {
+export function getMondayOfWeek(ymd: string): string {
   const clean = ymd.slice(0, 10);
   const dow = getUtcDayOfWeek(clean);
   if (dow === null) return clean;
@@ -53,6 +55,7 @@ function getMondayOfWeek(ymd: string): string {
 export async function evaluateTaskSchedulingConflicts(params: {
   clientId: number;
   assignedUserId?: number | null;
+  requiredRole?: string | null;
   excludeTaskId?: number | null;
   productionDeadline?: string | null;
   executionDate?: string | null;
@@ -166,20 +169,10 @@ export async function evaluateTaskSchedulingConflicts(params: {
         "Extra Shoot selected — flag for out-of-scope review before confirming assignment.",
       suggestedOutOfScopeCode: "EXTRA_SHOOT_DAY",
     });
-  } else if (
-    params.stageKey === "SHOOT" ||
-    params.productionCategory === "MONTHLY_SHOOT" ||
-    params.productionCategory === "GROWTH_SHOOT"
-  ) {
+  } else if (params.stageKey === "SHOOT") {
     const distinctShootDates = new Set(
       activeClientTasks
-        .filter(
-          (t) =>
-            (t.stageKey === "SHOOT" ||
-              t.productionCategory === "MONTHLY_SHOOT" ||
-              t.productionCategory === "GROWTH_SHOOT") &&
-            t.executionDate
-        )
+        .filter((t) => t.stageKey === "SHOOT" && t.executionDate)
         .map((t) => String(t.executionDate).slice(0, 10))
     );
     const currentExec = params.executionDate?.slice(0, 10);
@@ -236,6 +229,9 @@ export async function evaluateTaskSchedulingConflicts(params: {
       .select({
         id: users.id,
         username: users.username,
+        role: users.role,
+        roleScopes: users.roleScopes,
+        staffTrack: users.staffTrack,
         weeklyCapacityHours: users.weeklyCapacityHours,
         unavailableDates: users.unavailableDates,
       })
@@ -245,6 +241,23 @@ export async function evaluateTaskSchedulingConflicts(params: {
 
     if (assignee) {
       weeklyCapacityHours = assignee.weeklyCapacityHours;
+      if (params.requiredRole) {
+        const scopes = normalizeEmployeeRoleScopes(
+          assignee.roleScopes,
+          assignee.staffTrack
+        );
+        const matchesRole =
+          scopes.includes(params.requiredRole as never) ||
+          (params.requiredRole === "ADMIN_OPERATIONS" && assignee.role === "ADMIN");
+        if (!matchesRole) {
+          conflicts.push({
+            code: "ROLE_SCOPE_MISMATCH",
+            severity: "warning",
+            field: "assignedUserId",
+            message: `${assignee.username} does not hold the required role scope (${params.requiredRole}).`,
+          });
+        }
+      }
       const unavailable = new Set(assignee.unavailableDates ?? []);
       const checkDates = [
         params.executionDate?.slice(0, 10),

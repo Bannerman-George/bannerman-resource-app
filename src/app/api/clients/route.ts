@@ -25,6 +25,10 @@ import {
 } from "@/lib/content-rollout";
 import { getInternalScope } from "@/lib/internal-scope";
 import {
+  runMultiClientAutoScheduler,
+  wireClientStageDependencies,
+} from "@/lib/auto-scheduler";
+import {
   AuthGuardError,
   requireActiveUser,
   requireInternalUser,
@@ -385,7 +389,22 @@ export async function POST(request: NextRequest) {
             holidayDates,
           });
           if (starterTasks.length > 0) {
-            await db.insert(calendarTasks).values(starterTasks);
+            const dbRows = starterTasks.map((item) => {
+              const { dependsOnStageKey: _dep, ...rest } = item;
+              void _dep;
+              return rest;
+            });
+            await db.insert(calendarTasks).values(dbRows);
+            await wireClientStageDependencies(db, created.id);
+            if (body.autoAssign === true && validAssigneeId === null) {
+              await runMultiClientAutoScheduler({
+                mode: "APPLY",
+                clientIds: [created.id],
+                actorId: admin.id,
+                actorUsername: admin.username,
+                actorRole: admin.role,
+              });
+            }
           }
         }
       }

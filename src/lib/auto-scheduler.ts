@@ -1,0 +1,1081 @@
+import { and, asc, eq, inArray, ne } from "drizzle-orm";
+import { db } from "@/db";
+import {
+  calendarTasks,
+  clientAssignments,
+  clients,
+  clientWorkflowStages,
+  users,
+} from "@/db/schema";
+import {
+  addDaysYmd,
+  buildStarterTasksForStages,
+  DEFAULT_CONTENT_PREP_SUBACTIVITIES,
+  getDependsOnStageKey,
+  getNextMondayYmd,
+  getRequiredRoleForTask,
+  normalizeEmployeeRoleScopes,
+  parseYmdUtcMs,
+  proposeNextValidOperationalDate,
+  resolveClientProductionPolicy,
+  STANDARD_WORKFLOW_STAGES,
+  type EmployeeRoleScope,
+  type TaskAuditEntry,
+  type TaskExceptionStatus,
+} from "@/lib/content-rollout";
+import { getMondayOfWeek } from "@/lib/scheduling-conflicts";
+
+export interface SchedulerCandidateUser {
+  id: number;
+  username: string;
+  role: "ADMIN" | "USER" | "CLIENT";
+  roleScopes: EmployeeRoleScope[];
+  weeklyCapacityHours: number;
+  unavailableDates: Set<string>;
+}
+
+export interface AutoAssignmentItem {
+  taskId: number;
+  clientId: number;
+  clientName: string;
+  title: string;
+  stageKey: string | null;
+  requiredRole: EmployeeRoleScope;
+  assignedUserId: number;
+  assignedUsername: string;
+  weekStart: string;
+  hoursAdded: number;
+  utilizationBeforePct: number;
+  utilizationAfterPct: number;
+  weeklyCapacityHours: number;
+  continuityMatch: boolean;
+  reason: string;
+  scopeWarnings: string[];
+}
+
+export interface AutoConflictItem {
+  taskId: number;
+  clientId: number;
+  clientName: string;
+  title: string;
+  stageKey: string | null;
+  requiredRole: EmployeeRoleScope;
+  reason: string;
+  conflictCodes: string[];
+  suggestedDates: Record<string, string>;
+  recommendedAction: string;
+}
+
+export interface DownstreamHandoffEvent {
+  taskId: number;
+  clientId: number;
+  clientName: string;
+  title: string;
+  action: "UNBLOCKED" | "BLOCKED" | "REBLOCKED_REVISION" | "READY_ASSIGNED";
+  detail: string;
+}
+
+export interface StaffWeekUtilization {
+  userId: number;
+  username: string;
+  role: "ADMIN" | "USER" | "CLIENT";
+  roleScopes: EmployeeRoleScope[];
+  weeklyCapacityHours: number;
+  weekStart: string;
+  assignedHours: number;
+  utilizationPct: number;
+  taskCount: number;
+}
+
+export interface AutoScheduleResult {
+  mode: "PREVIEW" | "APPLY";
+  generatedTaskCount: number;
+  assignments: AutoAssignmentItem[];
+  conflicts: AutoConflictItem[];
+  handoffs: DownstreamHandoffEvent[];
+  staffUtilization: StaffWeekUtilization[];
+}
+
+function userHasScope(
+  user: SchedulerCandidateUser,
+  requiredRole: EmployeeRoleScope
+): boolean {
+  if (user.roleScopes.includes(requiredRole)) return true;
+  if (requiredRole === "ADMIN_OPERATIONS" && user.role === "ADMIN") {
+    return true;
+  }
+  return false;
+}
+
+function isPhysicalShootTask(task: {
+  stageKey: string | null;
+  cadenceSlot: string | null;
+  productionCategory: string | null;
+}): boolean {
+  return (
+    task.stageKey === "SHOOT" ||
+    task.cadenceSlot === "MON_TUE_PERMANENT_SHOOT" ||
+    task.cadenceSlot === "FRI_PIECE_WORK_SHOOT" ||
+    task.productionCategory === "EXTRA_SHOOT"
+  );
+}
+
+function getAnchorWeekStart(task: {
+  executionDate: string | null;
+  productionDeadline: string | null;
+  publishDate: string | null;
+  scheduleDate: string;
+}): string {
+  const anchor =
+    task.executionDate ||
+    task.productionDeadline ||
+    task.publishDate ||
+    task.scheduleDate;
+  return getMondayOfWeek(String(anchor).slice(0, 10));
+}
+
+function normalizeYmd(val: unknown): string | null {
+  if (!val) return null;
+  return String(val).slice(0, 10);
+}
+
+async function loadSchedulerContext(clientIdsFilter?: number[]) {
+  const activeUsersRaw = await db
+    .select({
+      id: users.id,
+      username: users.username,
+      role: users.role,
+      roleScopes: users.roleScopes,
+      staffTrack: users.staffTrack,
+      weeklyCapacityHours: users.weeklyCapacityHours,
+      unavailableDates: users.unavailableDates,
+    })
+    .from(users)
+    .where(and(eq(users.accountStatus, "ACTIVE"), ne(users.role, "CLIENT")))
+    .orderBy(asc(users.id));
+
+  const candidates: SchedulerCandidateUser[] = activeUsersRaw.map((u) => ({
+    id: u.id,
+    username: u.username,
+    role: u.role,
+    roleScopes: normalizeEmployeeRoleScopes(u.roleScopes, u.staffTrack),
+    weeklyCapacityHours: u.weeklyCapacityHours,
+    unavailableDates: new Set(
+      Array.isArray(u.unavailableDates) ? u.unavailableDates : []
+    ),
+  }));
+
+  const clientRows = await db
+    .select()
+    .from(clients)
+    .where(
+      clientIdsFilter && clientIdsFilter.length > 0
+        ? inArray(clients.id, clientIdsFilter)
+        : eq(clients.isArchived, false)
+    )
+    .orderBy(asc(clients.id));
+
+  const assignmentRows = await db
+    .select({
+      clientId: clientAssignments.clientId,
+      userId: clientAssignments.userId,
+    })
+    .from(clientAssignments);
+
+  const clientAssignmentSet = new Set(
+    assignmentRows.map((a) => `${a.clientId}:${a.userId}`)
+  );
+
+  const allTasks = await db
+    .select()
+    .from(calendarTasks)
+    .orderBy(
+      asc(calendarTasks.scheduleDate),
+      asc(calendarTasks.stageOrder),
+      asc(calendarTasks.id)
+    );
+
+  return { candidates, clientRows, clientAssignmentSet, allTasks };
+}
+
+/**
+ * Links starter tasks inserted for a client cycle via prerequisiteTaskId based
+ * on stage dependencies (CONTENT_PREPARATION -> CONTENT_CONFIRMATION -> PRE_PRODUCTION -> SHOOT -> EDIT -> FINAL_OUT -> SCHEDULING).
+ */
+export async function wireClientStageDependencies(
+  txOrDb: Pick<typeof db, "select" | "update">,
+  clientId: number
+): Promise<void> {
+  const clientTasks = await txOrDb
+    .select({
+      id: calendarTasks.id,
+      stageKey: calendarTasks.stageKey,
+      prerequisiteTaskId: calendarTasks.prerequisiteTaskId,
+      weekNumber: calendarTasks.weekNumber,
+      cadenceSlot: calendarTasks.cadenceSlot,
+    })
+    .from(calendarTasks)
+    .where(eq(calendarTasks.clientId, clientId))
+    .orderBy(asc(calendarTasks.weekNumber), asc(calendarTasks.id));
+
+  const latestByStage = new Map<string, number>();
+  for (const t of clientTasks) {
+    if (
+      t.stageKey &&
+      !t.cadenceSlot?.startsWith("WEEK4_NEXT_CYCLE") &&
+      !latestByStage.has(t.stageKey)
+    ) {
+      latestByStage.set(t.stageKey, t.id);
+    }
+  }
+
+  for (const t of clientTasks) {
+    if (t.prerequisiteTaskId) continue;
+    if (t.cadenceSlot?.startsWith("WEEK4_NEXT_CYCLE")) continue;
+    const depStage = getDependsOnStageKey(t.stageKey);
+    if (!depStage) continue;
+    const prereqId = latestByStage.get(depStage);
+    if (prereqId && prereqId !== t.id) {
+      await txOrDb
+        .update(calendarTasks)
+        .set({ prerequisiteTaskId: prereqId })
+        .where(eq(calendarTasks.id, t.id));
+    }
+  }
+}
+
+/**
+ * Evaluates and advances or blocks downstream tasks based on prerequisite
+ * completion, Admin verification, and explicit Client Approval gates.
+ */
+export async function syncDownstreamHandoffs(params: {
+  clientId?: number;
+  actorUsername: string;
+  actorRole: string;
+  apply: boolean;
+}): Promise<DownstreamHandoffEvent[]> {
+  const { clientRows, allTasks } = await loadSchedulerContext(
+    params.clientId ? [params.clientId] : undefined
+  );
+  const clientById = new Map(clientRows.map((c) => [c.id, c]));
+  const taskById = new Map(allTasks.map((t) => [t.id, t]));
+  const events: DownstreamHandoffEvent[] = [];
+  const nowIso = new Date().toISOString();
+
+  for (const task of allTasks) {
+    if (params.clientId && task.clientId !== params.clientId) continue;
+    if (!task.prerequisiteTaskId) continue;
+    if (task.exceptionStatus === "CANCELLED" || task.executionStatus === "COMPLETE") {
+      continue;
+    }
+
+    const prereq = taskById.get(task.prerequisiteTaskId);
+    if (!prereq) continue;
+
+    const client = clientById.get(task.clientId);
+    if (!client || client.isArchived || client.cycleStatus === "CLOSED") continue;
+
+    const requiresClientApprovalGate =
+      task.stageKey === "SCHEDULING" || prereq.stageKey === "FINAL_OUT";
+
+    const prereqOverdueOrRevision =
+      prereq.exceptionStatus === "OVERDUE" ||
+      prereq.finalOutStatus === "ADMIN_CHANGES_REQUESTED" ||
+      prereq.finalOutStatus === "CLIENT_CHANGES_REQUESTED";
+
+    const prereqSatisfied = requiresClientApprovalGate
+      ? prereq.isAdminVerified === true &&
+        prereq.finalOutStatus === "APPROVED" &&
+        prereq.approvedAt !== null
+      : prereq.executionStatus === "COMPLETE" ||
+        (prereq.isAdminVerified === true && prereq.finalOutStatus === "APPROVED");
+
+    const priorLog = Array.isArray(task.activityLog) ? task.activityLog : [];
+
+    if (prereqOverdueOrRevision) {
+      const nextNote =
+        prereq.exceptionStatus === "OVERDUE"
+          ? `Blocked: upstream "${prereq.title}" client approval is overdue (silence does not approve).`
+          : `Blocked: upstream "${prereq.title}" is in revision (${prereq.finalOutStatus}).`;
+      const needsUpdate =
+        task.exceptionStatus !== "BLOCKED" ||
+        !task.isAtRisk ||
+        task.autoAssignmentNote !== nextNote;
+
+      if (needsUpdate) {
+        const actionType =
+          prereq.finalOutStatus === "CLIENT_CHANGES_REQUESTED"
+            ? "REBLOCKED_REVISION"
+            : "BLOCKED";
+        events.push({
+          taskId: task.id,
+          clientId: task.clientId,
+          clientName: client.name,
+          title: task.title,
+          action: actionType,
+          detail: nextNote,
+        });
+        if (params.apply) {
+          const auditEntry: TaskAuditEntry = {
+            at: nowIso,
+            actorUsername: params.actorUsername,
+            actorRole: params.actorRole,
+            action:
+              actionType === "REBLOCKED_REVISION"
+                ? "DOWNSTREAM_BLOCKED_BY_REVISION"
+                : "DOWNSTREAM_BLOCKED_PREREQUISITE",
+            reason: nextNote,
+            delayAttribution:
+              prereq.delayAttribution === "INTERNAL_DELAY"
+                ? "INTERNAL_DELAY"
+                : "CLIENT_DELAY",
+          };
+          await db
+            .update(calendarTasks)
+            .set({
+              exceptionStatus: "BLOCKED",
+              isAtRisk: true,
+              delayAttribution:
+                prereq.delayAttribution === "INTERNAL_DELAY"
+                  ? "INTERNAL_DELAY"
+                  : "CLIENT_DELAY",
+              autoAssignmentNote: nextNote,
+              activityLog: [...priorLog, auditEntry],
+              updatedAt: new Date(),
+            })
+            .where(eq(calendarTasks.id, task.id));
+        }
+      }
+      continue;
+    }
+
+    if (prereqSatisfied && (task.exceptionStatus === "BLOCKED" || task.isAtRisk)) {
+      const detail = `Unlocked: prerequisite "${prereq.title}" satisfied; ready for ${getRequiredRoleForTask(task)}.`;
+      events.push({
+        taskId: task.id,
+        clientId: task.clientId,
+        clientName: client.name,
+        title: task.title,
+        action: "UNBLOCKED",
+        detail,
+      });
+      if (params.apply) {
+        const auditEntry: TaskAuditEntry = {
+          at: nowIso,
+          actorUsername: params.actorUsername,
+          actorRole: params.actorRole,
+          action: "DOWNSTREAM_HANDOFF_READY",
+          reason: detail,
+          delayAttribution: "NONE",
+        };
+        await db
+          .update(calendarTasks)
+          .set({
+            exceptionStatus: null,
+            isAtRisk: false,
+            delayAttribution: "NONE",
+            autoAssignmentNote: detail,
+            activityLog: [...priorLog, auditEntry],
+            updatedAt: new Date(),
+          })
+          .where(eq(calendarTasks.id, task.id));
+      }
+    } else if (!prereqSatisfied && task.stageKey === "SCHEDULING" && task.exceptionStatus === null) {
+      // Keep scheduling gated until Final Out has Admin verification + explicit Client approval
+      const detail = `Awaiting upstream Admin + Client approval on "${prereq.title}" before scheduling/publishing.`;
+      events.push({
+        taskId: task.id,
+        clientId: task.clientId,
+        clientName: client.name,
+        title: task.title,
+        action: "BLOCKED",
+        detail,
+      });
+      if (params.apply) {
+        await db
+          .update(calendarTasks)
+          .set({
+            exceptionStatus: "BLOCKED",
+            autoAssignmentNote: detail,
+            updatedAt: new Date(),
+          })
+          .where(eq(calendarTasks.id, task.id));
+      }
+    }
+  }
+
+  return events;
+}
+
+/**
+ * Deterministic multi-client, multi-role auto-scheduler.
+ * Supports PREVIEW (dry-run) and APPLY (persists assignments, conflicts, and handoffs).
+ */
+export async function runMultiClientAutoScheduler(params: {
+  mode: "PREVIEW" | "APPLY";
+  action?: "AUTO_ASSIGN_PENDING" | "GENERATE_CYCLES_AND_ASSIGN";
+  clientIds?: number[];
+  actorId: number;
+  actorUsername: string;
+  actorRole: string;
+}): Promise<AutoScheduleResult> {
+  const action = params.action ?? "AUTO_ASSIGN_PENDING";
+  let generatedTaskCount = 0;
+
+  if (params.mode === "APPLY" && action === "GENERATE_CYCLES_AND_ASSIGN") {
+    const targetClients = await db
+      .select()
+      .from(clients)
+      .where(
+        params.clientIds && params.clientIds.length > 0
+          ? inArray(clients.id, params.clientIds)
+          : eq(clients.isArchived, false)
+      );
+
+    for (const c of targetClients) {
+      if (c.isArchived || c.cycleStatus === "CLOSED") continue;
+      const existingClientTasks = await db
+        .select({ id: calendarTasks.id })
+        .from(calendarTasks)
+        .where(eq(calendarTasks.clientId, c.id))
+        .limit(1);
+      if (existingClientTasks.length > 0) continue;
+
+      const stageRows = await db
+        .select({
+          stageKey: clientWorkflowStages.stageKey,
+          label: clientWorkflowStages.label,
+          sortOrder: clientWorkflowStages.sortOrder,
+          isEnabled: clientWorkflowStages.isEnabled,
+        })
+        .from(clientWorkflowStages)
+        .where(
+          and(
+            eq(clientWorkflowStages.clientId, c.id),
+            eq(clientWorkflowStages.isEnabled, true)
+          )
+        )
+        .orderBy(asc(clientWorkflowStages.sortOrder));
+
+      const effectiveStages =
+        stageRows.length > 0
+          ? stageRows
+          : STANDARD_WORKFLOW_STAGES.map((s) => ({
+              stageKey: s.key,
+              label: s.label,
+              sortOrder: s.order,
+            }));
+
+      const cycleStart =
+        c.startDate
+          ? String(c.startDate).slice(0, 10)
+          : getNextMondayYmd(new Date().toISOString().slice(0, 10));
+
+      const starterPayloads = buildStarterTasksForStages({
+        clientId: c.id,
+        clientName: c.name,
+        planTier: c.planTier,
+        stages: effectiveStages,
+        baseStartDate: cycleStart,
+        assignedUserId: null,
+        createdBy: params.actorId,
+        defaultContentPrepSubActivities: DEFAULT_CONTENT_PREP_SUBACTIVITIES,
+        sundayExceptionAllowed: Boolean(c.sundayExceptionAllowed),
+        holidayDates: Array.isArray(c.holidayDates) ? c.holidayDates : [],
+      });
+
+      if (starterPayloads.length > 0) {
+        const cleanToInsert = starterPayloads.map((item) => {
+          const { dependsOnStageKey: _dep, ...dbRow } = item;
+          void _dep;
+          return dbRow;
+        });
+        await db.insert(calendarTasks).values(cleanToInsert);
+        await wireClientStageDependencies(db, c.id);
+        generatedTaskCount += cleanToInsert.length;
+      }
+    }
+  }
+
+  // First sync downstream handoffs so unlocked tasks can be auto-assigned
+  const handoffs = await syncDownstreamHandoffs({
+    clientId:
+      params.clientIds && params.clientIds.length === 1
+        ? params.clientIds[0]
+        : undefined,
+    actorUsername: params.actorUsername,
+    actorRole: params.actorRole,
+    apply: params.mode === "APPLY",
+  });
+
+  const { candidates, clientRows, clientAssignmentSet, allTasks } =
+    await loadSchedulerContext();
+  const clientById = new Map(clientRows.map((c) => [c.id, c]));
+  const targetClientSet =
+    params.clientIds && params.clientIds.length > 0
+      ? new Set(params.clientIds)
+      : null;
+
+  // Build baseline workload, shoot dates, location bookings, and continuity maps from ALL active tasks across clients
+  const userWeekHours = new Map<string, number>();
+  const userWeekTaskCount = new Map<string, number>();
+  const userShootDates = new Set<string>(); // `${userId}:${ymd}`
+  const locationBookings = new Map<string, { taskId: number; clientId: number; title: string }>(); // `${ymd}:${loc}`
+  const clientUserAssignedTaskSet = new Set<string>(); // `${clientId}:${userId}`
+  const weekStartsSeen = new Set<string>();
+
+  for (const t of allTasks) {
+    if (t.exceptionStatus === "CANCELLED") continue;
+    const wk = getAnchorWeekStart(t);
+    weekStartsSeen.add(wk);
+    const hrs = Math.max(0, t.estimatedHours ?? 4);
+    if (t.assignedUserId) {
+      clientUserAssignedTaskSet.add(`${t.clientId}:${t.assignedUserId}`);
+      const key = `${t.assignedUserId}:${wk}`;
+      userWeekHours.set(key, (userWeekHours.get(key) ?? 0) + hrs);
+      userWeekTaskCount.set(key, (userWeekTaskCount.get(key) ?? 0) + 1);
+      if (isPhysicalShootTask(t) && t.executionDate) {
+        userShootDates.add(
+          `${t.assignedUserId}:${String(t.executionDate).slice(0, 10)}`
+        );
+      }
+    }
+    if (t.executionDate && t.shootLocation?.trim()) {
+      const execYmd = String(t.executionDate).slice(0, 10);
+      const locKey = `${execYmd}:${t.shootLocation.trim().toLowerCase()}`;
+      if (!locationBookings.has(locKey)) {
+        locationBookings.set(locKey, {
+          taskId: t.id,
+          clientId: t.clientId,
+          title: t.title,
+        });
+      }
+    }
+  }
+
+  // Track client package counts so we can attach non-blocking scope warnings
+  const clientShootDates = new Map<number, Set<string>>();
+  const clientReelsCount = new Map<number, number>();
+  const clientPostersCount = new Map<number, number>();
+  for (const t of allTasks) {
+    if (t.exceptionStatus === "CANCELLED") continue;
+    if (isPhysicalShootTask(t) && t.executionDate) {
+      const s = clientShootDates.get(t.clientId) ?? new Set<string>();
+      s.add(String(t.executionDate).slice(0, 10));
+      clientShootDates.set(t.clientId, s);
+    }
+    const ctype = (t.contentType ?? "").toLowerCase();
+    if (ctype.includes("reel") || ctype.includes("video")) {
+      clientReelsCount.set(t.clientId, (clientReelsCount.get(t.clientId) ?? 0) + 1);
+    } else if (ctype.includes("poster") || ctype.includes("graphic")) {
+      clientPostersCount.set(
+        t.clientId,
+        (clientPostersCount.get(t.clientId) ?? 0) + 1
+      );
+    }
+  }
+
+  const taskById = new Map(allTasks.map((t) => [t.id, t]));
+  const assignments: AutoAssignmentItem[] = [];
+  const conflicts: AutoConflictItem[] = [];
+  const nowIso = new Date().toISOString();
+
+  // Consider unassigned, non-cancelled, non-complete tasks belonging to active non-archived, non-closed clients
+  const pendingTasks = allTasks.filter((t) => {
+    if (t.assignedUserId !== null) return false;
+    if (t.exceptionStatus === "CANCELLED" || t.executionStatus === "COMPLETE") {
+      return false;
+    }
+    if (targetClientSet && !targetClientSet.has(t.clientId)) return false;
+    const client = clientById.get(t.clientId);
+    if (!client || client.isArchived || client.cycleStatus === "CLOSED") {
+      return false;
+    }
+    return true;
+  });
+
+  for (const task of pendingTasks) {
+    const client = clientById.get(task.clientId)!;
+    const requiredRole = getRequiredRoleForTask(task);
+    const weekStart = getAnchorWeekStart(task);
+    weekStartsSeen.add(weekStart);
+    const taskHours = Math.max(0, task.estimatedHours ?? 4);
+    const execYmd = normalizeYmd(task.executionDate);
+    const prodYmd = normalizeYmd(task.productionDeadline);
+    const appYmd = normalizeYmd(task.approvalDueDate);
+    const pubYmd = normalizeYmd(task.publishDate);
+
+    // 1. Check operational calendar dates (never silently overwrite existing task dates)
+    const opOpts = {
+      sundayExceptionAllowed: Boolean(client.sundayExceptionAllowed),
+      holidayDates: Array.isArray(client.holidayDates) ? client.holidayDates : [],
+    };
+    const suggestedDates: Record<string, string> = {};
+    const dateCollisionReasons: string[] = [];
+    const dateCodes: string[] = [];
+
+    for (const [field, ymd] of [
+      ["productionDeadline", prodYmd],
+      ["executionDate", execYmd],
+      ["approvalDueDate", appYmd],
+      ["publishDate", pubYmd],
+    ] as const) {
+      if (!ymd) continue;
+      const check = proposeNextValidOperationalDate(ymd, opOpts);
+      if (!check.valid) {
+        suggestedDates[field] = check.suggestedDate;
+        dateCodes.push(
+          check.reason === "HOLIDAY"
+            ? "HOLIDAY_COLLISION"
+            : "SUNDAY_NON_OPERATIONAL"
+        );
+        dateCollisionReasons.push(
+          `${field} (${ymd}) lands on ${check.reason === "HOLIDAY" ? "a holiday" : "Sunday (non-operational)"}; proposed: ${check.suggestedDate}`
+        );
+      }
+    }
+
+    if (dateCollisionReasons.length > 0) {
+      const reason = dateCollisionReasons.join(" | ");
+      conflicts.push({
+        taskId: task.id,
+        clientId: task.clientId,
+        clientName: client.name,
+        title: task.title,
+        stageKey: task.stageKey,
+        requiredRole,
+        reason,
+        conflictCodes: Array.from(new Set(dateCodes)),
+        suggestedDates,
+        recommendedAction:
+          "Confirm proposed operational dates before assigning or releasing work.",
+      });
+      if (params.mode === "APPLY") {
+        await recordConflictNote(
+          task.id,
+          task.activityLog,
+          task.exceptionStatus,
+          reason,
+          params.actorUsername,
+          params.actorRole,
+          nowIso
+        );
+      }
+      continue;
+    }
+
+    // 2. Check upstream prerequisite block before assigning execution-gated work if blocked by client overdue/revision
+    if (task.prerequisiteTaskId) {
+      const prereq = taskById.get(task.prerequisiteTaskId);
+      if (
+        prereq &&
+        (prereq.exceptionStatus === "OVERDUE" ||
+          prereq.finalOutStatus === "CLIENT_CHANGES_REQUESTED")
+      ) {
+        const reason = `Upstream prerequisite "${prereq.title}" is ${prereq.exceptionStatus === "OVERDUE" ? "Client Approval Overdue" : "in client revision"}.`;
+        conflicts.push({
+          taskId: task.id,
+          clientId: task.clientId,
+          clientName: client.name,
+          title: task.title,
+          stageKey: task.stageKey,
+          requiredRole,
+          reason,
+          conflictCodes: ["PREREQUISITE_BLOCKED"],
+          suggestedDates: {},
+          recommendedAction:
+            "Resolve client approval or complete upstream revision first.",
+        });
+        continue;
+      }
+    }
+
+    // 3. Location clash check on shoot date across different clients
+    if (isPhysicalShootTask(task) && execYmd && task.shootLocation?.trim()) {
+      const locKey = `${execYmd}:${task.shootLocation.trim().toLowerCase()}`;
+      const existingLoc = locationBookings.get(locKey);
+      if (existingLoc && existingLoc.taskId !== task.id && existingLoc.clientId !== task.clientId) {
+        const reason = `Location "${task.shootLocation.trim()}" on ${execYmd} clashes with "${existingLoc.title}".`;
+        conflicts.push({
+          taskId: task.id,
+          clientId: task.clientId,
+          clientName: client.name,
+          title: task.title,
+          stageKey: task.stageKey,
+          requiredRole,
+          reason,
+          conflictCodes: ["LOCATION_CLASH"],
+          suggestedDates: {
+            executionDate: proposeNextValidOperationalDate(
+              addDaysYmd(execYmd, 1),
+              opOpts
+            ).suggestedDate,
+          },
+          recommendedAction: "Move shoot date or assign an alternate shoot location.",
+        });
+        if (params.mode === "APPLY") {
+          await recordConflictNote(
+            task.id,
+            task.activityLog,
+            task.exceptionStatus,
+            reason,
+            params.actorUsername,
+            params.actorRole,
+            nowIso
+          );
+        }
+        continue;
+      }
+    }
+
+    // 4. Filter eligible multi-role staff
+    const roleMatches = candidates.filter((u) => userHasScope(u, requiredRole));
+    if (roleMatches.length === 0) {
+      const reason = `No active staff member holds required role "${requiredRole}".`;
+      conflicts.push({
+        taskId: task.id,
+        clientId: task.clientId,
+        clientName: client.name,
+        title: task.title,
+        stageKey: task.stageKey,
+        requiredRole,
+        reason,
+        conflictCodes: ["NO_ROLE_CANDIDATE"],
+        suggestedDates: {},
+        recommendedAction: `Assign ${requiredRole} scope to an active staff member in /admin.`,
+      });
+      if (params.mode === "APPLY") {
+        await recordConflictNote(
+          task.id,
+          task.activityLog,
+          task.exceptionStatus,
+          reason,
+          params.actorUsername,
+          params.actorRole,
+          nowIso
+        );
+      }
+      continue;
+    }
+
+    const rejectionReasons: string[] = [];
+    const rejectionCodes = new Set<string>();
+    const scoredCandidates: Array<{
+      user: SchedulerCandidateUser;
+      weekHours: number;
+      utilBefore: number;
+      utilAfter: number;
+      continuity: boolean;
+      score: number;
+    }> = [];
+
+    const checkDates = [execYmd, prodYmd].filter((d): d is string => Boolean(d));
+    const taskIsShoot = isPhysicalShootTask(task);
+
+    for (const u of roleMatches) {
+      const unavailHit = checkDates.find((d) => u.unavailableDates.has(d));
+      if (unavailHit) {
+        rejectionCodes.add("EMPLOYEE_UNAVAILABLE");
+        rejectionReasons.push(`${u.username} unavailable on ${unavailHit}`);
+        continue;
+      }
+
+      if (taskIsShoot && execYmd && userShootDates.has(`${u.id}:${execYmd}`)) {
+        rejectionCodes.add("CREW_SHOOT_CLASH");
+        rejectionReasons.push(`${u.username} has a shoot clash on ${execYmd}`);
+        continue;
+      }
+
+      const key = `${u.id}:${weekStart}`;
+      const currentHours = userWeekHours.get(key) ?? 0;
+      if (u.weeklyCapacityHours <= 0 || currentHours + taskHours > u.weeklyCapacityHours) {
+        rejectionCodes.add("CAPACITY_EXCEEDED");
+        rejectionReasons.push(
+          `${u.username} at ${currentHours}/${u.weeklyCapacityHours}h (+${taskHours}h)`
+        );
+        continue;
+      }
+
+      const utilBefore = currentHours / u.weeklyCapacityHours;
+      const utilAfter = (currentHours + taskHours) / u.weeklyCapacityHours;
+      const continuity =
+        clientAssignmentSet.has(`${task.clientId}:${u.id}`) ||
+        clientUserAssignedTaskSet.has(`${task.clientId}:${u.id}`);
+      const score = utilAfter - (continuity ? 0.05 : 0);
+
+      scoredCandidates.push({
+        user: u,
+        weekHours: currentHours,
+        utilBefore,
+        utilAfter,
+        continuity,
+        score,
+      });
+    }
+
+    if (scoredCandidates.length === 0) {
+      const reason = `No ${requiredRole} candidate has open availability/capacity (${weekStart}): ${rejectionReasons.join("; ")}.`;
+      conflicts.push({
+        taskId: task.id,
+        clientId: task.clientId,
+        clientName: client.name,
+        title: task.title,
+        stageKey: task.stageKey,
+        requiredRole,
+        reason,
+        conflictCodes: Array.from(rejectionCodes),
+        suggestedDates: {},
+        recommendedAction:
+          "Increase weekly capacity, adjust leave dates, reschedule task to next operational week, or reassign manually.",
+      });
+      if (params.mode === "APPLY") {
+        await recordConflictNote(
+          task.id,
+          task.activityLog,
+          task.exceptionStatus,
+          reason,
+          params.actorUsername,
+          params.actorRole,
+          nowIso
+        );
+      }
+      continue;
+    }
+
+    scoredCandidates.sort((a, b) => {
+      if (Math.abs(a.score - b.score) > 1e-9) return a.score - b.score;
+      if (a.weekHours !== b.weekHours) return a.weekHours - b.weekHours;
+      return a.user.id - b.user.id;
+    });
+
+    const chosen = scoredCandidates[0];
+
+    // Check package scope warnings (non-blocking)
+    const policy = resolveClientProductionPolicy(
+      client.planTier,
+      client.productionPolicy
+    );
+    const scopeWarnings: string[] = [];
+    if (task.productionCategory === "EXTRA_SHOOT") {
+      scopeWarnings.push("EXTRA_SHOOT flagged for out-of-scope review.");
+    } else if (
+      taskIsShoot &&
+      (clientShootDates.get(client.id)?.size ?? 0) > policy.shootDaysPerMonth
+    ) {
+      scopeWarnings.push(
+        `Client shoot days exceed baseline (${policy.shootDaysPerMonth}/mo).`
+      );
+    }
+    const ctype = (task.contentType ?? "").toLowerCase();
+    if (
+      (ctype.includes("reel") || ctype.includes("video")) &&
+      (clientReelsCount.get(client.id) ?? 0) > policy.includedReels
+    ) {
+      scopeWarnings.push(
+        `Reels exceed package limit (${policy.includedReels}).`
+      );
+    }
+    if (
+      (ctype.includes("poster") || ctype.includes("graphic")) &&
+      (clientPostersCount.get(client.id) ?? 0) > policy.includedPosters
+    ) {
+      scopeWarnings.push(
+        `Posters exceed package limit (${policy.includedPosters}).`
+      );
+    }
+
+    // Reserve capacity & shoot slot in memory for subsequent tasks in this batch
+    const weekKey = `${chosen.user.id}:${weekStart}`;
+    userWeekHours.set(weekKey, chosen.weekHours + taskHours);
+    userWeekTaskCount.set(weekKey, (userWeekTaskCount.get(weekKey) ?? 0) + 1);
+    clientUserAssignedTaskSet.add(`${task.clientId}:${chosen.user.id}`);
+    if (taskIsShoot && execYmd) {
+      userShootDates.add(`${chosen.user.id}:${execYmd}`);
+      if (task.shootLocation?.trim()) {
+        locationBookings.set(
+          `${execYmd}:${task.shootLocation.trim().toLowerCase()}`,
+          { taskId: task.id, clientId: task.clientId, title: task.title }
+        );
+      }
+    }
+
+    const utilBeforePct = Math.round(chosen.utilBefore * 100);
+    const utilAfterPct = Math.round(chosen.utilAfter * 100);
+    const assignReason = `Auto-assigned to ${chosen.user.username} (${requiredRole}, ${utilBeforePct}% -> ${utilAfterPct}% wk ${weekStart}${chosen.continuity ? ", client continuity" : ""}).`;
+
+    assignments.push({
+      taskId: task.id,
+      clientId: task.clientId,
+      clientName: client.name,
+      title: task.title,
+      stageKey: task.stageKey,
+      requiredRole,
+      assignedUserId: chosen.user.id,
+      assignedUsername: chosen.user.username,
+      weekStart,
+      hoursAdded: taskHours,
+      utilizationBeforePct: utilBeforePct,
+      utilizationAfterPct: utilAfterPct,
+      weeklyCapacityHours: chosen.user.weeklyCapacityHours,
+      continuityMatch: chosen.continuity,
+      reason: assignReason,
+      scopeWarnings,
+    });
+
+    if (params.mode === "APPLY") {
+      const priorLog = Array.isArray(task.activityLog) ? task.activityLog : [];
+      const auditEntry: TaskAuditEntry = {
+        at: nowIso,
+        actorUsername: params.actorUsername,
+        actorRole: params.actorRole,
+        action: "AUTO_ASSIGNED",
+        reason:
+          scopeWarnings.length > 0
+            ? `${assignReason} Scope note: ${scopeWarnings.join(" ")}`
+            : assignReason,
+        delayAttribution: "NONE",
+      };
+      await db
+        .update(calendarTasks)
+        .set({
+          assignedUserId: chosen.user.id,
+          requiredRole,
+          autoAssignmentNote: assignReason,
+          activityLog: [...priorLog, auditEntry],
+          updatedAt: new Date(),
+        })
+        .where(eq(calendarTasks.id, task.id));
+    }
+  }
+
+  // Compile per-user, per-week utilization table
+  const sortedWeeks = Array.from(weekStartsSeen).sort();
+  const activeWeeks =
+    sortedWeeks.length > 0
+      ? sortedWeeks
+      : [getMondayOfWeek(new Date().toISOString().slice(0, 10))];
+
+  const staffUtilization: StaffWeekUtilization[] = [];
+  for (const wk of activeWeeks) {
+    for (const u of candidates) {
+      const hrs = userWeekHours.get(`${u.id}:${wk}`) ?? 0;
+      const count = userWeekTaskCount.get(`${u.id}:${wk}`) ?? 0;
+      const utilPct =
+        u.weeklyCapacityHours > 0
+          ? Math.round((hrs / u.weeklyCapacityHours) * 100)
+          : hrs > 0
+            ? 100
+            : 0;
+      staffUtilization.push({
+        userId: u.id,
+        username: u.username,
+        role: u.role,
+        roleScopes: u.roleScopes,
+        weeklyCapacityHours: u.weeklyCapacityHours,
+        weekStart: wk,
+        assignedHours: hrs,
+        utilizationPct: utilPct,
+        taskCount: count,
+      });
+    }
+  }
+
+  return {
+    mode: params.mode,
+    generatedTaskCount,
+    assignments,
+    conflicts,
+    handoffs,
+    staffUtilization,
+  };
+}
+
+async function recordConflictNote(
+  taskId: number,
+  priorLogRaw: TaskAuditEntry[] | null,
+  currentException: string | null,
+  reason: string,
+  actorUsername: string,
+  actorRole: string,
+  nowIso: string
+) {
+  const priorLog = Array.isArray(priorLogRaw) ? priorLogRaw : [];
+  const last = priorLog[priorLog.length - 1];
+  const sameAsLast =
+    last?.action === "AUTO_ASSIGN_CONFLICT" && last?.reason === reason;
+  const nextException: TaskExceptionStatus =
+    (currentException as TaskExceptionStatus | null) ?? "BLOCKED";
+
+  const nextLog: TaskAuditEntry[] = sameAsLast
+    ? priorLog
+    : [
+        ...priorLog,
+        {
+          at: nowIso,
+          actorUsername,
+          actorRole,
+          action: "AUTO_ASSIGN_CONFLICT",
+          reason,
+          delayAttribution: "INTERNAL_DELAY",
+        },
+      ];
+
+  await db
+    .update(calendarTasks)
+    .set({
+      exceptionStatus: nextException,
+      isAtRisk: true,
+      autoAssignmentNote: reason,
+      activityLog: nextLog,
+      updatedAt: new Date(),
+    })
+    .where(eq(calendarTasks.id, taskId));
+}
+
+export async function getSchedulerOverviewSnapshot() {
+  const preview = await runMultiClientAutoScheduler({
+    mode: "PREVIEW",
+    action: "AUTO_ASSIGN_PENDING",
+    actorId: 0,
+    actorUsername: "system",
+    actorRole: "ADMIN",
+  });
+
+  const { allTasks, clientRows } = await loadSchedulerContext();
+  const clientNameById = new Map(clientRows.map((c) => [c.id, c.name]));
+
+  const conflictAndBlockedTasks = allTasks
+    .filter(
+      (t) =>
+        t.exceptionStatus === "BLOCKED" ||
+        t.exceptionStatus === "OVERDUE" ||
+        (t.assignedUserId === null && t.exceptionStatus !== "CANCELLED")
+    )
+    .map((t) => ({
+      taskId: t.id,
+      clientId: t.clientId,
+      clientName: clientNameById.get(t.clientId) ?? `Client #${t.clientId}`,
+      title: t.title,
+      stageKey: t.stageKey,
+      requiredRole: getRequiredRoleForTask(t),
+      exceptionStatus: t.exceptionStatus,
+      isAtRisk: t.isAtRisk,
+      assignedUserId: t.assignedUserId,
+      autoAssignmentNote: t.autoAssignmentNote,
+      prerequisiteTaskId: t.prerequisiteTaskId,
+      executionDate: normalizeYmd(t.executionDate),
+      approvalDueDate: normalizeYmd(t.approvalDueDate),
+      publishDate: normalizeYmd(t.publishDate),
+    }));
+
+  return {
+    preview,
+    conflictAndBlockedTasks,
+  };
+}
+
+export function isValidMondayOrError(startDate: string): string | null {
+  const ms = parseYmdUtcMs(startDate);
+  if (ms === null) return "Invalid date format.";
+  return null;
+}

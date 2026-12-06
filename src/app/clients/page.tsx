@@ -114,6 +114,9 @@ async function ClientsContent() {
           id: users.id,
           username: users.username,
           role: users.role,
+          staffTrack: users.staffTrack,
+          roleScopes: users.roleScopes,
+          weeklyCapacityHours: users.weeklyCapacityHours,
         })
         .from(users)
         .where(and(eq(users.accountStatus, "ACTIVE"), ne(users.role, "CLIENT")))
