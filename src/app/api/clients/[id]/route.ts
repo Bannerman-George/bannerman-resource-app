@@ -1,11 +1,23 @@
 import { NextRequest, NextResponse } from "next/server";
-import { eq } from "drizzle-orm";
+import { asc, eq } from "drizzle-orm";
 import { db } from "@/db";
-import { clients, users } from "@/db/schema";
 import {
+  calendarTasks,
+  clients,
+  clientWorkflowStages,
+  users,
+} from "@/db/schema";
+import {
+  buildStarterTasksForStages,
+  DEFAULT_CONTENT_PREP_SUBACTIVITIES,
+  formatContentCycleRange,
+  getContentCycleEndDate,
+  getNextMondayYmd,
+  isMondayYmd,
   resolveClientProductionPolicy,
   type ClientPlanTier,
   type ClientProductionPolicy,
+  type CycleCloseoutSummary,
 } from "@/lib/content-rollout";
 import { AuthGuardError, requireActiveUser } from "@/lib/session-guard";
 
@@ -21,7 +33,7 @@ export async function PATCH(
   context: { params: Promise<{ id: string }> }
 ) {
   try {
-    await requireActiveUser("ADMIN");
+    const admin = await requireActiveUser("ADMIN");
 
     const { id } = await context.params;
     const clientId = Number(id);
@@ -102,16 +114,30 @@ export async function PATCH(
     }
 
     if (body.startDate === null || typeof body.startDate === "string") {
-      updates.startDate =
+      const nextStart =
         typeof body.startDate === "string" && body.startDate.trim()
-          ? body.startDate.trim()
+          ? body.startDate.trim().slice(0, 10)
           : null;
+      if (nextStart && !isMondayYmd(nextStart)) {
+        const suggested = getNextMondayYmd(nextStart);
+        return NextResponse.json(
+          {
+            error: `Every Content Month must begin on a Monday. Suggested Monday start: ${suggested}.`,
+            suggestedStartDate: suggested,
+          },
+          { status: 400 }
+        );
+      }
+      updates.startDate = nextStart;
+      if (nextStart && body.endDate === undefined) {
+        updates.endDate = getContentCycleEndDate(nextStart);
+      }
     }
 
     if (body.endDate === null || typeof body.endDate === "string") {
       updates.endDate =
         typeof body.endDate === "string" && body.endDate.trim()
-          ? body.endDate.trim()
+          ? body.endDate.trim().slice(0, 10)
           : null;
     }
 
@@ -124,6 +150,29 @@ export async function PATCH(
         { error: "Content Month endDate cannot be earlier than startDate." },
         { status: 400 }
       );
+    }
+
+    if (typeof body.sundayExceptionAllowed === "boolean") {
+      updates.sundayExceptionAllowed = body.sundayExceptionAllowed;
+    }
+
+    if (
+      body.sundayExceptionNote === null ||
+      typeof body.sundayExceptionNote === "string"
+    ) {
+      updates.sundayExceptionNote =
+        typeof body.sundayExceptionNote === "string" &&
+        body.sundayExceptionNote.trim()
+          ? body.sundayExceptionNote.trim()
+          : null;
+    }
+
+    if (body.holidayDates === null || Array.isArray(body.holidayDates)) {
+      updates.holidayDates = Array.isArray(body.holidayDates)
+        ? body.holidayDates
+            .filter((d: unknown): d is string => typeof d === "string" && Boolean(d.trim()))
+            .map((d: string) => d.trim().slice(0, 10))
+        : null;
     }
 
     if (body.clientGroup === null || typeof body.clientGroup === "string") {
@@ -179,6 +228,103 @@ export async function PATCH(
       updates.isArchived = body.isArchived;
     }
 
+    if (body.action === "CLOSEOUT_CYCLE") {
+      const taskRows = await db
+        .select({
+          id: calendarTasks.id,
+          executionStatus: calendarTasks.executionStatus,
+          exceptionStatus: calendarTasks.exceptionStatus,
+          delayAttribution: calendarTasks.delayAttribution,
+          outOfScopeFlags: calendarTasks.outOfScopeFlags,
+        })
+        .from(calendarTasks)
+        .where(eq(calendarTasks.clientId, clientId));
+
+      const completedTasks = taskRows.filter(
+        (t) => t.executionStatus === "COMPLETE"
+      ).length;
+      const cancelledTasks = taskRows.filter(
+        (t) => t.exceptionStatus === "CANCELLED"
+      ).length;
+      const overdueTasks = taskRows.filter(
+        (t) => t.exceptionStatus === "OVERDUE"
+      ).length;
+      const blockedTasks = taskRows.filter(
+        (t) => t.exceptionStatus === "BLOCKED"
+      ).length;
+      const unfinishedCount = taskRows.filter(
+        (t) =>
+          t.executionStatus !== "COMPLETE" &&
+          t.exceptionStatus !== "CANCELLED"
+      ).length;
+
+      const outstandingNotes =
+        typeof body.outstandingNotes === "string" &&
+        body.outstandingNotes.trim()
+          ? body.outstandingNotes.trim()
+          : null;
+
+      if (unfinishedCount > 0 && !outstandingNotes && body.acknowledgeOutstanding !== true) {
+        return NextResponse.json(
+          {
+            error: `${unfinishedCount} task(s) are still unfinished (${overdueTasks} overdue, ${blockedTasks} blocked). Document outstanding work notes before closing out the Content Month.`,
+            requiresOutstandingAccounting: true,
+            unfinishedCount,
+          },
+          { status: 400 }
+        );
+      }
+
+      const now = new Date();
+      const summary: CycleCloseoutSummary = {
+        closedByUsername: admin.username,
+        closedAt: now.toISOString(),
+        totalTasks: taskRows.length,
+        completedTasks,
+        overdueTasks,
+        blockedTasks,
+        cancelledTasks,
+        clientDelayCount: taskRows.filter(
+          (t) => t.delayAttribution === "CLIENT_DELAY"
+        ).length,
+        internalDelayCount: taskRows.filter(
+          (t) => t.delayAttribution === "INTERNAL_DELAY"
+        ).length,
+        outOfScopeCount: taskRows.filter(
+          (t) => Array.isArray(t.outOfScopeFlags) && t.outOfScopeFlags.length > 0
+        ).length,
+        outstandingNotes,
+      };
+
+      updates.cycleStatus = "CLOSED";
+      updates.closedOutAt = now;
+      updates.closeoutSummary = summary;
+    } else if (body.action === "ACTIVATE_NEW_CYCLE") {
+      const nextStart =
+        typeof body.startDate === "string" && body.startDate.trim()
+          ? body.startDate.trim().slice(0, 10)
+          : null;
+      if (!nextStart || !isMondayYmd(nextStart)) {
+        const suggested = nextStart ? getNextMondayYmd(nextStart) : null;
+        return NextResponse.json(
+          {
+            error: `New Content Month must start on a Monday.${suggested ? ` Suggested: ${suggested}.` : ""}`,
+            suggestedStartDate: suggested,
+          },
+          { status: 400 }
+        );
+      }
+      const nextEnd = getContentCycleEndDate(nextStart);
+      updates.startDate = nextStart;
+      updates.endDate = nextEnd;
+      updates.timelineLabel =
+        typeof body.timelineLabel === "string" && body.timelineLabel.trim()
+          ? body.timelineLabel.trim()
+          : formatContentCycleRange(nextStart, nextEnd);
+      updates.cycleStatus = "ACTIVE";
+      updates.closedOutAt = null;
+    }
+
     const [updated] = await db
       .update(clients)
       .set(updates)
@@ -187,6 +333,40 @@ export async function PATCH(
 
     if (!updated) {
       return NextResponse.json({ error: "Client not found." }, { status: 404 });
+    }
+
+    if (
+      body.action === "ACTIVATE_NEW_CYCLE" &&
+      body.createStarterTasks === true &&
+      updated.startDate
+    ) {
+      const stages = await db
+        .select({
+          stageKey: clientWorkflowStages.stageKey,
+          label: clientWorkflowStages.label,
+          sortOrder: clientWorkflowStages.sortOrder,
+        })
+        .from(clientWorkflowStages)
+        .where(eq(clientWorkflowStages.clientId, clientId))
+        .orderBy(asc(clientWorkflowStages.sortOrder));
+
+      if (stages.length > 0) {
+        const starterTasks = buildStarterTasksForStages({
+          clientId,
+          clientName: updated.name,
+          planTier: updated.planTier,
+          stages,
+          baseStartDate: String(updated.startDate).slice(0, 10),
+          assignedUserId: null,
+          createdBy: admin.id,
+          defaultContentPrepSubActivities: DEFAULT_CONTENT_PREP_SUBACTIVITIES,
+          sundayExceptionAllowed: updated.sundayExceptionAllowed,
+          holidayDates: updated.holidayDates,
+        });
+        if (starterTasks.length > 0) {
+          await db.insert(calendarTasks).values(starterTasks);
+        }
+      }
     }
 
     return NextResponse.json({ client: updated });

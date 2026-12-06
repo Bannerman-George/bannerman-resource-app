@@ -38,6 +38,9 @@ export interface AuthenticatedClientTenant {
   clientGroup: string | null;
   operationalFocus: string | null;
   productionPolicy: ClientProductionPolicy;
+  sundayExceptionAllowed: boolean;
+  holidayDates: string[];
+  cycleStatus: string;
   startDate: string | null;
   endDate: string | null;
 }
@@ -126,6 +129,9 @@ export async function requireClientTenant(): Promise<AuthenticatedClientTenant> 
       clientGroup: clients.clientGroup,
       operationalFocus: clients.operationalFocus,
       productionPolicy: clients.productionPolicy,
+      sundayExceptionAllowed: clients.sundayExceptionAllowed,
+      holidayDates: clients.holidayDates,
+      cycleStatus: clients.cycleStatus,
       startDate: clients.startDate,
       endDate: clients.endDate,
       isArchived: clients.isArchived,
@@ -157,6 +163,9 @@ export async function requireClientTenant(): Promise<AuthenticatedClientTenant> 
       tenant.planTier,
       tenant.productionPolicy
     ),
+    sundayExceptionAllowed: Boolean(tenant.sundayExceptionAllowed),
+    holidayDates: tenant.holidayDates ?? [],
+    cycleStatus: tenant.cycleStatus ?? "ACTIVE",
     startDate: tenant.startDate ? String(tenant.startDate).slice(0, 10) : null,
     endDate: tenant.endDate ? String(tenant.endDate).slice(0, 10) : null,
   };

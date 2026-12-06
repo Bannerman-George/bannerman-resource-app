@@ -8,8 +8,11 @@ import {
   parseYmdUtcMs,
   resolveClientProductionPolicy,
   STANDARD_WORKFLOW_STAGES,
+  type DelayAttribution,
   type OutOfScopeFlag,
+  type TaskAuditEntry,
 } from "@/lib/content-rollout";
+import { evaluateTaskSchedulingConflicts } from "@/lib/scheduling-conflicts";
 import { AuthGuardError, requireActiveUser } from "@/lib/session-guard";
 
 const VALID_EXECUTION = new Set([
@@ -31,7 +34,7 @@ export async function PATCH(
   context: { params: Promise<{ id: string }> }
 ) {
   try {
-    await requireActiveUser("ADMIN");
+    const admin = await requireActiveUser("ADMIN");
 
     const { id } = await context.params;
     const taskId = Number(id);
@@ -43,6 +46,22 @@ export async function PATCH(
     if (!body || typeof body !== "object") {
       return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 });
     }
+
+    const [existingRecord] = await db
+      .select({
+        task: calendarTasks,
+        clientPlanTier: clients.planTier,
+        clientProductionPolicy: clients.productionPolicy,
+      })
+      .from(calendarTasks)
+      .innerJoin(clients, eq(calendarTasks.clientId, clients.id))
+      .where(eq(calendarTasks.id, taskId))
+      .limit(1);
+
+    if (!existingRecord) {
+      return NextResponse.json({ error: "Task not found." }, { status: 404 });
+    }
+    const existing = existingRecord.task;
 
     const updates: Partial<typeof calendarTasks.$inferInsert> = {
       updatedAt: new Date(),
@@ -75,6 +94,27 @@ export async function PATCH(
           : null;
     }
 
+    if (body.approvalDueDate === null || typeof body.approvalDueDate === "string") {
+      updates.approvalDueDate =
+        typeof body.approvalDueDate === "string" && body.approvalDueDate.trim()
+          ? body.approvalDueDate.trim().slice(0, 10)
+          : null;
+    }
+
+    if (body.approvalType === null || typeof body.approvalType === "string") {
+      updates.approvalType =
+        typeof body.approvalType === "string" && body.approvalType.trim()
+          ? body.approvalType.trim().toUpperCase()
+          : null;
+    }
+
+    if (body.approverRole === null || typeof body.approverRole === "string") {
+      updates.approverRole =
+        typeof body.approverRole === "string" && body.approverRole.trim()
+          ? body.approverRole.trim().toUpperCase()
+          : null;
+    }
+
     if (body.publishDate === null || typeof body.publishDate === "string") {
       updates.publishDate =
         typeof body.publishDate === "string" && body.publishDate.trim()
@@ -83,6 +123,89 @@ export async function PATCH(
       if (updates.publishDate && !updates.scheduleDate) {
         updates.scheduleDate = updates.publishDate;
       }
+    }
+
+    if (
+      body.productionCategory === null ||
+      typeof body.productionCategory === "string"
+    ) {
+      updates.productionCategory =
+        typeof body.productionCategory === "string" &&
+        body.productionCategory.trim()
+          ? body.productionCategory.trim().toUpperCase()
+          : null;
+    }
+
+    if (body.waveType === null || typeof body.waveType === "string") {
+      updates.waveType =
+        typeof body.waveType === "string" && body.waveType.trim()
+          ? body.waveType.trim().toUpperCase()
+          : null;
+    }
+
+    if (body.estimatedHours === null || body.estimatedHours === "") {
+      updates.estimatedHours = null;
+    } else if (body.estimatedHours !== undefined) {
+      updates.estimatedHours = Math.max(0, Number(body.estimatedHours) || 0);
+    }
+
+    if (body.shootLocation === null || typeof body.shootLocation === "string") {
+      updates.shootLocation =
+        typeof body.shootLocation === "string" && body.shootLocation.trim()
+          ? body.shootLocation.trim()
+          : null;
+    }
+
+    if (
+      body.equipmentRequired === null ||
+      typeof body.equipmentRequired === "string"
+    ) {
+      updates.equipmentRequired =
+        typeof body.equipmentRequired === "string" &&
+        body.equipmentRequired.trim()
+          ? body.equipmentRequired.trim()
+          : null;
+    }
+
+    if (
+      body.exceptionStatus === null ||
+      typeof body.exceptionStatus === "string"
+    ) {
+      updates.exceptionStatus =
+        typeof body.exceptionStatus === "string" &&
+        body.exceptionStatus.trim()
+          ? body.exceptionStatus.trim().toUpperCase()
+          : null;
+    }
+
+    if (
+      body.delayAttribution === null ||
+      typeof body.delayAttribution === "string"
+    ) {
+      updates.delayAttribution =
+        typeof body.delayAttribution === "string" &&
+        body.delayAttribution.trim()
+          ? body.delayAttribution.trim().toUpperCase()
+          : "NONE";
+    }
+
+    if (typeof body.isAtRisk === "boolean") {
+      updates.isAtRisk = body.isAtRisk;
+    }
+
+    if (typeof body.isAdminVerified === "boolean") {
+      updates.isAdminVerified = body.isAdminVerified;
+    }
+
+    if (
+      body.writtenClientExceptionNote === null ||
+      typeof body.writtenClientExceptionNote === "string"
+    ) {
+      updates.writtenClientExceptionNote =
+        typeof body.writtenClientExceptionNote === "string" &&
+        body.writtenClientExceptionNote.trim()
+          ? body.writtenClientExceptionNote.trim()
+          : null;
     }
 
     if (body.stageKey === null || typeof body.stageKey === "string") {
@@ -179,56 +302,43 @@ export async function PATCH(
 
     // Content-month commitment check: changing executionDate never modifies clients.startDate/endDate;
     // flag non-blocking reschedule notice if changed within < rescheduleNoticeDays (default 7d).
-    if (updates.executionDate !== undefined) {
-      const [existingTask] = await db
-        .select({
-          executionDate: calendarTasks.executionDate,
-          outOfScopeFlags: calendarTasks.outOfScopeFlags,
-          planTier: clients.planTier,
-          productionPolicy: clients.productionPolicy,
-        })
-        .from(calendarTasks)
-        .innerJoin(clients, eq(calendarTasks.clientId, clients.id))
-        .where(eq(calendarTasks.id, taskId))
-        .limit(1);
-
-      if (existingTask?.executionDate && updates.executionDate) {
-        const oldStr = String(existingTask.executionDate).slice(0, 10);
-        const newStr = String(updates.executionDate).slice(0, 10);
-        if (oldStr !== newStr) {
-          const policy = resolveClientProductionPolicy(
-            existingTask.planTier,
-            existingTask.productionPolicy
-          );
-          const oldMs = parseYmdUtcMs(oldStr);
-          const todayYmd = new Date().toISOString().slice(0, 10);
-          const todayMs = parseYmdUtcMs(todayYmd);
-          const noticeDays = policy.rescheduleNoticeDays;
-          const underNotice =
-            body.rescheduleUnder7Days === true ||
-            (oldMs !== null &&
-              todayMs !== null &&
-              (oldMs - todayMs) / 86_400_000 < noticeDays);
-          if (underNotice) {
-            const currentFlags =
-              updates.outOfScopeFlags ?? existingTask.outOfScopeFlags ?? [];
-            if (
-              !currentFlags.some((f) => f.code === "LATE_RESCHEDULE_UNDER_7D")
-            ) {
-              const optionMeta = OUT_OF_SCOPE_OPTIONS.find(
-                (o) => o.code === "LATE_RESCHEDULE_UNDER_7D"
-              );
-              updates.outOfScopeFlags = [
-                ...currentFlags,
-                {
-                  code: "LATE_RESCHEDULE_UNDER_7D",
-                  label: optionMeta?.label ?? "Reschedule < 7 Days Notice",
-                  notes: `Shoot date shifted (${oldStr} → ${newStr}); Content Month window remains fixed.`,
-                  flaggedAt: new Date().toISOString(),
-                },
-              ];
-            }
+    if (updates.executionDate !== undefined && existing.executionDate && updates.executionDate) {
+      const oldStr = String(existing.executionDate).slice(0, 10);
+      const newStr = String(updates.executionDate).slice(0, 10);
+      if (oldStr !== newStr) {
+        const policy = resolveClientProductionPolicy(
+          existingRecord.clientPlanTier,
+          existingRecord.clientProductionPolicy
+        );
+        const oldMs = parseYmdUtcMs(oldStr);
+        const todayYmd = new Date().toISOString().slice(0, 10);
+        const todayMs = parseYmdUtcMs(todayYmd);
+        const noticeDays = policy.rescheduleNoticeDays;
+        const underNotice =
+          body.rescheduleUnder7Days === true ||
+          (oldMs !== null &&
+            todayMs !== null &&
+            (oldMs - todayMs) / 86_400_000 < noticeDays);
+        if (underNotice) {
+          const currentFlags =
+            updates.outOfScopeFlags ?? existing.outOfScopeFlags ?? [];
+          if (!currentFlags.some((f) => f.code === "LATE_RESCHEDULE_UNDER_7D")) {
+            const optionMeta = OUT_OF_SCOPE_OPTIONS.find(
+              (o) => o.code === "LATE_RESCHEDULE_UNDER_7D"
+            );
+            updates.outOfScopeFlags = [
+              ...currentFlags,
+              {
+                code: "LATE_RESCHEDULE_UNDER_7D",
+                label: optionMeta?.label ?? "Reschedule < 7 Days Notice",
+                notes: `Shoot date shifted (${oldStr} → ${newStr}); Content Month window remains fixed.`,
+                flaggedAt: new Date().toISOString(),
+              },
+            ];
           }
+        }
+        if (updates.exceptionStatus === undefined) {
+          updates.exceptionStatus = "RESCHEDULED";
         }
       }
     }
@@ -308,6 +418,137 @@ export async function PATCH(
       updates.assignedUserId = uid;
     }
 
+    const nextProdDeadline =
+      updates.productionDeadline !== undefined
+        ? updates.productionDeadline
+        : existing.productionDeadline;
+    const nextExecDate =
+      updates.executionDate !== undefined
+        ? updates.executionDate
+        : existing.executionDate;
+    const nextApprovalDue =
+      updates.approvalDueDate !== undefined
+        ? updates.approvalDueDate
+        : existing.approvalDueDate;
+    const nextPublishDate =
+      updates.publishDate !== undefined
+        ? updates.publishDate
+        : existing.publishDate;
+    const nextAssignedUserId =
+      updates.assignedUserId !== undefined
+        ? updates.assignedUserId
+        : existing.assignedUserId;
+    const nextShootLocation =
+      updates.shootLocation !== undefined
+        ? updates.shootLocation
+        : existing.shootLocation;
+    const nextProdCategory =
+      updates.productionCategory !== undefined
+        ? updates.productionCategory
+        : existing.productionCategory;
+    const nextEstimatedHours =
+      updates.estimatedHours !== undefined
+        ? updates.estimatedHours
+        : existing.estimatedHours;
+
+    const shouldEvaluateConflicts =
+      updates.productionDeadline !== undefined ||
+      updates.executionDate !== undefined ||
+      updates.approvalDueDate !== undefined ||
+      updates.publishDate !== undefined ||
+      updates.assignedUserId !== undefined ||
+      updates.shootLocation !== undefined ||
+      updates.productionCategory !== undefined ||
+      updates.estimatedHours !== undefined;
+
+    let evaluation = null;
+    if (shouldEvaluateConflicts) {
+      evaluation = await evaluateTaskSchedulingConflicts({
+        clientId: existing.clientId,
+        excludeTaskId: taskId,
+        assignedUserId: nextAssignedUserId,
+        productionDeadline: nextProdDeadline ? String(nextProdDeadline).slice(0, 10) : null,
+        executionDate: nextExecDate ? String(nextExecDate).slice(0, 10) : null,
+        approvalDueDate: nextApprovalDue ? String(nextApprovalDue).slice(0, 10) : null,
+        publishDate: nextPublishDate ? String(nextPublishDate).slice(0, 10) : null,
+        estimatedHours: nextEstimatedHours,
+        productionCategory: nextProdCategory,
+        shootLocation: nextShootLocation,
+        contentType:
+          updates.contentType !== undefined
+            ? updates.contentType
+            : existing.contentType,
+        stageKey:
+          updates.stageKey !== undefined ? updates.stageKey : existing.stageKey,
+      });
+
+      if (evaluation.hasConflicts && body.acknowledgeConflicts !== true) {
+        return NextResponse.json(
+          {
+            error:
+              evaluation.conflicts[0]?.message ??
+              "Scheduling or capacity conflict detected.",
+            evaluation,
+            requiresConfirmation: true,
+          },
+          { status: 409 }
+        );
+      }
+    }
+
+    const datesChanged =
+      String(nextProdDeadline ?? "") !== String(existing.productionDeadline ?? "") ||
+      String(nextExecDate ?? "") !== String(existing.executionDate ?? "") ||
+      String(nextApprovalDue ?? "") !== String(existing.approvalDueDate ?? "") ||
+      String(nextPublishDate ?? "") !== String(existing.publishDate ?? "");
+
+    if (datesChanged || updates.exceptionStatus !== undefined || updates.delayAttribution !== undefined) {
+      const priorLog = Array.isArray(existing.activityLog)
+        ? existing.activityLog
+        : [];
+      const auditEntry: TaskAuditEntry = {
+        at: new Date().toISOString(),
+        actorUsername: admin.username,
+        actorRole: admin.role,
+        action: datesChanged ? "SCHEDULE_UPDATED" : "STATUS_UPDATED",
+        previousDates: {
+          productionDeadline: existing.productionDeadline
+            ? String(existing.productionDeadline).slice(0, 10)
+            : null,
+          executionDate: existing.executionDate
+            ? String(existing.executionDate).slice(0, 10)
+            : null,
+          approvalDueDate: existing.approvalDueDate
+            ? String(existing.approvalDueDate).slice(0, 10)
+            : null,
+          publishDate: existing.publishDate
+            ? String(existing.publishDate).slice(0, 10)
+            : null,
+        },
+        newDates: {
+          productionDeadline: nextProdDeadline
+            ? String(nextProdDeadline).slice(0, 10)
+            : null,
+          executionDate: nextExecDate ? String(nextExecDate).slice(0, 10) : null,
+          approvalDueDate: nextApprovalDue
+            ? String(nextApprovalDue).slice(0, 10)
+            : null,
+          publishDate: nextPublishDate
+            ? String(nextPublishDate).slice(0, 10)
+            : null,
+        },
+        reason:
+          typeof body.rescheduleReason === "string" &&
+          body.rescheduleReason.trim()
+            ? body.rescheduleReason.trim()
+            : null,
+        delayAttribution: ((updates.delayAttribution ??
+          existing.delayAttribution ??
+          "NONE") as DelayAttribution),
+      };
+      updates.activityLog = [...priorLog, auditEntry];
+    }
+
     const [updated] = await db
       .update(calendarTasks)
       .set(updates)
@@ -318,7 +559,7 @@ export async function PATCH(
       return NextResponse.json({ error: "Task not found." }, { status: 404 });
     }
 
-    return NextResponse.json({ task: updated });
+    return NextResponse.json({ task: updated, evaluation });
   } catch (error) {
     if (error instanceof AuthGuardError) {
       return NextResponse.json({ error: error.message }, { status: error.status });

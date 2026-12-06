@@ -7,8 +7,9 @@ import {
   clientWorkflowStages,
 } from "@/db/schema";
 import {
+  buildStarterTasksForStages,
   DEFAULT_CONTENT_PREP_SUBACTIVITIES,
-  PLAN_TIER_META,
+  getNextMondayYmd,
   STANDARD_WORKFLOW_STAGES,
 } from "@/lib/content-rollout";
 import { canAccessClientId, getInternalScope } from "@/lib/internal-scope";
@@ -130,8 +131,9 @@ export async function POST(
     const createStarterTasks = body.createStarterTasks === true;
     const defaultDate =
       typeof body.defaultDate === "string" && body.defaultDate.trim()
-        ? body.defaultDate.trim()
-        : clientRow.startDate ?? new Date().toISOString().slice(0, 10);
+        ? body.defaultDate.trim().slice(0, 10)
+        : clientRow.startDate ??
+          getNextMondayYmd(new Date().toISOString().slice(0, 10));
 
     const nextStages: Array<{
       clientId: number;
@@ -205,26 +207,21 @@ export async function POST(
       .returning();
 
     if (createStarterTasks && insertedStages.length > 0) {
-      await db.insert(calendarTasks).values(
-        insertedStages.map((stage) => ({
-          clientId,
-          title: `${stage.label} — ${clientRow.name}`,
-          description: `${PLAN_TIER_META[clientRow.planTier].label} stage ${stage.sortOrder}`,
-          stageKey: stage.stageKey,
-          stageOrder: stage.sortOrder,
-          subActivities:
-            stage.stageKey === "CONTENT_PREPARATION"
-              ? DEFAULT_CONTENT_PREP_SUBACTIVITIES.map((a) => ({ ...a }))
-              : null,
-          scheduleDate: defaultDate,
-          productionDeadline: defaultDate,
-          finalOutStatus: "NOT_READY" as const,
-          isClientVisible: true,
-          calendarColorState: "HAVENT_INITIATED" as const,
-          executionStatus: "HAVENT_INITIATED" as const,
-          createdBy: admin.id,
-        }))
-      );
+      const starterTasks = buildStarterTasksForStages({
+        clientId,
+        clientName: clientRow.name,
+        planTier: clientRow.planTier,
+        stages: insertedStages,
+        baseStartDate: defaultDate,
+        assignedUserId: null,
+        createdBy: admin.id,
+        defaultContentPrepSubActivities: DEFAULT_CONTENT_PREP_SUBACTIVITIES,
+        sundayExceptionAllowed: clientRow.sundayExceptionAllowed,
+        holidayDates: clientRow.holidayDates,
+      });
+      if (starterTasks.length > 0) {
+        await db.insert(calendarTasks).values(starterTasks);
+      }
     }
 
     return NextResponse.json({

@@ -77,6 +77,9 @@ async function DashboardContent() {
           startDate: clients.startDate,
           endDate: clients.endDate,
           clientGroup: clients.clientGroup,
+          sundayExceptionAllowed: clients.sundayExceptionAllowed,
+          holidayDates: clients.holidayDates,
+          cycleStatus: clients.cycleStatus,
         })
         .from(clients)
         .where(
@@ -98,6 +101,9 @@ async function DashboardContent() {
     startDate: c.startDate ? String(c.startDate).slice(0, 10) : null,
     endDate: c.endDate ? String(c.endDate).slice(0, 10) : null,
     clientGroup: c.clientGroup,
+    sundayExceptionAllowed: Boolean(c.sundayExceptionAllowed),
+    holidayDates: Array.isArray(c.holidayDates) ? c.holidayDates : [],
+    cycleStatus: c.cycleStatus,
   }));
 
   const [{ value: taskCount }] = await db
@@ -159,13 +165,19 @@ async function DashboardContent() {
       stageKey: calendarTasks.stageKey,
       operationalTrack: calendarTasks.operationalTrack,
       cadenceSlot: calendarTasks.cadenceSlot,
+      productionCategory: calendarTasks.productionCategory,
       isPieceWork: calendarTasks.isPieceWork,
       finalOutStatus: calendarTasks.finalOutStatus,
       scheduleDate: calendarTasks.scheduleDate,
       productionDeadline: calendarTasks.productionDeadline,
       executionDate: calendarTasks.executionDate,
+      approvalDueDate: calendarTasks.approvalDueDate,
       publishDate: calendarTasks.publishDate,
       approvedAt: calendarTasks.approvedAt,
+      exceptionStatus: calendarTasks.exceptionStatus,
+      isAtRisk: calendarTasks.isAtRisk,
+      isAdminVerified: calendarTasks.isAdminVerified,
+      versionNumber: calendarTasks.versionNumber,
       calendarColorState: calendarTasks.calendarColorState,
       executionStatus: calendarTasks.executionStatus,
     })
@@ -190,10 +202,21 @@ async function DashboardContent() {
       executionDate: t.executionDate
         ? String(t.executionDate).slice(0, 10)
         : null,
+      approvalDueDate: t.approvalDueDate
+        ? String(t.approvalDueDate).slice(0, 10)
+        : null,
       publishDate: t.publishDate ? String(t.publishDate).slice(0, 10) : null,
       approvedAt: t.approvedAt ? t.approvedAt.toISOString() : null,
     })
   );
+
+  const overdueTaskCount = calendarTasksForView.filter(
+    (t) => t.exceptionStatus === "OVERDUE"
+  ).length;
+  const atRiskTaskCount = calendarTasksForView.filter((t) => t.isAtRisk).length;
+  const closedCycleCount = calendarClients.filter(
+    (c) => c.cycleStatus === "CLOSED"
+  ).length;
 
   const navCards = [
     {
@@ -251,10 +274,12 @@ async function DashboardContent() {
               Bannerman IRM · Workspace Hub
             </p>
             <h1 className="mt-1 text-2xl font-bold tracking-tight text-[#1E2433]">
-              Dashboard
+              {isAdmin ? "Admin Command Dashboard" : "My Execution Dashboard"}
             </h1>
             <p className="mt-1 text-sm text-[#525B6E]">
-              Central command for agency clients, scheduled deliverables, and team workflows.
+              {isAdmin
+                ? "Control 28-day Monday-start cycles, Admin verification gates, client delays, and team capacity."
+                : "Track your assigned deliverables, 4-date milestones, prep checklists, and submissions."}
             </p>
           </div>
 
@@ -267,6 +292,16 @@ async function DashboardContent() {
               <span className="h-2 w-2 rounded-full bg-[#4C499E]" />
               {taskCount} scheduled tasks
             </span>
+            {(overdueTaskCount > 0 || atRiskTaskCount > 0) && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-bold text-rose-700">
+                {overdueTaskCount} overdue · {atRiskTaskCount} at risk
+              </span>
+            )}
+            {closedCycleCount > 0 && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-800">
+                {closedCycleCount} cycle closed out
+              </span>
+            )}
           </div>
         </header>
 

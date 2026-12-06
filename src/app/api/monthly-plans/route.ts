@@ -62,9 +62,16 @@ export async function GET(request: NextRequest) {
         targetMonth: monthlyContentPlans.targetMonth,
         approvalAnchorDate: monthlyContentPlans.approvalAnchorDate,
         planTierSnapshot: monthlyContentPlans.planTierSnapshot,
+        waveType: monthlyContentPlans.waveType,
+        weekNumber: monthlyContentPlans.weekNumber,
+        isAdminVerified: monthlyContentPlans.isAdminVerified,
+        adminVerifiedAt: monthlyContentPlans.adminVerifiedAt,
         status: monthlyContentPlans.status,
         overviewNotes: monthlyContentPlans.overviewNotes,
         clientFeedback: monthlyContentPlans.clientFeedback,
+        writtenClientExceptionNote: monthlyContentPlans.writtenClientExceptionNote,
+        reminderStage: monthlyContentPlans.reminderStage,
+        versionNumber: monthlyContentPlans.versionNumber,
         approvedAt: monthlyContentPlans.approvedAt,
         submittedForClientAt: monthlyContentPlans.submittedForClientAt,
         approvalDueAt: monthlyContentPlans.approvalDueAt,
@@ -167,6 +174,17 @@ export async function POST(request: NextRequest) {
       clientRow.productionPolicy
     );
     const isSubmittedForApproval = status === "PENDING_APPROVAL";
+    const verifyForClientPortal = body.verifyForClientPortal === true;
+    const waveType =
+      typeof body.waveType === "string" && body.waveType.trim()
+        ? body.waveType.trim().toUpperCase()
+        : "MONTHLY_PLAN";
+    const planWeekNumber =
+      body.weekNumber !== undefined &&
+      body.weekNumber !== null &&
+      body.weekNumber !== ""
+        ? Number(body.weekNumber)
+        : null;
     const approvalDueAt = isSubmittedForApproval
       ? new Date(now.getTime() + policy.approvalWindowHours * 3600_000)
       : null;
@@ -177,6 +195,24 @@ export async function POST(request: NextRequest) {
         .update(monthlyContentPlans)
         .set({
           overviewNotes: overviewNotes ?? existing.overviewNotes,
+          waveType,
+          weekNumber:
+            planWeekNumber !== null && Number.isInteger(planWeekNumber)
+              ? planWeekNumber
+              : existing.weekNumber,
+          isAdminVerified: verifyForClientPortal
+            ? true
+            : existing.isAdminVerified,
+          adminVerifiedByUserId: verifyForClientPortal
+            ? admin.id
+            : existing.adminVerifiedByUserId,
+          adminVerifiedAt: verifyForClientPortal
+            ? now
+            : existing.adminVerifiedAt,
+          reminderStage:
+            verifyForClientPortal && isSubmittedForApproval
+              ? "INITIAL_RELEASE"
+              : existing.reminderStage,
           status,
           submittedForClientAt: isSubmittedForApproval
             ? now
@@ -200,6 +236,18 @@ export async function POST(request: NextRequest) {
           targetMonth,
           approvalAnchorDate,
           planTierSnapshot: clientRow.planTier,
+          waveType,
+          weekNumber:
+            planWeekNumber !== null && Number.isInteger(planWeekNumber)
+              ? planWeekNumber
+              : null,
+          isAdminVerified: verifyForClientPortal,
+          adminVerifiedByUserId: verifyForClientPortal ? admin.id : null,
+          adminVerifiedAt: verifyForClientPortal ? now : null,
+          reminderStage:
+            verifyForClientPortal && isSubmittedForApproval
+              ? "INITIAL_RELEASE"
+              : "NONE",
           status,
           overviewNotes,
           submittedForClientAt: isSubmittedForApproval ? now : null,
@@ -290,9 +338,17 @@ export async function PATCH(request: NextRequest) {
     if (!Number.isInteger(planId) || planId <= 0) {
       return NextResponse.json({ error: "Valid planId required." }, { status: 400 });
     }
-    if (action !== "LOG_FOLLOW_UP" && action !== "ADVANCE_NO_RESPONSE") {
+    if (
+      action !== "VERIFY_PLAN" &&
+      action !== "LOG_FOLLOW_UP" &&
+      action !== "MARK_OVERDUE" &&
+      action !== "LOG_WRITTEN_EXCEPTION"
+    ) {
       return NextResponse.json(
-        { error: "action must be LOG_FOLLOW_UP or ADVANCE_NO_RESPONSE." },
+        {
+          error:
+            "action must be VERIFY_PLAN, LOG_FOLLOW_UP, MARK_OVERDUE, or LOG_WRITTEN_EXCEPTION.",
+        },
         { status: 400 }
       );
     }
@@ -307,12 +363,17 @@ export async function PATCH(request: NextRequest) {
     }
 
     const now = new Date();
-    if (action === "LOG_FOLLOW_UP") {
+    if (action === "VERIFY_PLAN") {
       const [plan] = await db
         .update(monthlyContentPlans)
         .set({
-          followUpCount: existing.followUpCount + 1,
-          lastFollowUpAt: now,
+          isAdminVerified: true,
+          adminVerifiedByUserId: admin.id,
+          adminVerifiedAt: now,
+          reminderStage:
+            existing.status === "PENDING_APPROVAL"
+              ? "INITIAL_RELEASE"
+              : existing.reminderStage,
           updatedAt: now,
         })
         .where(eq(monthlyContentPlans.id, planId))
@@ -320,21 +381,47 @@ export async function PATCH(request: NextRequest) {
       return NextResponse.json({ plan });
     }
 
-    if (existing.status !== "PENDING_APPROVAL") {
-      return NextResponse.json(
-        { error: "Only pending monthly plans can be advanced for continuity." },
-        { status: 400 }
-      );
+    if (action === "LOG_FOLLOW_UP") {
+      const nextStage =
+        typeof body.reminderStage === "string" && body.reminderStage.trim()
+          ? body.reminderStage.trim().toUpperCase()
+          : existing.followUpCount === 0
+            ? "PRIOR_24H"
+            : "DUE_DATE";
+      const [plan] = await db
+        .update(monthlyContentPlans)
+        .set({
+          followUpCount: existing.followUpCount + 1,
+          lastFollowUpAt: now,
+          reminderStage: nextStage,
+          updatedAt: now,
+        })
+        .where(eq(monthlyContentPlans.id, planId))
+        .returning();
+      return NextResponse.json({ plan });
     }
 
-    const windowElapsed =
-      existing.approvalDueAt !== null && existing.approvalDueAt <= now;
-    if (existing.followUpCount === 0 && !windowElapsed) {
+    if (action === "MARK_OVERDUE") {
+      // 2027 Guide strict no-silence-is-approval rule: never auto-approve on silence.
+      const [plan] = await db
+        .update(monthlyContentPlans)
+        .set({
+          reminderStage: "OVERDUE",
+          updatedAt: now,
+        })
+        .where(eq(monthlyContentPlans.id, planId))
+        .returning();
+      return NextResponse.json({ plan });
+    }
+
+    const exceptionNote =
+      typeof body.writtenClientExceptionNote === "string" &&
+      body.writtenClientExceptionNote.trim()
+        ? body.writtenClientExceptionNote.trim()
+        : "";
+    if (!exceptionNote) {
       return NextResponse.json(
-        {
-          error:
-            "Log at least one follow-up or wait until the 1-day approval window elapses first.",
-        },
+        { error: "writtenClientExceptionNote is required." },
         { status: 400 }
       );
     }
@@ -342,13 +429,7 @@ export async function PATCH(request: NextRequest) {
     const [plan] = await db
       .update(monthlyContentPlans)
       .set({
-        status: "APPROVED",
-        approvedByUserId: admin.id,
-        approvedAt: now,
-        noResponseAdvancedAt: now,
-        clientFeedback:
-          existing.clientFeedback ||
-          "Advanced by Admin for workflow continuity after 1-day approval window & follow-up.",
+        writtenClientExceptionNote: exceptionNote,
         updatedAt: now,
       })
       .where(eq(monthlyContentPlans.id, planId))

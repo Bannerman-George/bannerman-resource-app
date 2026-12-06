@@ -7,7 +7,10 @@ import { SignOutButton } from "@/components/sign-out-button";
 import {
   buildCrossMonthCycleDates,
   formatShortDateLabel,
+  getExceptionStatusMeta,
+  getProductionCategoryLabel,
   getWeekdayNameUtc,
+  isOperationalDate,
   resolveClientProductionPolicy,
   type ClientPlanTier,
   type ClientProductionPolicy,
@@ -37,6 +40,9 @@ interface ClientSummary {
   productionPolicy?: ClientProductionPolicy;
   startDate?: string | null;
   endDate?: string | null;
+  sundayExceptionAllowed?: boolean;
+  holidayDates?: string[];
+  cycleStatus?: string | null;
 }
 
 interface ContentItem {
@@ -48,6 +54,8 @@ interface ContentItem {
   scheduledDate: string;
   productionDeadline?: string | null;
   executionDate?: string | null;
+  approvalDueDate?: string | null;
+  approvalType?: string | null;
   publishDate?: string | null;
   approvedAt?: string | null;
   weekNumber?: number | null;
@@ -59,8 +67,14 @@ interface ContentItem {
   stageKey?: string | null;
   stageLabel?: string | null;
   operationalTrack?: string | null;
+  productionCategory?: string | null;
   isPieceWork?: boolean;
   finalOutStatus?: string | null;
+  exceptionStatus?: string | null;
+  delayAttribution?: string | null;
+  isAtRisk?: boolean;
+  versionNumber?: number;
+  reminderStage?: string | null;
   status:
     | "PLANNED"
     | "IN_PROGRESS"
@@ -85,12 +99,21 @@ interface PendingClientApprovalItem {
   stageLabel: string;
   platform: string | null;
   contentType: string | null;
+  productionDeadline?: string | null;
+  executionDate?: string | null;
+  approvalDueDate?: string | null;
+  approvalType?: string | null;
   publishDate: string;
   assetUrl: string | null;
   description: string | null;
   finalOutStatus: string;
   submittedForClientAt?: string | null;
   approvalDueAt?: string | null;
+  isApprovalOverdue?: boolean;
+  exceptionStatus?: string | null;
+  isAtRisk?: boolean;
+  versionNumber?: number;
+  reminderStage?: string | null;
   followUpCount?: number;
   clientRevisionCount?: number;
 }
@@ -102,6 +125,11 @@ interface MonthlyPlan {
   targetMonth: number;
   approvalAnchorDate: string;
   planTierSnapshot: ClientPlanTier;
+  waveType?: string | null;
+  weekNumber?: number | null;
+  versionNumber?: number;
+  reminderStage?: string | null;
+  isApprovalOverdue?: boolean;
   status: "DRAFT" | "PENDING_APPROVAL" | "APPROVED" | "CHANGES_REQUESTED";
   overviewNotes: string | null;
   clientFeedback: string | null;
@@ -437,8 +465,13 @@ export default function ClientPortalDashboard({
         ymd: string;
         shortLabel: string;
         weekday: string;
+        isNonOperational: boolean;
+        isHoliday: boolean;
       }>;
     }> = [];
+    const clientData = overview?.client ?? initialClient;
+    const holidays = clientData.holidayDates ?? [];
+    const allowSun = Boolean(clientData.sundayExceptionAllowed);
     for (let i = 0; i < dates.length; i += 7) {
       const chunk = dates.slice(i, i + 7);
       weeks.push({
@@ -447,11 +480,16 @@ export default function ClientPortalDashboard({
           ymd,
           shortLabel: formatShortDateLabel(ymd),
           weekday: getWeekdayNameUtc(ymd),
+          isHoliday: holidays.includes(ymd),
+          isNonOperational: !isOperationalDate(ymd, {
+            sundayExceptionAllowed: allowSun,
+            holidayDates: holidays,
+          }).operational,
         })),
       });
     }
     return weeks;
-  }, [calendarMode, effectiveCycleStart, effectiveCycleEnd]);
+  }, [calendarMode, effectiveCycleStart, effectiveCycleEnd, overview, initialClient]);
 
   const selectedDateItems = useMemo(
     () => itemsByDate.get(selectedDate) ?? [],
@@ -791,9 +829,21 @@ export default function ClientPortalDashboard({
                         >
                           <div className="flex flex-wrap items-start justify-between gap-2">
                             <div>
-                              <p className="text-sm font-bold text-[#1E2433]">
-                                {item.title}
-                              </p>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <p className="text-sm font-bold text-[#1E2433]">
+                                  {item.title}
+                                </p>
+                                {(item.versionNumber ?? 1) > 1 && (
+                                  <span className="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-bold text-amber-800">
+                                    Rev v{item.versionNumber}
+                                  </span>
+                                )}
+                                {(item.isApprovalOverdue || item.exceptionStatus === "OVERDUE") && (
+                                  <span className="rounded-full border border-rose-300 bg-rose-50 px-2 py-0.5 text-[10px] font-bold text-rose-700">
+                                    Client Approval Overdue (Action Required — Silence Does Not Approve)
+                                  </span>
+                                )}
+                              </div>
                               <p className="text-xs text-[#525B6E]">
                                 {item.stageLabel} · Publish: {item.publishDate}
                                 {item.platform ? ` · ${item.platform}` : ""}
@@ -801,11 +851,31 @@ export default function ClientPortalDashboard({
                                   ? ` · ${item.contentType}`
                                   : ""}
                               </p>
+                              {(item.productionDeadline ||
+                                item.executionDate ||
+                                item.approvalDueDate) && (
+                                <p className="mt-0.5 text-[11px] text-[#525B6E]">
+                                  {item.productionDeadline
+                                    ? `Prod Due: ${item.productionDeadline} · `
+                                    : ""}
+                                  {item.executionDate
+                                    ? `Exec/Shoot: ${item.executionDate} · `
+                                    : ""}
+                                  {item.approvalDueDate
+                                    ? `Approval Due: ${item.approvalDueDate}`
+                                    : ""}
+                                </p>
+                              )}
                               <div className="mt-1 flex flex-wrap gap-2 text-[11px] text-[#525B6E]">
                                 {item.approvalDueAt && (
                                   <span className="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 font-semibold text-amber-800">
                                     1-Day Approval Window (Due:{" "}
                                     {item.approvalDueAt.slice(0, 10)})
+                                  </span>
+                                )}
+                                {item.reminderStage && (
+                                  <span className="rounded-full border border-amber-200 bg-white px-2 py-0.5 font-semibold text-amber-800">
+                                    Reminder: {item.reminderStage}
                                   </span>
                                 )}
                                 <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 font-semibold text-[#525B6E]">
@@ -1025,7 +1095,9 @@ export default function ClientPortalDashboard({
                             className={`min-h-[86px] rounded-xl border p-2 text-left transition flex flex-col justify-between ${
                               isSelected
                                 ? "border-[#4C499E] bg-[#EEF2FF] shadow-xs"
-                                : "border-slate-200 bg-white hover:border-[#4C499E]/40 hover:bg-[#F8F9FC]"
+                                : cell.isNonOperational
+                                  ? "border-dashed border-slate-300 bg-slate-100/80 text-slate-500"
+                                  : "border-slate-200 bg-white hover:border-[#4C499E]/40 hover:bg-[#F8F9FC]"
                             }`}
                           >
                             <div className="flex items-center justify-between gap-1">
@@ -1057,6 +1129,11 @@ export default function ClientPortalDashboard({
                                   {item.title}
                                 </div>
                               ))}
+                              {cell.isNonOperational && dayItems.length === 0 && (
+                                <span className="block text-[9px] font-semibold text-slate-500">
+                                  {cell.isHoliday ? "Holiday" : "Sun Non-Op"}
+                                </span>
+                              )}
                             </div>
                           </button>
                         );
@@ -1204,9 +1281,28 @@ export default function ClientPortalDashboard({
                       className="rounded-xl border border-slate-200 bg-[#F8F9FC] p-3.5 space-y-1.5"
                     >
                       <div className="flex items-start justify-between gap-2">
-                        <p className="text-sm font-semibold text-[#1E2433]">
-                          {item.title}
-                        </p>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p className="text-sm font-semibold text-[#1E2433]">
+                            {item.title}
+                          </p>
+                          {(item.versionNumber ?? 1) > 1 && (
+                            <span className="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-bold text-amber-800">
+                              Rev v{item.versionNumber}
+                            </span>
+                          )}
+                          {item.exceptionStatus && (
+                            <span
+                              className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${
+                                getExceptionStatusMeta(item.exceptionStatus)
+                                  ?.badgeStyle ??
+                                "border-slate-200 bg-slate-100 text-slate-700"
+                              }`}
+                            >
+                              {getExceptionStatusMeta(item.exceptionStatus)
+                                ?.label ?? item.exceptionStatus}
+                            </span>
+                          )}
+                        </div>
                         <span
                           className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${statusBadgeStyle(
                             item.status
@@ -1217,22 +1313,29 @@ export default function ClientPortalDashboard({
                       </div>
                       <p className="text-xs font-semibold text-[#4C499E]">
                         {item.channel} · {item.contentFormat}
+                        {item.productionCategory
+                          ? ` · ${getProductionCategoryLabel(item.productionCategory)}`
+                          : ""}
                         {item.stageLabel ? ` · ${item.stageLabel}` : ""}
                         {item.weekNumber ? ` · Week ${item.weekNumber}` : ""}
                       </p>
                       {(item.publishDate ||
                         item.productionDeadline ||
                         item.executionDate ||
+                        item.approvalDueDate ||
                         item.approvedAt) && (
                         <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-[#525B6E]">
-                          {item.publishDate && (
-                            <span>Publish: {item.publishDate}</span>
-                          )}
                           {item.productionDeadline && (
                             <span>Prod Deadline: {item.productionDeadline}</span>
                           )}
                           {item.executionDate && (
                             <span>Shoot/Exec: {item.executionDate}</span>
+                          )}
+                          {item.approvalDueDate && (
+                            <span>Approval Due: {item.approvalDueDate}</span>
+                          )}
+                          {item.publishDate && (
+                            <span>Publish: {item.publishDate}</span>
                           )}
                           {item.approvedAt && (
                             <span>Approved: {item.approvedAt.slice(0, 10)}</span>

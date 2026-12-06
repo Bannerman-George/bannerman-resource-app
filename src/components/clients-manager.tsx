@@ -8,13 +8,18 @@ import {
   formatContentCycleRange,
   formatShortDateLabel,
   getClientGroupMeta,
+  getContentCycleEndDate,
+  getDefaultClientGroupForTier,
   getDefaultProductionPolicy,
+  getNextMondayYmd,
   getWeek3HandoverWindow,
+  isMondayYmd,
   PLAN_TIER_META,
   resolveClientProductionPolicy,
   STANDARD_WORKFLOW_STAGES,
   type ClientPlanTier,
   type ClientProductionPolicy,
+  type CycleCloseoutSummary,
 } from "@/lib/content-rollout";
 
 export interface ClientItem {
@@ -31,6 +36,12 @@ export interface ClientItem {
   productionPolicy?: ClientProductionPolicy | null;
   startDate: string | null;
   endDate: string | null;
+  sundayExceptionAllowed?: boolean;
+  sundayExceptionNote?: string | null;
+  holidayDates?: string[];
+  cycleStatus?: string;
+  closedOutAt?: string | null;
+  closeoutSummary?: CycleCloseoutSummary | null;
   notes: string | null;
   isArchived: boolean;
 }
@@ -110,6 +121,9 @@ export function ClientsManager({
   );
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
+  const [sundayExceptionAllowed, setSundayExceptionAllowed] = useState(false);
+  const [sundayExceptionNote, setSundayExceptionNote] = useState("");
+  const [holidayDatesInput, setHolidayDatesInput] = useState("");
   const [notes, setNotes] = useState("");
   const [onboardingPolicy, setOnboardingPolicy] =
     useState<ClientProductionPolicy>(() =>
@@ -127,6 +141,18 @@ export function ClientsManager({
   const [editEndDate, setEditEndDate] = useState("");
   const [editClientGroup, setEditClientGroup] = useState("");
   const [editOperationalFocus, setEditOperationalFocus] = useState("");
+  const [editSundayExceptionAllowed, setEditSundayExceptionAllowed] =
+    useState(false);
+  const [editSundayExceptionNote, setEditSundayExceptionNote] = useState("");
+  const [editHolidayDatesInput, setEditHolidayDatesInput] = useState("");
+  const [closeoutNotes, setCloseoutNotes] = useState("");
+  const [closeoutRequiresAck, setCloseoutRequiresAck] = useState<{
+    unfinishedCount: number;
+  } | null>(null);
+  const [nextCycleStartDate, setNextCycleStartDate] = useState("");
+  const [nextCycleLabel, setNextCycleLabel] = useState("");
+  const [nextCycleStarterTasks, setNextCycleStarterTasks] = useState(true);
+  const [assignWarnings, setAssignWarnings] = useState<string[] | null>(null);
   const [editPolicy, setEditPolicy] = useState<ClientProductionPolicy>(() =>
     getDefaultProductionPolicy("MOMENTUM")
   );
@@ -282,11 +308,44 @@ export function ClientsManager({
     setCustomStageDraft("");
   }
 
+  function parseHolidayCsv(raw: string): string[] {
+    return raw
+      .split(/[\s,;]+/)
+      .map((s) => s.trim())
+      .filter((s) => /^\d{4}-\d{2}-\d{2}$/.test(s));
+  }
+
+  function handleOnboardingStartDateChange(val: string) {
+    setStartDate(val);
+    if (val && isMondayYmd(val)) {
+      const derivedEnd = getContentCycleEndDate(val);
+      if (derivedEnd) {
+        setEndDate(derivedEnd);
+        if (!timelineLabel.trim()) {
+          setTimelineLabel(formatContentCycleRange(val, derivedEnd));
+        }
+      }
+    }
+  }
+
   async function handleCreateClient(e: React.FormEvent) {
     e.preventDefault();
+    if (startDate && !isMondayYmd(startDate)) {
+      setMessage({
+        type: "error",
+        text: `Content Month Start Date (${startDate}) must be a Monday. Use "Snap to Next Monday" (${getNextMondayYmd(startDate)}).`,
+      });
+      return;
+    }
+    const effectiveEnd =
+      startDate && isMondayYmd(startDate)
+        ? endDate || getContentCycleEndDate(startDate) || ""
+        : endDate;
     const resolvedLabel =
       timelineLabel.trim() ||
-      (startDate && endDate ? formatContentCycleRange(startDate, endDate) : "");
+      (startDate && effectiveEnd
+        ? formatContentCycleRange(startDate, effectiveEnd)
+        : "");
     if (!name.trim() || !resolvedLabel) return;
 
     setBusy(true);
@@ -305,7 +364,10 @@ export function ClientsManager({
           operationalFocus: operationalFocus.trim() || null,
           productionPolicy: onboardingPolicy,
           startDate: startDate || null,
-          endDate: endDate || null,
+          endDate: effectiveEnd || null,
+          sundayExceptionAllowed,
+          sundayExceptionNote: sundayExceptionNote.trim() || null,
+          holidayDates: parseHolidayCsv(holidayDatesInput),
           notes: notes.trim() || null,
           assignedUserId: onboardingAssigneeId
             ? Number(onboardingAssigneeId)
@@ -321,7 +383,9 @@ export function ClientsManager({
       if (!res.ok) {
         setMessage({
           type: "error",
-          text: data.error || "Failed to create client.",
+          text: data.suggestedStartDate
+            ? `${data.error} Suggested Monday: ${data.suggestedStartDate}`
+            : data.error || "Failed to create client.",
         });
         return;
       }
@@ -335,6 +399,9 @@ export function ClientsManager({
       setTimelineLabel("");
       setStartDate("");
       setEndDate("");
+      setSundayExceptionAllowed(false);
+      setSundayExceptionNote("");
+      setHolidayDatesInput("");
       setNotes("");
       setOnboardingAssigneeId("");
       setCreateStarterTasks(false);
@@ -528,8 +595,7 @@ export function ClientsManager({
     }
   }
 
-  async function handleAssignUser(e: React.FormEvent) {
-    e.preventDefault();
+  async function submitAssignment(acknowledgeConflicts: boolean) {
     if (!effectiveSelectedClientId || !effectiveSelectedUserId) return;
 
     setBusy(true);
@@ -541,14 +607,20 @@ export function ClientsManager({
         body: JSON.stringify({
           clientId: effectiveSelectedClientId,
           userId: effectiveSelectedUserId,
+          acknowledgeConflicts,
         }),
       });
       const data = await res.json();
+      if (res.status === 409 && data.requiresConfirmation && Array.isArray(data.warnings)) {
+        setAssignWarnings(data.warnings);
+        return;
+      }
       if (!res.ok) {
         setMessage({ type: "error", text: data.error || "Assignment failed." });
         return;
       }
 
+      setAssignWarnings(null);
       await fetchLatestData();
       setMessage({ type: "success", text: "User assigned to client." });
       router.refresh();
@@ -557,6 +629,11 @@ export function ClientsManager({
     } finally {
       setBusy(false);
     }
+  }
+
+  async function handleAssignUser(e: React.FormEvent) {
+    e.preventDefault();
+    await submitAssignment(false);
   }
 
   async function handleRemoveAssignment(assignmentId: number) {
@@ -588,10 +665,29 @@ export function ClientsManager({
   function openEditClientCycle(c: ClientItem) {
     setEditingClientId(c.id);
     setEditTimelineLabel(c.timelineLabel);
-    setEditStartDate(c.startDate ? String(c.startDate).slice(0, 10) : "");
-    setEditEndDate(c.endDate ? String(c.endDate).slice(0, 10) : "");
+    const startStr = c.startDate ? String(c.startDate).slice(0, 10) : "";
+    const endStr = c.endDate ? String(c.endDate).slice(0, 10) : "";
+    setEditStartDate(startStr);
+    setEditEndDate(endStr);
     setEditClientGroup(c.clientGroup ?? "");
     setEditOperationalFocus(c.operationalFocus ?? "");
+    setEditSundayExceptionAllowed(Boolean(c.sundayExceptionAllowed));
+    setEditSundayExceptionNote(c.sundayExceptionNote ?? "");
+    setEditHolidayDatesInput(
+      Array.isArray(c.holidayDates) ? c.holidayDates.join(", ") : ""
+    );
+    setCloseoutNotes("");
+    setCloseoutRequiresAck(null);
+    const suggestedNextMonday = endStr
+      ? getNextMondayYmd(endStr)
+      : getNextMondayYmd(new Date().toISOString().slice(0, 10));
+    const suggestedNextEnd = getContentCycleEndDate(suggestedNextMonday) ?? "";
+    setNextCycleStartDate(suggestedNextMonday);
+    setNextCycleLabel(
+      suggestedNextMonday && suggestedNextEnd
+        ? formatContentCycleRange(suggestedNextMonday, suggestedNextEnd)
+        : ""
+    );
     setEditPolicy(
       resolveClientProductionPolicy(c.planTier, c.productionPolicy)
     );
@@ -600,13 +696,24 @@ export function ClientsManager({
   async function handleSaveClientCycle(e: React.FormEvent) {
     e.preventDefault();
     if (!editingClientId) return;
+    if (editStartDate && !isMondayYmd(editStartDate)) {
+      setMessage({
+        type: "error",
+        text: `Start date (${editStartDate}) must be a Monday. Suggested next Monday: ${getNextMondayYmd(editStartDate)}.`,
+      });
+      return;
+    }
+    const effectiveEnd =
+      editStartDate && isMondayYmd(editStartDate)
+        ? editEndDate || getContentCycleEndDate(editStartDate) || ""
+        : editEndDate;
     setBusy(true);
     setMessage(null);
     try {
       const resolvedLabel =
         editTimelineLabel.trim() ||
-        (editStartDate && editEndDate
-          ? formatContentCycleRange(editStartDate, editEndDate)
+        (editStartDate && effectiveEnd
+          ? formatContentCycleRange(editStartDate, effectiveEnd)
           : "");
       const res = await fetch(`/api/clients/${editingClientId}`, {
         method: "PATCH",
@@ -614,9 +721,12 @@ export function ClientsManager({
         body: JSON.stringify({
           timelineLabel: resolvedLabel,
           startDate: editStartDate || null,
-          endDate: editEndDate || null,
+          endDate: effectiveEnd || null,
           clientGroup: editClientGroup || null,
           operationalFocus: editOperationalFocus.trim() || null,
+          sundayExceptionAllowed: editSundayExceptionAllowed,
+          sundayExceptionNote: editSundayExceptionNote.trim() || null,
+          holidayDates: parseHolidayCsv(editHolidayDatesInput),
           productionPolicy: editPolicy,
         }),
       });
@@ -624,7 +734,9 @@ export function ClientsManager({
       if (!res.ok) {
         setMessage({
           type: "error",
-          text: data.error || "Failed to update client cycle.",
+          text: data.suggestedStartDate
+            ? `${data.error} Suggested Monday: ${data.suggestedStartDate}`
+            : data.error || "Failed to update client cycle.",
         });
         return;
       }
@@ -639,6 +751,99 @@ export function ClientsManager({
       router.refresh();
     } catch {
       setMessage({ type: "error", text: "Network error updating client." });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCloseoutCycle(acknowledgeOutstanding: boolean) {
+    if (!editingClientId) return;
+    setBusy(true);
+    setMessage(null);
+    try {
+      const res = await fetch(`/api/clients/${editingClientId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "CLOSEOUT_CYCLE",
+          outstandingNotes: closeoutNotes.trim() || null,
+          acknowledgeOutstanding,
+        }),
+      });
+      const data = await res.json();
+      if (res.status === 400 && data.requiresOutstandingAccounting) {
+        setCloseoutRequiresAck({
+          unfinishedCount: Number(data.unfinishedCount ?? 0),
+        });
+        return;
+      }
+      if (!res.ok) {
+        setMessage({
+          type: "error",
+          text: data.error || "Failed to close out cycle.",
+        });
+        return;
+      }
+      setCloseoutRequiresAck(null);
+      setClientList((prev) =>
+        prev.map((c) => (c.id === editingClientId ? data.client : c))
+      );
+      setMessage({
+        type: "success",
+        text: `Closed out cycle for "${data.client.name}".`,
+      });
+      router.refresh();
+    } catch {
+      setMessage({ type: "error", text: "Network error closing out cycle." });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleActivateNewCycle() {
+    if (!editingClientId) return;
+    if (!nextCycleStartDate || !isMondayYmd(nextCycleStartDate)) {
+      setMessage({
+        type: "error",
+        text: "Next cycle start date must be a valid Monday.",
+      });
+      return;
+    }
+    setBusy(true);
+    setMessage(null);
+    try {
+      const end = getContentCycleEndDate(nextCycleStartDate) ?? "";
+      const res = await fetch(`/api/clients/${editingClientId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "ACTIVATE_NEW_CYCLE",
+          startDate: nextCycleStartDate,
+          timelineLabel:
+            nextCycleLabel.trim() ||
+            formatContentCycleRange(nextCycleStartDate, end),
+          createStarterTasks: nextCycleStarterTasks,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setMessage({
+          type: "error",
+          text: data.error || "Failed to activate new cycle.",
+        });
+        return;
+      }
+      setClientList((prev) =>
+        prev.map((c) => (c.id === editingClientId ? data.client : c))
+      );
+      openEditClientCycle(data.client);
+      setMessage({
+        type: "success",
+        text: `Activated new 28-day cycle "${data.client.timelineLabel}" (${data.createdStarterTasks ?? 0} starter tasks).`,
+      });
+      router.refresh();
+    } catch {
+      setMessage({ type: "error", text: "Network error activating cycle." });
     } finally {
       setBusy(false);
     }
@@ -781,16 +986,27 @@ export function ClientsManager({
                   value={planTier}
                   onChange={(e) => {
                     const nextTier = e.target.value as ClientPlanTier;
+                    const nextGroup = getDefaultClientGroupForTier(nextTier);
+                    const nextGroupMeta = getClientGroupMeta(nextGroup);
                     setPlanTier(nextTier);
                     setOnboardingPolicy(getDefaultProductionPolicy(nextTier));
+                    setClientGroup(nextGroup);
+                    if (nextGroupMeta) {
+                      setOperationalFocus(nextGroupMeta.defaultFocus);
+                    }
                   }}
                   className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20"
                 >
                   <option value="MOMENTUM">Momentum (Presence · 4–5)</option>
-                  <option value="GROWTH">Growth (Performance · 6–8)</option>
+                  <option value="GROWTH">Growth (Performance · 6–8 · Weekly Piece Work)</option>
                   <option value="AUTHORITY">Authority (Perception · 8+)</option>
                   <option value="CUSTOM">Custom (Event / Flexible)</option>
                 </select>
+                {planTier === "GROWTH" && (
+                  <p className="mt-1 text-[11px] font-medium text-[#4C499E]">
+                    Includes dedicated weekly allocation &amp; Friday piece-work shoot integration.
+                  </p>
+                )}
               </div>
               <div>
                 <label className="block text-xs font-semibold text-[#525B6E]">
@@ -935,18 +1151,36 @@ export function ClientsManager({
             <div className="grid gap-4 sm:grid-cols-2">
               <div>
                 <label className="block text-xs font-semibold text-[#525B6E]">
-                  Content Month Start Date
+                  Content Month Start Date (Monday)
                 </label>
-                <input
-                  type="date"
-                  value={startDate}
-                  onChange={(e) => setStartDate(e.target.value)}
-                  className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20"
-                />
+                <div className="mt-1.5 flex gap-1.5">
+                  <input
+                    type="date"
+                    value={startDate}
+                    onChange={(e) => handleOnboardingStartDateChange(e.target.value)}
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20"
+                  />
+                  {startDate && !isMondayYmd(startDate) && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleOnboardingStartDateChange(getNextMondayYmd(startDate))
+                      }
+                      className="shrink-0 rounded-xl border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-bold text-amber-800 hover:bg-amber-100"
+                    >
+                      Snap Mon
+                    </button>
+                  )}
+                </div>
+                {startDate && !isMondayYmd(startDate) && (
+                  <p className="mt-1 text-[11px] font-semibold text-rose-600">
+                    Must start on Monday (next: {getNextMondayYmd(startDate)})
+                  </p>
+                )}
               </div>
               <div>
                 <label className="block text-xs font-semibold text-[#525B6E]">
-                  Content Month End Date
+                  End Date (Week 4 Sat · 28-day Mon–Sat)
                 </label>
                 <input
                   type="date"
@@ -955,6 +1189,45 @@ export function ClientsManager({
                   className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20"
                 />
               </div>
+            </div>
+            <div className="grid gap-3 rounded-xl border border-slate-200 bg-[#F8F9FC] p-3 sm:grid-cols-2">
+              <label className="flex items-start gap-2 text-xs text-[#1E2433]">
+                <input
+                  type="checkbox"
+                  checked={sundayExceptionAllowed}
+                  onChange={(e) => setSundayExceptionAllowed(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 text-[#4C499E]"
+                />
+                <span>
+                  <strong>Sunday Operational Exception</strong>
+                  <span className="block text-[11px] text-[#64748B]">
+                    Sundays are non-operational by default unless enabled here.
+                  </span>
+                </span>
+              </label>
+              <div>
+                <label className="block text-[11px] font-semibold text-[#525B6E]">
+                  Client Holiday Dates (comma-separated YYYY-MM-DD)
+                </label>
+                <input
+                  type="text"
+                  value={holidayDatesInput}
+                  onChange={(e) => setHolidayDatesInput(e.target.value)}
+                  placeholder="e.g., 2027-01-26, 2027-02-01"
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+                />
+              </div>
+              {sundayExceptionAllowed && (
+                <div className="sm:col-span-2">
+                  <input
+                    type="text"
+                    value={sundayExceptionNote}
+                    onChange={(e) => setSundayExceptionNote(e.target.value)}
+                    placeholder="Documented reason for Sunday exception..."
+                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+                  />
+                </div>
+              )}
             </div>
             {startDate && (
               <p className="text-[11px] font-medium text-[#4C499E]">
@@ -1190,13 +1463,42 @@ export function ClientsManager({
                 </select>
               </div>
             </div>
-            <button
-              type="submit"
-              disabled={busy || clientList.length === 0 || activeUsers.length === 0}
-              className="w-fit rounded-full bg-[#FACC15] px-5 py-2.5 text-sm font-bold text-[#1E293B] shadow-xs transition hover:bg-[#EAB308] disabled:opacity-50"
-            >
-              Assign to Client
-            </button>
+            <div className="space-y-2">
+              {assignWarnings && assignWarnings.length > 0 && (
+                <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 space-y-2">
+                  <p className="font-bold">Staffing / Capacity Warning:</p>
+                  <ul className="list-disc pl-4 space-y-0.5">
+                    {assignWarnings.map((w, idx) => (
+                      <li key={idx}>{w}</li>
+                    ))}
+                  </ul>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => submitAssignment(true)}
+                      className="rounded-full bg-amber-600 px-3 py-1 text-[11px] font-bold text-white hover:bg-amber-700"
+                    >
+                      Confirm Assign Anyway
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAssignWarnings(null)}
+                      className="rounded-full border border-amber-300 bg-white px-3 py-1 text-[11px] font-semibold text-amber-900"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+              <button
+                type="submit"
+                disabled={busy || clientList.length === 0 || activeUsers.length === 0}
+                className="w-fit rounded-full bg-[#FACC15] px-5 py-2.5 text-sm font-bold text-[#1E293B] shadow-xs transition hover:bg-[#EAB308] disabled:opacity-50"
+              >
+                Assign to Client
+              </button>
+            </div>
           </form>
         </div>
       )}
@@ -1326,15 +1628,34 @@ export function ClientsManager({
                         )}
                       </td>
                       <td className="py-3.5 px-4">
-                        <span
-                          className={`inline-block rounded-full border px-2.5 py-0.5 text-xs font-semibold ${
-                            c.isArchived
-                              ? "border-slate-200 bg-slate-100 text-slate-600"
-                              : "border-emerald-200 bg-emerald-50 text-emerald-700"
-                          }`}
-                        >
-                          {c.isArchived ? "ARCHIVED" : "ACTIVE"}
-                        </span>
+                        <div className="flex flex-col gap-1">
+                          <span
+                            className={`w-fit inline-block rounded-full border px-2.5 py-0.5 text-xs font-semibold ${
+                              c.isArchived
+                                ? "border-slate-200 bg-slate-100 text-slate-600"
+                                : c.cycleStatus === "CLOSED"
+                                  ? "border-amber-200 bg-amber-50 text-amber-800"
+                                  : "border-emerald-200 bg-emerald-50 text-emerald-700"
+                            }`}
+                          >
+                            {c.isArchived
+                              ? "ARCHIVED"
+                              : c.cycleStatus === "CLOSED"
+                                ? "CLOSED OUT"
+                                : "ACTIVE"}
+                          </span>
+                          {c.sundayExceptionAllowed && (
+                            <span className="w-fit rounded-full border border-[#4C499E]/25 bg-[#EEF2FF] px-2 py-0.5 text-[10px] font-semibold text-[#4C499E]">
+                              Sun Exception
+                            </span>
+                          )}
+                          {Array.isArray(c.holidayDates) && c.holidayDates.length > 0 && (
+                            <span className="text-[10px] text-[#64748B]">
+                              {c.holidayDates.length} holiday
+                              {c.holidayDates.length === 1 ? "" : "s"}
+                            </span>
+                          )}
+                        </div>
                       </td>
                       {isAdmin && (
                         <td className="py-3.5 pl-4 text-right">
@@ -1459,18 +1780,46 @@ export function ClientsManager({
             </div>
             <div>
               <label className="block text-xs font-semibold text-[#525B6E]">
-                Content Month Start Date
+                Content Month Start Date (Monday)
               </label>
-              <input
-                type="date"
-                value={editStartDate}
-                onChange={(e) => setEditStartDate(e.target.value)}
-                className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-[#4C499E]"
-              />
+              <div className="mt-1.5 flex gap-1.5">
+                <input
+                  type="date"
+                  value={editStartDate}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setEditStartDate(val);
+                    if (val && isMondayYmd(val)) {
+                      const derived = getContentCycleEndDate(val);
+                      if (derived) setEditEndDate(derived);
+                    }
+                  }}
+                  className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-[#4C499E]"
+                />
+                {editStartDate && !isMondayYmd(editStartDate) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const snapped = getNextMondayYmd(editStartDate);
+                      setEditStartDate(snapped);
+                      const derived = getContentCycleEndDate(snapped);
+                      if (derived) setEditEndDate(derived);
+                    }}
+                    className="shrink-0 rounded-xl border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-bold text-amber-800"
+                  >
+                    Snap Mon
+                  </button>
+                )}
+              </div>
+              {editStartDate && !isMondayYmd(editStartDate) && (
+                <p className="mt-1 text-[11px] font-semibold text-rose-600">
+                  Must be Monday ({getNextMondayYmd(editStartDate)})
+                </p>
+              )}
             </div>
             <div>
               <label className="block text-xs font-semibold text-[#525B6E]">
-                Content Month End Date
+                End Date (Week 4 Sat · 28d)
               </label>
               <input
                 type="date"
@@ -1479,6 +1828,46 @@ export function ClientsManager({
                 className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-[#4C499E]"
               />
             </div>
+          </div>
+
+          <div className="grid gap-3 rounded-xl border border-slate-200 bg-[#F8F9FC] p-3.5 sm:grid-cols-2">
+            <label className="flex items-start gap-2 text-xs text-[#1E2433]">
+              <input
+                type="checkbox"
+                checked={editSundayExceptionAllowed}
+                onChange={(e) => setEditSundayExceptionAllowed(e.target.checked)}
+                className="mt-0.5 rounded border-slate-300 text-[#4C499E]"
+              />
+              <span>
+                <strong>Sunday Operational Exception</strong>
+                <span className="block text-[11px] text-[#64748B]">
+                  Allow operational scheduling on Sundays when explicitly approved.
+                </span>
+              </span>
+            </label>
+            <div>
+              <label className="block text-[11px] font-semibold text-[#525B6E]">
+                Holiday Dates (YYYY-MM-DD, comma-separated)
+              </label>
+              <input
+                type="text"
+                value={editHolidayDatesInput}
+                onChange={(e) => setEditHolidayDatesInput(e.target.value)}
+                placeholder="2027-01-26, 2027-02-01"
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+              />
+            </div>
+            {editSundayExceptionAllowed && (
+              <div className="sm:col-span-2">
+                <input
+                  type="text"
+                  value={editSundayExceptionNote}
+                  onChange={(e) => setEditSundayExceptionNote(e.target.value)}
+                  placeholder="Sunday exception documentation..."
+                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+                />
+              </div>
+            )}
           </div>
 
           <div className="grid gap-4 sm:grid-cols-2">
@@ -1625,6 +2014,101 @@ export function ClientsManager({
             >
               Save Cycle Settings
             </button>
+          </div>
+
+          <div className="grid gap-4 border-t border-slate-200 pt-4 sm:grid-cols-2">
+            <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3.5 space-y-2.5">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-amber-900">
+                Week 4 Saturday · Cycle Closeout
+              </p>
+              <input
+                type="text"
+                value={closeoutNotes}
+                onChange={(e) => setCloseoutNotes(e.target.value)}
+                placeholder="Outstanding items / carry-over accounting note..."
+                className="w-full rounded-lg border border-amber-200 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+              />
+              {closeoutRequiresAck ? (
+                <div className="rounded-lg border border-rose-200 bg-rose-50 p-2.5 text-xs text-rose-800 space-y-2">
+                  <p className="font-semibold">
+                    {closeoutRequiresAck.unfinishedCount} unfinished / open task(s) remain in this cycle. Add accounting notes and confirm closeout.
+                  </p>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleCloseoutCycle(true)}
+                      className="rounded-full bg-rose-600 px-3 py-1 text-[11px] font-bold text-white hover:bg-rose-700"
+                    >
+                      Acknowledge &amp; Close Out Cycle
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCloseoutRequiresAck(null)}
+                      className="rounded-full border border-slate-200 bg-white px-3 py-1 text-[11px] font-semibold text-slate-700"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => handleCloseoutCycle(false)}
+                  className="rounded-full border border-amber-300 bg-white px-3.5 py-1.5 text-xs font-bold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+                >
+                  Close Out Current Cycle
+                </button>
+              )}
+            </div>
+
+            <div className="rounded-xl border border-[#4C499E]/25 bg-[#EEF2FF]/60 p-3.5 space-y-2.5">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-[#4C499E]">
+                Activate Next Content Month (28-Day Mon–Sat)
+              </p>
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="date"
+                  value={nextCycleStartDate}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setNextCycleStartDate(val);
+                    if (val && isMondayYmd(val)) {
+                      const end = getContentCycleEndDate(val);
+                      if (end) setNextCycleLabel(formatContentCycleRange(val, end));
+                    }
+                  }}
+                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+                />
+                <input
+                  type="text"
+                  value={nextCycleLabel}
+                  onChange={(e) => setNextCycleLabel(e.target.value)}
+                  placeholder="Cycle label"
+                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+                />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="flex items-center gap-1.5 text-[11px] font-medium text-[#1E2433]">
+                  <input
+                    type="checkbox"
+                    checked={nextCycleStarterTasks}
+                    onChange={(e) => setNextCycleStarterTasks(e.target.checked)}
+                    className="rounded border-slate-300 text-[#4C499E]"
+                  />
+                  Generate rolling wave starter tasks
+                </label>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={handleActivateNewCycle}
+                  className="rounded-full bg-[#4C499E] px-3.5 py-1.5 text-xs font-bold text-white hover:bg-[#3F3C87] disabled:opacity-50"
+                >
+                  Activate Next Cycle
+                </button>
+              </div>
+            </div>
           </div>
         </form>
       )}

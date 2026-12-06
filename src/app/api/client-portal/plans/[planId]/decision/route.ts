@@ -58,11 +58,24 @@ export async function POST(
       );
     }
 
+    if (!existingPlan.isAdminVerified) {
+      return NextResponse.json(
+        {
+          error:
+            "Content plan must be verified by an Admin before client review.",
+        },
+        { status: 403 }
+      );
+    }
+
     const now = new Date();
     const isApproved = body.decision === "APPROVED";
     const nextRevisionCount = isApproved
       ? existingPlan.revisionCount
       : existingPlan.revisionCount + 1;
+    const nextVersionNumber = isApproved
+      ? existingPlan.versionNumber
+      : existingPlan.versionNumber + 1;
     const overRevisionLimit =
       !isApproved &&
       nextRevisionCount > tenant.productionPolicy.includedRevisionRounds;
@@ -71,6 +84,7 @@ export async function POST(
       .update(monthlyContentPlans)
       .set({
         status: isApproved ? "APPROVED" : "CHANGES_REQUESTED",
+        isAdminVerified: isApproved,
         clientFeedback: isApproved
           ? trimmedFeedback || existingPlan.clientFeedback
           : trimmedFeedback,
@@ -78,6 +92,8 @@ export async function POST(
         approvedAt: isApproved ? now : null,
         noResponseAdvancedAt: null,
         revisionCount: nextRevisionCount,
+        versionNumber: nextVersionNumber,
+        reminderStage: isApproved ? "NONE" : existingPlan.reminderStage,
         updatedAt: now,
       })
       .where(

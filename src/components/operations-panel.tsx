@@ -9,6 +9,8 @@ import {
   getWeek3HandoverWindow,
   OPERATIONAL_TRACKS,
   SOP_WEEKLY_CADENCE,
+  type ReminderStage,
+  type WaveType,
 } from "@/lib/content-rollout";
 
 interface StatusUpdateItem {
@@ -58,17 +60,51 @@ interface TaskOption {
   finalOutAssetUrl?: string | null;
   stageKey?: string | null;
   approvalDueAt?: string | null;
+  approvalDueDate?: string | null;
   followUpCount?: number;
+  isAdminVerified?: boolean;
+  exceptionStatus?: string | null;
+  delayAttribution?: string | null;
+  isAtRisk?: boolean;
+  versionNumber?: number;
+  reminderStage?: string | null;
+  activityLog?: Array<{ action: string }>;
 }
 
 interface ClientSummaryOption {
   id: number;
   name: string;
+  planTier?: "MOMENTUM" | "GROWTH" | "AUTHORITY" | "CUSTOM";
   timelineLabel?: string;
   startDate?: string | null;
   endDate?: string | null;
   clientGroup?: string | null;
   operationalFocus?: string | null;
+  cycleStatus?: string | null;
+}
+
+interface MonthlyPlanSummary {
+  id: number;
+  clientId: number;
+  clientName: string;
+  targetYear: number;
+  targetMonth: number;
+  approvalAnchorDate: string;
+  planTierSnapshot: string;
+  waveType?: WaveType | null;
+  weekNumber?: number | null;
+  isAdminVerified?: boolean;
+  versionNumber?: number;
+  reminderStage?: ReminderStage | null;
+  writtenClientExceptionNote?: string | null;
+  status: "DRAFT" | "PENDING_APPROVAL" | "APPROVED" | "CHANGES_REQUESTED";
+  overviewNotes: string | null;
+  clientFeedback: string | null;
+  approvedAt: string | null;
+  approvalDueAt: string | null;
+  followUpCount: number;
+  revisionCount: number;
+  noResponseAdvancedAt: string | null;
 }
 
 interface OperationsPanelProps {
@@ -102,7 +138,34 @@ export function OperationsPanel({
   const [finalOutRemarkByTask, setFinalOutRemarkByTask] = useState<
     Record<number, string>
   >({});
+  const [finalOutReminderByTask, setFinalOutReminderByTask] = useState<
+    Record<number, ReminderStage>
+  >({});
+  const [planActionNoteByPlan, setPlanActionNoteByPlan] = useState<
+    Record<number, string>
+  >({});
+  const [planReminderByPlan, setPlanReminderByPlan] = useState<
+    Record<number, ReminderStage>
+  >({});
+  const [planWaveType, setPlanWaveType] = useState<WaveType>("WAVE_1");
+  const [todayYmd] = useState<string>(() =>
+    new Date().toISOString().slice(0, 10)
+  );
   const [showSopGuide, setShowSopGuide] = useState(false);
+  const [monthlyPlans, setMonthlyPlans] = useState<MonthlyPlanSummary[]>([]);
+  const [planClientId, setPlanClientId] = useState<number>(clients[0]?.id ?? 0);
+  const [planTargetYm, setPlanTargetYm] = useState<string>(() => {
+    const now = new Date();
+    const nextM = now.getUTCMonth() + 2;
+    const nextY = nextM > 12 ? now.getUTCFullYear() + 1 : now.getUTCFullYear();
+    const normM = nextM > 12 ? 1 : nextM;
+    return `${nextY}-${String(normM).padStart(2, "0")}`;
+  });
+  const [planOverviewNotes, setPlanOverviewNotes] = useState("");
+  const [planItemTitle, setPlanItemTitle] = useState("");
+  const [planItemWeek, setPlanItemWeek] = useState<number>(1);
+  const [planItemChannel, setPlanItemChannel] = useState("Instagram");
+  const [planItemFormat, setPlanItemFormat] = useState("Reel");
 
   if (prevUpdates !== initialUpdates) {
     setPrevUpdates(initialUpdates);
@@ -125,11 +188,12 @@ export function OperationsPanel({
     let active = true;
     const sync = async () => {
       try {
-        const [uRes, iRes, hRes, tRes] = await Promise.all([
+        const [uRes, iRes, hRes, tRes, mpRes] = await Promise.all([
           fetch("/api/status-updates", { cache: "no-store" }),
           fetch("/api/issues", { cache: "no-store" }),
           fetch("/api/handovers", { cache: "no-store" }),
           fetch("/api/tasks", { cache: "no-store" }),
+          fetch("/api/monthly-plans", { cache: "no-store" }),
         ]);
         if (!active) return;
         if (uRes.ok) {
@@ -154,6 +218,12 @@ export function OperationsPanel({
           const data = await tRes.json();
           if (active && Array.isArray(data.tasks)) {
             setTaskList(data.tasks);
+          }
+        }
+        if (mpRes.ok) {
+          const data = await mpRes.json();
+          if (active && Array.isArray(data.plans)) {
+            setMonthlyPlans(data.plans);
           }
         }
       } catch {
@@ -426,7 +496,8 @@ export function OperationsPanel({
       | "APPROVED"
       | "CHANGES_REQUESTED"
       | "LOG_FOLLOW_UP"
-      | "ADVANCE_NO_RESPONSE"
+      | "MARK_OVERDUE"
+      | "LOG_WRITTEN_EXCEPTION"
   ) {
     setBusy(true);
     setNotice(null);
@@ -437,6 +508,10 @@ export function OperationsPanel({
         body: JSON.stringify({
           decision,
           remarks: finalOutRemarkByTask[taskId] ?? "",
+          reminderStage:
+            decision === "LOG_FOLLOW_UP"
+              ? (finalOutReminderByTask[taskId] ?? "DUE_DATE")
+              : undefined,
         }),
       });
       const data = await res.json();
@@ -455,12 +530,128 @@ export function OperationsPanel({
         type: "success",
         text:
           decision === "APPROVED"
-            ? "Admin approved Final Out — 24h client approval window started."
+            ? "Admin verified Final Out — 24h client approval window started."
             : decision === "LOG_FOLLOW_UP"
-              ? "Client follow-up logged."
-              : decision === "ADVANCE_NO_RESPONSE"
-                ? "Advanced for workflow continuity after 1-day approval window & follow-up."
-                : "Final Out revision requested.",
+              ? "Client approval reminder logged."
+              : decision === "MARK_OVERDUE"
+                ? "Marked Client Approval Overdue (silence does not auto-approve)."
+                : decision === "LOG_WRITTEN_EXCEPTION"
+                  ? "Documented written client exception logged."
+                  : "Final Out revision requested.",
+      });
+      router.refresh();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSaveMonthlyPlan(e: React.FormEvent) {
+    e.preventDefault();
+    if (!isAdmin || !planClientId || !planTargetYm) return;
+    const [yStr, mStr] = planTargetYm.split("-");
+    const targetYear = Number(yStr);
+    const targetMonth = Number(mStr);
+    if (!targetYear || !targetMonth) return;
+
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await fetch("/api/monthly-plans", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          clientId: planClientId,
+          targetYear,
+          targetMonth,
+          waveType: planWaveType,
+          weekNumber: planItemWeek,
+          status: "PENDING_APPROVAL",
+          overviewNotes: planOverviewNotes.trim() || null,
+          item: planItemTitle.trim()
+            ? {
+                title: planItemTitle.trim(),
+                weekNumber: planItemWeek,
+                channel: planItemChannel.trim() || "Instagram",
+                contentFormat: planItemFormat.trim() || "Reel",
+              }
+            : undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setNotice({
+          type: "error",
+          text: data.error || "Failed to save monthly plan.",
+        });
+        return;
+      }
+      const listRes = await fetch("/api/monthly-plans", { cache: "no-store" });
+      if (listRes.ok) {
+        const listData = await listRes.json();
+        if (Array.isArray(listData.plans)) {
+          setMonthlyPlans(listData.plans);
+        }
+      }
+      setPlanItemTitle("");
+      setNotice({
+        type: "success",
+        text: "Published monthly content plan for client approval (1-day approval window active).",
+      });
+      router.refresh();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleMonthlyPlanContinuity(
+    planId: number,
+    action:
+      | "VERIFY_PLAN"
+      | "LOG_FOLLOW_UP"
+      | "MARK_OVERDUE"
+      | "LOG_WRITTEN_EXCEPTION"
+  ) {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await fetch("/api/monthly-plans", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          planId,
+          action,
+          reminderStage:
+            action === "LOG_FOLLOW_UP"
+              ? (planReminderByPlan[planId] ?? "DUE_DATE")
+              : undefined,
+          writtenClientExceptionNote:
+            action === "LOG_WRITTEN_EXCEPTION"
+              ? (planActionNoteByPlan[planId] ?? "").trim()
+              : undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setNotice({
+          type: "error",
+          text: data.error || "Failed to update monthly plan.",
+        });
+        return;
+      }
+      setMonthlyPlans((prev) =>
+        prev.map((p) => (p.id === planId ? { ...p, ...data.plan } : p))
+      );
+      setPlanActionNoteByPlan((prev) => ({ ...prev, [planId]: "" }));
+      setNotice({
+        type: "success",
+        text:
+          action === "VERIFY_PLAN"
+            ? "Plan Admin-verified and released to Client Portal."
+            : action === "LOG_FOLLOW_UP"
+              ? "Monthly plan reminder logged."
+              : action === "MARK_OVERDUE"
+                ? "Plan flagged Client Approval Overdue (silence does not auto-approve)."
+                : "Documented written client exception recorded on plan.",
       });
       router.refresh();
     } finally {
@@ -476,6 +667,28 @@ export function OperationsPanel({
       t.finalOutStatus === "CLIENT_CHANGES_REQUESTED"
   );
 
+  const pendingAdminVerifications =
+    taskList.filter((t) => t.finalOutStatus === "PENDING_ADMIN_APPROVAL").length +
+    monthlyPlans.filter((p) => !p.isAdminVerified).length;
+  const overdueApprovalCount = taskList.filter(
+    (t) => t.exceptionStatus === "OVERDUE"
+  ).length;
+  const atRiskCount = taskList.filter((t) => t.isAtRisk).length;
+  const clientDelayCount = taskList.filter(
+    (t) => t.delayAttribution === "CLIENT_DELAY"
+  ).length;
+  const internalDelayCount = taskList.filter(
+    (t) => t.delayAttribution === "INTERNAL_DELAY"
+  ).length;
+  const rescheduledCount = taskList.filter(
+    (t) =>
+      t.exceptionStatus === "RESCHEDULED" ||
+      (Array.isArray(t.activityLog) && t.activityLog.length > 0)
+  ).length;
+  const closedOutCount = clients.filter(
+    (c) => c.cycleStatus === "CLOSED"
+  ).length;
+
   return (
     <div className="space-y-6">
       {notice && (
@@ -489,6 +702,58 @@ export function OperationsPanel({
           {notice.text}
         </div>
       )}
+
+      {/* Operations & Exceptions Summary */}
+      <section className="grid gap-3 sm:grid-cols-3 lg:grid-cols-6">
+        <div className="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-xs">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-[#64748B]">
+            Pending Admin Verify
+          </p>
+          <p className="mt-1 text-2xl font-bold text-[#4C499E]">
+            {pendingAdminVerifications}
+          </p>
+        </div>
+        <div className="rounded-2xl border border-rose-200 bg-rose-50/70 p-4 shadow-xs">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-rose-700">
+            Client Overdue
+          </p>
+          <p className="mt-1 text-2xl font-bold text-rose-700">
+            {overdueApprovalCount}
+          </p>
+        </div>
+        <div className="rounded-2xl border border-amber-200 bg-amber-50/70 p-4 shadow-xs">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-amber-800">
+            At-Risk Deliverables
+          </p>
+          <p className="mt-1 text-2xl font-bold text-amber-800">
+            {atRiskCount}
+          </p>
+        </div>
+        <div className="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-xs">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-[#64748B]">
+            Client vs Internal Delay
+          </p>
+          <p className="mt-1 text-lg font-bold text-[#1E2433]">
+            {clientDelayCount} Client · {internalDelayCount} Int
+          </p>
+        </div>
+        <div className="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-xs">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-[#64748B]">
+            Rescheduled / Audit
+          </p>
+          <p className="mt-1 text-2xl font-bold text-[#1E2433]">
+            {rescheduledCount}
+          </p>
+        </div>
+        <div className="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-xs">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-[#64748B]">
+            Cycles Closed Out
+          </p>
+          <p className="mt-1 text-2xl font-bold text-emerald-700">
+            {closedOutCount}/{clients.length}
+          </p>
+        </div>
+      </section>
 
       {/* SOP Weekly Rhythm & Week 3 Handover Tracker */}
       <section className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-[0_4px_20px_rgba(15,23,42,0.05)]">
@@ -517,7 +782,6 @@ export function OperationsPanel({
               .map((c) => {
                 const groupMeta = getClientGroupMeta(c.clientGroup);
                 const w3 = getWeek3HandoverWindow(c.startDate);
-                const todayYmd = new Date().toISOString().slice(0, 10);
                 const isInWeek3 = Boolean(
                   w3 && todayYmd >= w3.startDate && todayYmd <= w3.endDate
                 );
@@ -532,13 +796,20 @@ export function OperationsPanel({
                   >
                     <div className="flex flex-wrap items-center justify-between gap-1.5">
                       <span className="font-bold text-[#1E2433]">{c.name}</span>
-                      {groupMeta && (
-                        <span
-                          className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${groupMeta.badgeStyle}`}
-                        >
-                          {groupMeta.label}
-                        </span>
-                      )}
+                      <div className="flex flex-wrap items-center gap-1">
+                        {c.planTier && (
+                          <span className="rounded-full bg-[#EEF2FF] px-2 py-0.5 text-[10px] font-bold text-[#4C499E]">
+                            {c.planTier}
+                          </span>
+                        )}
+                        {groupMeta && (
+                          <span
+                            className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${groupMeta.badgeStyle}`}
+                          >
+                            {groupMeta.label}
+                          </span>
+                        )}
+                      </div>
                     </div>
                     <p className="mt-1 text-[11px] text-[#525B6E]">
                       Cycle:{" "}
@@ -596,6 +867,265 @@ export function OperationsPanel({
                 ))}
               </ul>
             </div>
+          </div>
+        )}
+      </section>
+
+      {/* Monthly Content Plans & Week 3 Handovers */}
+      <section className="space-y-4 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-[0_4px_20px_rgba(15,23,42,0.05)]">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <p className="text-[11px] font-bold uppercase tracking-wider text-[#4C499E]">
+              Week 3 Handover &amp; 1-Day Approval Window
+            </p>
+            <h2 className="mt-0.5 text-lg font-bold text-[#1E2433]">
+              Monthly Content Plans
+            </h2>
+          </div>
+          <span className="rounded-full bg-[#EEF2FF] px-3 py-1 text-xs font-semibold text-[#4C499E]">
+            {monthlyPlans.length} {monthlyPlans.length === 1 ? "plan" : "plans"}
+          </span>
+        </div>
+
+        {isAdmin && (
+          <form
+            onSubmit={handleSaveMonthlyPlan}
+            className="grid gap-3 rounded-xl border border-slate-200 bg-[#F8F9FC] p-4 sm:grid-cols-6"
+          >
+            <select
+              aria-label="Plan client"
+              value={planClientId}
+              onChange={(e) => setPlanClientId(Number(e.target.value))}
+              className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 outline-none focus:border-[#4C499E]"
+            >
+              {clients.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name} {c.planTier ? `(${c.planTier})` : ""}
+                </option>
+              ))}
+            </select>
+            <input
+              type="month"
+              aria-label="Target plan month"
+              value={planTargetYm}
+              onChange={(e) => setPlanTargetYm(e.target.value)}
+              className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 outline-none focus:border-[#4C499E]"
+            />
+            <input
+              type="text"
+              value={planOverviewNotes}
+              onChange={(e) => setPlanOverviewNotes(e.target.value)}
+              placeholder="Week 3 analytics & plan summary"
+              className="sm:col-span-2 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 outline-none focus:border-[#4C499E]"
+            />
+            <input
+              type="text"
+              value={planItemTitle}
+              onChange={(e) => setPlanItemTitle(e.target.value)}
+              placeholder="Optional item title (e.g. Wk 1 Reel)"
+              className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 outline-none focus:border-[#4C499E]"
+            />
+            <div className="flex gap-1.5">
+              <select
+                aria-label="Plan item week"
+                value={planItemWeek}
+                onChange={(e) => setPlanItemWeek(Number(e.target.value))}
+                className="w-20 rounded-xl border border-slate-300 bg-white px-2 py-2 text-xs text-slate-900 outline-none focus:border-[#4C499E]"
+              >
+                <option value={1}>Wk 1</option>
+                <option value={2}>Wk 2</option>
+                <option value={3}>Wk 3</option>
+                <option value={4}>Wk 4</option>
+              </select>
+              <button
+                type="submit"
+                disabled={busy || clients.length === 0}
+                className="flex-1 rounded-full bg-[#4C499E] px-3 py-2 text-xs font-semibold text-white hover:bg-[#3F3C87] disabled:opacity-50"
+              >
+                Publish Plan
+              </button>
+            </div>
+            <div className="sm:col-span-6 flex flex-wrap items-center gap-2">
+              <span className="text-[11px] font-semibold text-[#525B6E]">
+                Rolling Wave:
+              </span>
+              <select
+                aria-label="Rolling Wave"
+                value={planWaveType}
+                onChange={(e) => setPlanWaveType(e.target.value as WaveType)}
+                className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 outline-none focus:border-[#4C499E]"
+              >
+                <option value="WAVE_1">Wave 1 (Tue Prep → Fri Due)</option>
+                <option value="WAVE_2">Wave 2 (Thu Prep → Tue Due)</option>
+                <option value="MILESTONE">Milestone / Cycle Checkpoint</option>
+                <option value="MONTHLY_PLAN">Monthly Plan</option>
+              </select>
+              {planItemTitle.trim() && (
+                <>
+                  <input
+                    type="text"
+                    value={planItemChannel}
+                    onChange={(e) => setPlanItemChannel(e.target.value)}
+                    placeholder="Channel (e.g. Instagram)"
+                    className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 outline-none focus:border-[#4C499E]"
+                  />
+                  <input
+                    type="text"
+                    value={planItemFormat}
+                    onChange={(e) => setPlanItemFormat(e.target.value)}
+                    placeholder="Format (e.g. Reel, Poster)"
+                    className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 outline-none focus:border-[#4C499E]"
+                  />
+                </>
+              )}
+            </div>
+          </form>
+        )}
+
+        {monthlyPlans.length === 0 ? (
+          <p className="text-xs text-[#64748B]">
+            No monthly content plans published yet.
+          </p>
+        ) : (
+          <div className="divide-y divide-slate-100 text-xs">
+            {monthlyPlans.map((plan) => (
+              <div
+                key={plan.id}
+                className="flex flex-wrap items-center justify-between gap-3 py-3"
+              >
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-bold text-[#1E2433]">
+                      {plan.clientName} · {plan.targetYear}-
+                      {String(plan.targetMonth).padStart(2, "0")}
+                    </span>
+                    <span className="rounded-full bg-[#EEF2FF] px-2 py-0.5 text-[10px] font-bold text-[#4C499E]">
+                      {plan.planTierSnapshot}
+                    </span>
+                    <span className="rounded-full border border-slate-200 bg-[#F8F9FC] px-2.5 py-0.5 text-[10px] font-semibold text-[#525B6E]">
+                      {plan.status.replaceAll("_", " ")}
+                    </span>
+                    <span
+                      className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${
+                        plan.isAdminVerified
+                          ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                          : "border-amber-200 bg-amber-50 text-amber-800"
+                      }`}
+                    >
+                      {plan.isAdminVerified ? "Admin Verified" : "Awaiting Admin Verify"}
+                    </span>
+                    {plan.waveType && (
+                      <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-semibold text-[#4C499E]">
+                        {plan.waveType}
+                      </span>
+                    )}
+                    {(plan.versionNumber ?? 1) > 1 && (
+                      <span className="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-bold text-amber-800">
+                        v{plan.versionNumber}
+                      </span>
+                    )}
+                    {plan.writtenClientExceptionNote && (
+                      <span className="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-bold text-amber-800">
+                        Written Exception Logged
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-0.5 text-[#525B6E]">
+                    Anchor: {plan.approvalAnchorDate} · Revisions:{" "}
+                    {plan.revisionCount} · Follow-ups: {plan.followUpCount}
+                    {plan.approvalDueAt
+                      ? ` · Due: ${plan.approvalDueAt.slice(0, 10)}`
+                      : ""}
+                    {plan.reminderStage ? ` · Last Reminder: ${plan.reminderStage}` : ""}
+                  </p>
+                  {plan.overviewNotes && (
+                    <p className="mt-0.5 text-[#64748B]">{plan.overviewNotes}</p>
+                  )}
+                </div>
+
+                {isAdmin && (plan.status === "PENDING_APPROVAL" || !plan.isAdminVerified) && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {!plan.isAdminVerified && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() =>
+                          handleMonthlyPlanContinuity(plan.id, "VERIFY_PLAN")
+                        }
+                        className="rounded-full bg-[#4C499E] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#3F3C87] disabled:opacity-50"
+                      >
+                        Admin Verify &amp; Release
+                      </button>
+                    )}
+                    {plan.status === "PENDING_APPROVAL" && (
+                      <>
+                        <select
+                          aria-label="Plan Reminder Stage"
+                          value={planReminderByPlan[plan.id] ?? "DUE_DATE"}
+                          onChange={(e) =>
+                            setPlanReminderByPlan((prev) => ({
+                              ...prev,
+                              [plan.id]: e.target.value as ReminderStage,
+                            }))
+                          }
+                          className="rounded-full border border-amber-300 bg-white px-2.5 py-1 text-xs font-semibold text-amber-900"
+                        >
+                          <option value="INITIAL_RELEASE">Initial Release</option>
+                          <option value="PRIOR_24H">24h Prior</option>
+                          <option value="DUE_DATE">Due Date</option>
+                          <option value="OVERDUE">Overdue</option>
+                        </select>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            handleMonthlyPlanContinuity(plan.id, "LOG_FOLLOW_UP")
+                          }
+                          className="rounded-full border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-100 disabled:opacity-50"
+                        >
+                          Log Reminder
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            handleMonthlyPlanContinuity(plan.id, "MARK_OVERDUE")
+                          }
+                          className="rounded-full border border-rose-300 bg-rose-50 px-3 py-1.5 text-xs font-bold text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+                        >
+                          Mark Overdue
+                        </button>
+                        <input
+                          type="text"
+                          value={planActionNoteByPlan[plan.id] ?? ""}
+                          onChange={(e) =>
+                            setPlanActionNoteByPlan((prev) => ({
+                              ...prev,
+                              [plan.id]: e.target.value,
+                            }))
+                          }
+                          placeholder="Written exception ref..."
+                          className="rounded-xl border border-slate-300 bg-white px-2.5 py-1 text-xs"
+                        />
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            handleMonthlyPlanContinuity(
+                              plan.id,
+                              "LOG_WRITTEN_EXCEPTION"
+                            )
+                          }
+                          className="rounded-full bg-[#FACC15] px-3 py-1.5 text-xs font-bold text-[#1E293B] hover:bg-[#EAB308] disabled:opacity-50"
+                        >
+                          Written Exception
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            ))}
           </div>
         )}
       </section>
@@ -697,6 +1227,22 @@ export function OperationsPanel({
                         <span className="text-[11px] text-[#525B6E]">
                           Follow-ups: {item.followUpCount ?? 0}
                         </span>
+                        <select
+                          aria-label="Final Out Reminder Stage"
+                          value={finalOutReminderByTask[item.id] ?? "DUE_DATE"}
+                          onChange={(e) =>
+                            setFinalOutReminderByTask((prev) => ({
+                              ...prev,
+                              [item.id]: e.target.value as ReminderStage,
+                            }))
+                          }
+                          className="rounded-full border border-amber-300 bg-white px-2.5 py-1 text-xs font-semibold text-amber-900"
+                        >
+                          <option value="INITIAL_RELEASE">Initial</option>
+                          <option value="PRIOR_24H">24h Prior</option>
+                          <option value="DUE_DATE">Due Date</option>
+                          <option value="OVERDUE">Overdue</option>
+                        </select>
                         <button
                           type="button"
                           disabled={busy}
@@ -705,17 +1251,27 @@ export function OperationsPanel({
                           }
                           className="rounded-full border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-100 disabled:opacity-50"
                         >
-                          Log Follow-up
+                          Log Reminder
                         </button>
                         <button
                           type="button"
                           disabled={busy}
                           onClick={() =>
-                            decideFinalOut(item.id, "ADVANCE_NO_RESPONSE")
+                            decideFinalOut(item.id, "MARK_OVERDUE")
+                          }
+                          className="rounded-full border border-rose-300 bg-rose-50 px-3 py-1.5 text-xs font-bold text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+                        >
+                          Mark Overdue
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            decideFinalOut(item.id, "LOG_WRITTEN_EXCEPTION")
                           }
                           className="rounded-full bg-[#FACC15] px-3.5 py-1.5 text-xs font-bold text-[#1E293B] hover:bg-[#EAB308] disabled:opacity-50"
                         >
-                          Advance (No Response)
+                          Written Exception
                         </button>
                       </>
                     )}

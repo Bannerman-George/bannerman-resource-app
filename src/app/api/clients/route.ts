@@ -9,9 +9,14 @@ import {
   users,
 } from "@/db/schema";
 import {
+  buildStarterTasksForStages,
   DEFAULT_CONTENT_PREP_SUBACTIVITIES,
   formatContentCycleRange,
   getClientGroupMeta,
+  getContentCycleEndDate,
+  getDefaultClientGroupForTier,
+  getNextMondayYmd,
+  isMondayYmd,
   PLAN_TIER_META,
   resolveClientProductionPolicy,
   STANDARD_WORKFLOW_STAGES,
@@ -101,38 +106,47 @@ export async function POST(request: NextRequest) {
       typeof body.timelineLabel === "string" ? body.timelineLabel.trim() : "";
     const startDate =
       typeof body.startDate === "string" && body.startDate.trim()
-        ? body.startDate.trim()
+        ? body.startDate.trim().slice(0, 10)
         : null;
+    if (startDate && !isMondayYmd(startDate)) {
+      const suggested = getNextMondayYmd(startDate);
+      return NextResponse.json(
+        {
+          error: `Every Content Month must begin on a Monday. Suggested Monday start: ${suggested}.`,
+          suggestedStartDate: suggested,
+        },
+        { status: 400 }
+      );
+    }
     const endDate =
       typeof body.endDate === "string" && body.endDate.trim()
-        ? body.endDate.trim()
-        : null;
+        ? body.endDate.trim().slice(0, 10)
+        : startDate
+          ? getContentCycleEndDate(startDate)
+          : null;
     if (startDate && endDate && endDate < startDate) {
       return NextResponse.json(
         { error: "Content Month endDate cannot be earlier than startDate." },
         { status: 400 }
       );
     }
+    const sundayExceptionAllowed = body.sundayExceptionAllowed === true;
+    const sundayExceptionNote =
+      typeof body.sundayExceptionNote === "string" &&
+      body.sundayExceptionNote.trim()
+        ? body.sundayExceptionNote.trim()
+        : null;
+    const holidayDates = Array.isArray(body.holidayDates)
+      ? body.holidayDates
+          .filter((d: unknown): d is string => typeof d === "string" && Boolean(d.trim()))
+          .map((d: string) => d.trim().slice(0, 10))
+      : null;
     const rawName = name;
     const resolvedTimelineLabel =
       timelineLabel ||
       (startDate && endDate
         ? formatContentCycleRange(startDate, endDate)
         : "");
-    const clientGroup =
-      typeof body.clientGroup === "string" && body.clientGroup.trim()
-        ? body.clientGroup.trim().toUpperCase()
-        : null;
-    const groupMeta = getClientGroupMeta(clientGroup);
-    const operationalFocus =
-      typeof body.operationalFocus === "string" && body.operationalFocus.trim()
-        ? body.operationalFocus.trim()
-        : groupMeta?.defaultFocus ?? null;
-    const notes =
-      typeof body.notes === "string" && body.notes.trim()
-        ? body.notes.trim()
-        : null;
-
     const rawPlanTier =
       typeof body.planTier === "string" ? body.planTier.trim().toUpperCase() : "MOMENTUM";
     if (!VALID_PLAN_TIERS.has(rawPlanTier as ClientPlanTier)) {
@@ -150,6 +164,22 @@ export async function POST(request: NextRequest) {
       planTier,
       rawPolicy
     );
+
+    const clientGroup =
+      body.clientGroup === undefined
+        ? getDefaultClientGroupForTier(planTier)
+        : typeof body.clientGroup === "string" && body.clientGroup.trim()
+          ? body.clientGroup.trim().toUpperCase()
+          : null;
+    const groupMeta = getClientGroupMeta(clientGroup);
+    const operationalFocus =
+      typeof body.operationalFocus === "string" && body.operationalFocus.trim()
+        ? body.operationalFocus.trim()
+        : groupMeta?.defaultFocus ?? null;
+    const notes =
+      typeof body.notes === "string" && body.notes.trim()
+        ? body.notes.trim()
+        : null;
 
     const workflowMode =
       planTier === "CUSTOM" || body.workflowMode === "CUSTOM"
@@ -260,6 +290,10 @@ export async function POST(request: NextRequest) {
         clientGroup,
         operationalFocus,
         productionPolicy,
+        sundayExceptionAllowed,
+        sundayExceptionNote,
+        holidayDates,
+        cycleStatus: "ACTIVE",
         startDate,
         endDate,
         notes,
@@ -337,28 +371,22 @@ export async function POST(request: NextRequest) {
 
         if (createStarterTasks) {
           const baseDate =
-            startDate ?? new Date().toISOString().slice(0, 10);
-          await db.insert(calendarTasks).values(
-            stagesToInsert.map((stage) => ({
-              clientId: created.id,
-              assignedUserId: validAssigneeId,
-              title: `${stage.label} — ${created.name}`,
-              description: `${PLAN_TIER_META[planTier].label} stage ${stage.sortOrder}`,
-              stageKey: stage.stageKey,
-              stageOrder: stage.sortOrder,
-              subActivities:
-                stage.stageKey === "CONTENT_PREPARATION"
-                  ? DEFAULT_CONTENT_PREP_SUBACTIVITIES.map((a) => ({ ...a }))
-                  : null,
-              scheduleDate: baseDate,
-              productionDeadline: baseDate,
-              finalOutStatus: "NOT_READY" as const,
-              isClientVisible: true,
-              calendarColorState: "HAVENT_INITIATED" as const,
-              executionStatus: "HAVENT_INITIATED" as const,
-              createdBy: admin.id,
-            }))
-          );
+            startDate ?? getNextMondayYmd(new Date().toISOString().slice(0, 10));
+          const starterTasks = buildStarterTasksForStages({
+            clientId: created.id,
+            clientName: created.name,
+            planTier,
+            stages: stagesToInsert,
+            baseStartDate: baseDate,
+            assignedUserId: validAssigneeId,
+            createdBy: admin.id,
+            defaultContentPrepSubActivities: DEFAULT_CONTENT_PREP_SUBACTIVITIES,
+            sundayExceptionAllowed,
+            holidayDates,
+          });
+          if (starterTasks.length > 0) {
+            await db.insert(calendarTasks).values(starterTasks);
+          }
         }
       }
     }

@@ -34,6 +34,8 @@ export async function POST(
         clientId: calendarTasks.clientId,
         assignedUserId: calendarTasks.assignedUserId,
         finalOutAssetUrl: calendarTasks.finalOutAssetUrl,
+        versionNumber: calendarTasks.versionNumber,
+        activityLog: calendarTasks.activityLog,
       })
       .from(calendarTasks)
       .where(eq(calendarTasks.id, taskId))
@@ -61,14 +63,29 @@ export async function POST(
     const nextRound = (latest?.roundNumber ?? 0) + 1;
     const resolvedAssetUrl = assetUrl ?? existing.finalOutAssetUrl;
 
+    const priorLog = Array.isArray(existing.activityLog) ? existing.activityLog : [];
     const [updatedTask] = await db
       .update(calendarTasks)
       .set({
         finalOutStatus: "PENDING_ADMIN_APPROVAL",
         finalOutAssetUrl: resolvedAssetUrl,
+        isAdminVerified: false,
+        exceptionStatus: "AWAITING_INTERNAL_REVIEW",
+        reminderStage: "NONE",
+        isAtRisk: false,
         executionStatus: "IN_REVIEW",
         calendarColorState: "PENDING",
         approvedAt: null,
+        activityLog: [
+          ...priorLog,
+          {
+            at: new Date().toISOString(),
+            actorUsername: actor.username,
+            actorRole: actor.role,
+            action: `FINAL_OUT_SUBMITTED_V${existing.versionNumber}`,
+            reason: remarks,
+          },
+        ],
         updatedAt: new Date(),
       })
       .where(eq(calendarTasks.id, taskId))

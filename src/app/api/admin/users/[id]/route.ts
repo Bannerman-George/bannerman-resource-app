@@ -46,6 +46,18 @@ export async function PATCH(
       rawBody,
       "clientId"
     );
+    const hasStaffTrack = Object.prototype.hasOwnProperty.call(
+      rawBody,
+      "staffTrack"
+    );
+    const hasCapacity = Object.prototype.hasOwnProperty.call(
+      rawBody,
+      "weeklyCapacityHours"
+    );
+    const hasUnavailableDates = Object.prototype.hasOwnProperty.call(
+      rawBody,
+      "unavailableDates"
+    );
 
     if (nextRole !== undefined && !VALID_ROLES.has(nextRole)) {
       return NextResponse.json({ error: "Invalid role value." }, { status: 400 });
@@ -75,13 +87,55 @@ export async function PATCH(
       }
     }
 
+    let parsedStaffTrack: string | null | undefined = undefined;
+    if (hasStaffTrack) {
+      parsedStaffTrack =
+        typeof rawBody.staffTrack === "string" && rawBody.staffTrack.trim()
+          ? rawBody.staffTrack.trim().toUpperCase()
+          : null;
+    }
+
+    let parsedWeeklyCapacity: number | undefined = undefined;
+    if (hasCapacity) {
+      const cap = Number(rawBody.weeklyCapacityHours);
+      if (!Number.isInteger(cap) || cap < 0 || cap > 100) {
+        return NextResponse.json(
+          { error: "weeklyCapacityHours must be an integer between 0 and 100." },
+          { status: 400 }
+        );
+      }
+      parsedWeeklyCapacity = cap;
+    }
+
+    let parsedUnavailableDates: string[] | null | undefined = undefined;
+    if (hasUnavailableDates) {
+      if (rawBody.unavailableDates === null) {
+        parsedUnavailableDates = null;
+      } else if (Array.isArray(rawBody.unavailableDates)) {
+        parsedUnavailableDates = rawBody.unavailableDates
+          .filter((d: unknown): d is string => typeof d === "string" && Boolean(d.trim()))
+          .map((d: string) => d.trim().slice(0, 10));
+      } else {
+        return NextResponse.json(
+          { error: "unavailableDates must be an array of YYYY-MM-DD strings." },
+          { status: 400 }
+        );
+      }
+    }
+
     if (
       nextRole === undefined &&
       nextStatus === undefined &&
-      parsedClientId === undefined
+      parsedClientId === undefined &&
+      parsedStaffTrack === undefined &&
+      parsedWeeklyCapacity === undefined &&
+      parsedUnavailableDates === undefined
     ) {
       return NextResponse.json(
-        { error: "Provide role, accountStatus, or clientId to update." },
+        {
+          error:
+            "Provide role, accountStatus, clientId, staffTrack, weeklyCapacityHours, or unavailableDates to update.",
+        },
         { status: 400 }
       );
     }
@@ -196,6 +250,13 @@ export async function PATCH(
         hasClientIdField
           ? { clientId: resolvedClientId }
           : {}),
+        ...(parsedStaffTrack !== undefined ? { staffTrack: parsedStaffTrack } : {}),
+        ...(parsedWeeklyCapacity !== undefined
+          ? { weeklyCapacityHours: parsedWeeklyCapacity }
+          : {}),
+        ...(parsedUnavailableDates !== undefined
+          ? { unavailableDates: parsedUnavailableDates }
+          : {}),
         updatedAt: new Date(),
       })
       .where(eq(users.id, targetUserId))
@@ -205,6 +266,9 @@ export async function PATCH(
         role: users.role,
         accountStatus: users.accountStatus,
         clientId: users.clientId,
+        staffTrack: users.staffTrack,
+        weeklyCapacityHours: users.weeklyCapacityHours,
+        unavailableDates: users.unavailableDates,
         createdAt: users.createdAt,
         updatedAt: users.updatedAt,
       });

@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import type { SessionAccountStatus, SessionRole } from "@/lib/auth";
+import { OPERATIONAL_TRACKS } from "@/lib/content-rollout";
 
 export interface AdminClientOption {
   id: number;
@@ -17,6 +18,9 @@ export interface AdminUserRow {
   role: SessionRole;
   accountStatus: SessionAccountStatus;
   clientId?: number | null;
+  staffTrack?: string | null;
+  weeklyCapacityHours?: number;
+  unavailableDates?: string[] | null;
   createdAt: string;
 }
 
@@ -65,6 +69,15 @@ export function AdminUsersTable({
   const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<number | null>(
     null
   );
+  const [capacityDraft, setCapacityDraft] = useState<
+    Record<
+      number,
+      { staffTrack: string; weeklyCapacityHours: number; unavailableText: string }
+    >
+  >({});
+  const [editingCapacityUserId, setEditingCapacityUserId] = useState<
+    number | null
+  >(null);
   const [roleFilter, setRoleFilter] = useState<"ALL" | SessionRole>("ALL");
   const [feedback, setFeedback] = useState<{
     type: "success" | "error";
@@ -103,12 +116,34 @@ export function AdminUsersTable({
     return user.clientId ?? null;
   }
 
+  async function saveStaffCapacity(user: AdminUserRow) {
+    const draft = capacityDraft[user.id] ?? {
+      staffTrack: user.staffTrack ?? "",
+      weeklyCapacityHours: user.weeklyCapacityHours ?? 40,
+      unavailableText: (user.unavailableDates ?? []).join(", "),
+    };
+    const unavailableDates = draft.unavailableText
+      .split(",")
+      .map((s) => s.trim().slice(0, 10))
+      .filter((s) => /^\d{4}-\d{2}-\d{2}$/.test(s));
+
+    await updateUser(user.id, {
+      staffTrack: draft.staffTrack || null,
+      weeklyCapacityHours: draft.weeklyCapacityHours,
+      unavailableDates,
+    });
+    setEditingCapacityUserId(null);
+  }
+
   async function updateUser(
     userId: number,
     patch: {
       role?: SessionRole;
       accountStatus?: SessionAccountStatus;
       clientId?: number | null;
+      staffTrack?: string | null;
+      weeklyCapacityHours?: number;
+      unavailableDates?: string[] | null;
     }
   ) {
     const targetUser = userList.find((u) => u.id === userId);
@@ -166,6 +201,9 @@ export function AdminUsersTable({
         role?: SessionRole;
         accountStatus?: SessionAccountStatus;
         clientId?: number | null;
+        staffTrack?: string | null;
+        weeklyCapacityHours?: number;
+        unavailableDates?: string[] | null;
       } = { ...patch };
 
       if (nextRole === "CLIENT") {
@@ -205,6 +243,18 @@ export function AdminUsersTable({
                 role: resolvedRole,
                 accountStatus: resolvedStatus,
                 clientId: resolvedClientId,
+                staffTrack:
+                  updatedUser.staffTrack !== undefined
+                    ? updatedUser.staffTrack
+                    : u.staffTrack,
+                weeklyCapacityHours:
+                  updatedUser.weeklyCapacityHours !== undefined
+                    ? updatedUser.weeklyCapacityHours
+                    : u.weeklyCapacityHours,
+                unavailableDates:
+                  updatedUser.unavailableDates !== undefined
+                    ? updatedUser.unavailableDates
+                    : u.unavailableDates,
               }
             : u
         )
@@ -409,6 +459,133 @@ export function AdminUsersTable({
                         <option value="CLIENT">CLIENT</option>
                       </select>
 
+                      {u.role !== "CLIENT" && (
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[#525B6E]">
+                          <span>
+                            Cap: <strong>{u.weeklyCapacityHours ?? 40}h/wk</strong>
+                          </span>
+                          {u.staffTrack && (
+                            <span className="rounded-full bg-[#EEF2FF] px-2 py-0.5 text-[10px] font-semibold text-[#4C499E]">
+                              {OPERATIONAL_TRACKS.find((t) => t.key === u.staffTrack)
+                                ?.shortLabel ?? u.staffTrack}
+                            </span>
+                          )}
+                          {(u.unavailableDates?.length ?? 0) > 0 && (
+                            <span className="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
+                              Leave: {u.unavailableDates!.join(", ")}
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (editingCapacityUserId === u.id) {
+                                setEditingCapacityUserId(null);
+                              } else {
+                                setCapacityDraft((prev) => ({
+                                  ...prev,
+                                  [u.id]: {
+                                    staffTrack: u.staffTrack ?? "",
+                                    weeklyCapacityHours:
+                                      u.weeklyCapacityHours ?? 40,
+                                    unavailableText: (
+                                      u.unavailableDates ?? []
+                                    ).join(", "),
+                                  },
+                                }));
+                                setEditingCapacityUserId(u.id);
+                              }
+                            }}
+                            className="font-semibold text-[#4C499E] hover:underline"
+                          >
+                            {editingCapacityUserId === u.id
+                              ? "Close"
+                              : "Edit Capacity"}
+                          </button>
+                        </div>
+                      )}
+                      {u.role !== "CLIENT" && editingCapacityUserId === u.id && (
+                        <div className="mt-2 grid gap-2 rounded-xl border border-slate-200 bg-[#F8F9FC] p-2.5 sm:grid-cols-3">
+                          <select
+                            aria-label={`Track for ${u.username}`}
+                            value={capacityDraft[u.id]?.staffTrack ?? ""}
+                            onChange={(e) =>
+                              setCapacityDraft((prev) => ({
+                                ...prev,
+                                [u.id]: {
+                                  ...(prev[u.id] ?? {
+                                    staffTrack: "",
+                                    weeklyCapacityHours: 40,
+                                    unavailableText: "",
+                                  }),
+                                  staffTrack: e.target.value,
+                                },
+                              }))
+                            }
+                            className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900"
+                          >
+                            <option value="">General Track</option>
+                            {OPERATIONAL_TRACKS.map((t) => (
+                              <option key={t.key} value={t.key}>
+                                {t.shortLabel}
+                              </option>
+                            ))}
+                          </select>
+                          <input
+                            type="number"
+                            min={0}
+                            max={100}
+                            aria-label={`Weekly hours for ${u.username}`}
+                            value={
+                              capacityDraft[u.id]?.weeklyCapacityHours ?? 40
+                            }
+                            onChange={(e) =>
+                              setCapacityDraft((prev) => ({
+                                ...prev,
+                                [u.id]: {
+                                  ...(prev[u.id] ?? {
+                                    staffTrack: "",
+                                    weeklyCapacityHours: 40,
+                                    unavailableText: "",
+                                  }),
+                                  weeklyCapacityHours:
+                                    Number(e.target.value) || 0,
+                                },
+                              }))
+                            }
+                            className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900"
+                          />
+                          <div className="flex gap-1.5">
+                            <input
+                              type="text"
+                              aria-label={`Leave dates for ${u.username}`}
+                              placeholder="Leave YYYY-MM-DD, ..."
+                              value={capacityDraft[u.id]?.unavailableText ?? ""}
+                              onChange={(e) =>
+                                setCapacityDraft((prev) => ({
+                                  ...prev,
+                                  [u.id]: {
+                                    ...(prev[u.id] ?? {
+                                      staffTrack: "",
+                                      weeklyCapacityHours: 40,
+                                      unavailableText: "",
+                                    }),
+                                    unavailableText: e.target.value,
+                                  },
+                                }))
+                              }
+                              className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900"
+                            />
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void saveStaffCapacity(u)}
+                              className="shrink-0 rounded-lg bg-[#4C499E] px-2.5 py-1 text-xs font-semibold text-white hover:bg-[#3F3C87]"
+                            >
+                              Save
+                            </button>
+                          </div>
+                        </div>
+                      )}
                       {u.role === "CLIENT" && (
                         <select
                           aria-label={`Client workspace for ${u.username}`}

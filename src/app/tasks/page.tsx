@@ -13,6 +13,11 @@ import {
 } from "@/db/schema";
 import {
   resolveClientProductionPolicy,
+  type DelayAttribution,
+  type ProductionCategory,
+  type ReminderStage,
+  type TaskExceptionStatus,
+  type WaveType,
 } from "@/lib/content-rollout";
 import { buildTaskAccessCondition, getInternalScope } from "@/lib/internal-scope";
 import { AuthGuardError, requireActiveUser } from "@/lib/session-guard";
@@ -91,6 +96,9 @@ async function TasksContent() {
             operationalFocus: clients.operationalFocus,
             startDate: clients.startDate,
             endDate: clients.endDate,
+            sundayExceptionAllowed: clients.sundayExceptionAllowed,
+            holidayDates: clients.holidayDates,
+            cycleStatus: clients.cycleStatus,
           })
           .from(clients)
           .where(
@@ -142,6 +150,8 @@ async function TasksContent() {
       clientEndDate: clients.endDate,
       clientGroup: clients.clientGroup,
       clientProductionPolicy: clients.productionPolicy,
+      clientSundayExceptionAllowed: clients.sundayExceptionAllowed,
+      clientHolidayDates: clients.holidayDates,
       assignedUserId: calendarTasks.assignedUserId,
       assignedUsername: assignee.username,
       title: calendarTasks.title,
@@ -153,11 +163,19 @@ async function TasksContent() {
       stageOrder: calendarTasks.stageOrder,
       operationalTrack: calendarTasks.operationalTrack,
       cadenceSlot: calendarTasks.cadenceSlot,
+      productionCategory: calendarTasks.productionCategory,
+      waveType: calendarTasks.waveType,
+      estimatedHours: calendarTasks.estimatedHours,
+      shootLocation: calendarTasks.shootLocation,
+      equipmentRequired: calendarTasks.equipmentRequired,
       isPieceWork: calendarTasks.isPieceWork,
       subActivities: calendarTasks.subActivities,
       scheduleDate: calendarTasks.scheduleDate,
       productionDeadline: calendarTasks.productionDeadline,
       executionDate: calendarTasks.executionDate,
+      approvalDueDate: calendarTasks.approvalDueDate,
+      approvalType: calendarTasks.approvalType,
+      approverRole: calendarTasks.approverRole,
       publishDate: calendarTasks.publishDate,
       approvedAt: calendarTasks.approvedAt,
       submittedForClientAt: calendarTasks.submittedForClientAt,
@@ -165,6 +183,15 @@ async function TasksContent() {
       followUpCount: calendarTasks.followUpCount,
       lastFollowUpAt: calendarTasks.lastFollowUpAt,
       noResponseAdvancedAt: calendarTasks.noResponseAdvancedAt,
+      isAdminVerified: calendarTasks.isAdminVerified,
+      exceptionStatus: calendarTasks.exceptionStatus,
+      delayAttribution: calendarTasks.delayAttribution,
+      isAtRisk: calendarTasks.isAtRisk,
+      versionNumber: calendarTasks.versionNumber,
+      parentTaskId: calendarTasks.parentTaskId,
+      reminderStage: calendarTasks.reminderStage,
+      writtenClientExceptionNote: calendarTasks.writtenClientExceptionNote,
+      activityLog: calendarTasks.activityLog,
       outOfScopeFlags: calendarTasks.outOfScopeFlags,
       extraScopeNotes: calendarTasks.extraScopeNotes,
       finalOutStatus: calendarTasks.finalOutStatus,
@@ -237,11 +264,18 @@ async function TasksContent() {
     );
     return {
       ...t,
+      productionCategory: (t.productionCategory ?? null) as ProductionCategory | null,
+      waveType: (t.waveType ?? null) as WaveType | null,
+      exceptionStatus: (t.exceptionStatus ?? null) as TaskExceptionStatus | null,
+      delayAttribution: (t.delayAttribution ?? null) as DelayAttribution | null,
+      reminderStage: (t.reminderStage ?? null) as ReminderStage | null,
+      activityLog: Array.isArray(t.activityLog) ? t.activityLog : [],
       clientStartDate: normalizeOptDate(t.clientStartDate),
       clientEndDate: normalizeOptDate(t.clientEndDate),
       scheduleDate: normalizeOptDate(t.scheduleDate) ?? "",
       productionDeadline: normalizeOptDate(t.productionDeadline),
       executionDate: normalizeOptDate(t.executionDate),
+      approvalDueDate: normalizeOptDate(t.approvalDueDate),
       publishDate: normalizeOptDate(t.publishDate),
       approvedAt: t.approvedAt ? t.approvedAt.toISOString() : null,
       submittedForClientAt: t.submittedForClientAt

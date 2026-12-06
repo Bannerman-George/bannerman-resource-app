@@ -45,6 +45,9 @@ async function ClientPortalContent() {
         productionPolicy: tenant.productionPolicy,
         startDate: tenant.startDate,
         endDate: tenant.endDate,
+        sundayExceptionAllowed: tenant.sundayExceptionAllowed,
+        holidayDates: tenant.holidayDates,
+        cycleStatus: tenant.cycleStatus,
       }}
       initialYear={initialYear}
       initialMonth={initialMonth}

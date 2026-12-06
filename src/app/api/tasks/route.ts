@@ -15,8 +15,10 @@ import {
   STANDARD_WORKFLOW_STAGES,
   type OutOfScopeFlag,
   type SubActivityItem,
+  type TaskAuditEntry,
 } from "@/lib/content-rollout";
 import { buildTaskAccessCondition, getInternalScope } from "@/lib/internal-scope";
+import { evaluateTaskSchedulingConflicts } from "@/lib/scheduling-conflicts";
 import {
   AuthGuardError,
   requireActiveUser,
@@ -81,6 +83,9 @@ export async function GET(request: NextRequest) {
         clientEndDate: clients.endDate,
         clientGroup: clients.clientGroup,
         clientProductionPolicy: clients.productionPolicy,
+        clientSundayExceptionAllowed: clients.sundayExceptionAllowed,
+        clientHolidayDates: clients.holidayDates,
+        clientCycleStatus: clients.cycleStatus,
         assignedUserId: calendarTasks.assignedUserId,
         assignedUsername: users.username,
         contentItemId: calendarTasks.contentItemId,
@@ -94,11 +99,19 @@ export async function GET(request: NextRequest) {
         stageOrder: calendarTasks.stageOrder,
         operationalTrack: calendarTasks.operationalTrack,
         cadenceSlot: calendarTasks.cadenceSlot,
+        productionCategory: calendarTasks.productionCategory,
+        waveType: calendarTasks.waveType,
+        estimatedHours: calendarTasks.estimatedHours,
+        shootLocation: calendarTasks.shootLocation,
+        equipmentRequired: calendarTasks.equipmentRequired,
         isPieceWork: calendarTasks.isPieceWork,
         subActivities: calendarTasks.subActivities,
         scheduleDate: calendarTasks.scheduleDate,
         productionDeadline: calendarTasks.productionDeadline,
         executionDate: calendarTasks.executionDate,
+        approvalDueDate: calendarTasks.approvalDueDate,
+        approvalType: calendarTasks.approvalType,
+        approverRole: calendarTasks.approverRole,
         publishDate: calendarTasks.publishDate,
         approvedAt: calendarTasks.approvedAt,
         submittedForClientAt: calendarTasks.submittedForClientAt,
@@ -111,6 +124,15 @@ export async function GET(request: NextRequest) {
         finalOutStatus: calendarTasks.finalOutStatus,
         finalOutAssetUrl: calendarTasks.finalOutAssetUrl,
         isClientVisible: calendarTasks.isClientVisible,
+        isAdminVerified: calendarTasks.isAdminVerified,
+        exceptionStatus: calendarTasks.exceptionStatus,
+        delayAttribution: calendarTasks.delayAttribution,
+        isAtRisk: calendarTasks.isAtRisk,
+        versionNumber: calendarTasks.versionNumber,
+        parentTaskId: calendarTasks.parentTaskId,
+        reminderStage: calendarTasks.reminderStage,
+        writtenClientExceptionNote: calendarTasks.writtenClientExceptionNote,
+        activityLog: calendarTasks.activityLog,
         calendarColorState: calendarTasks.calendarColorState,
         executionStatus: calendarTasks.executionStatus,
         createdBy: calendarTasks.createdBy,
@@ -203,8 +225,20 @@ export async function POST(request: NextRequest) {
         : null;
     const executionDate =
       typeof body.executionDate === "string" && body.executionDate.trim()
-        ? body.executionDate.trim()
+        ? body.executionDate.trim().slice(0, 10)
         : null;
+    const approvalDueDate =
+      typeof body.approvalDueDate === "string" && body.approvalDueDate.trim()
+        ? body.approvalDueDate.trim().slice(0, 10)
+        : null;
+    const approvalType =
+      typeof body.approvalType === "string" && body.approvalType.trim()
+        ? body.approvalType.trim().toUpperCase()
+        : null;
+    const approverRole =
+      typeof body.approverRole === "string" && body.approverRole.trim()
+        ? body.approverRole.trim().toUpperCase()
+        : "ADMIN_THEN_CLIENT";
     const explicitScheduleDate =
       typeof body.scheduleDate === "string" ? body.scheduleDate.trim() : "";
 
@@ -213,6 +247,7 @@ export async function POST(request: NextRequest) {
       publishDate ||
       productionDeadline ||
       executionDate ||
+      approvalDueDate ||
       "";
 
     if (!Number.isInteger(clientId) || clientId <= 0) {
@@ -310,6 +345,40 @@ export async function POST(request: NextRequest) {
         ? body.cadenceSlot.trim().toUpperCase()
         : null;
     const isPieceWork = body.isPieceWork === true;
+    const productionCategory =
+      typeof body.productionCategory === "string" &&
+      body.productionCategory.trim()
+        ? body.productionCategory.trim().toUpperCase()
+        : isPieceWork
+          ? "PIECE_WORK"
+          : "MONTHLY_SHOOT";
+    const waveType =
+      typeof body.waveType === "string" && body.waveType.trim()
+        ? body.waveType.trim().toUpperCase()
+        : null;
+    const estimatedHours =
+      body.estimatedHours !== undefined &&
+      body.estimatedHours !== null &&
+      body.estimatedHours !== ""
+        ? Math.max(0, Number(body.estimatedHours) || 0)
+        : 4;
+    const shootLocation =
+      typeof body.shootLocation === "string" && body.shootLocation.trim()
+        ? body.shootLocation.trim()
+        : null;
+    const equipmentRequired =
+      typeof body.equipmentRequired === "string" && body.equipmentRequired.trim()
+        ? body.equipmentRequired.trim()
+        : null;
+    const exceptionStatus =
+      typeof body.exceptionStatus === "string" && body.exceptionStatus.trim()
+        ? body.exceptionStatus.trim().toUpperCase()
+        : null;
+    const delayAttribution =
+      typeof body.delayAttribution === "string" && body.delayAttribution.trim()
+        ? body.delayAttribution.trim().toUpperCase()
+        : "NONE";
+    const isAdminVerified = body.isAdminVerified === true;
     const validOutOfScopeCodes = new Set(OUT_OF_SCOPE_OPTIONS.map((o) => o.code));
     const outOfScopeFlags: OutOfScopeFlag[] | null = Array.isArray(
       body.outOfScopeFlags
@@ -370,6 +439,65 @@ export async function POST(request: NextRequest) {
       }));
     }
 
+    const evaluation = await evaluateTaskSchedulingConflicts({
+      clientId,
+      assignedUserId,
+      productionDeadline,
+      executionDate,
+      approvalDueDate,
+      publishDate,
+      estimatedHours,
+      productionCategory,
+      shootLocation,
+      contentType:
+        typeof body.contentType === "string" ? body.contentType.trim() : null,
+      stageKey,
+    });
+
+    if (evaluation.hasConflicts && body.acknowledgeConflicts !== true) {
+      return NextResponse.json(
+        {
+          error:
+            evaluation.conflicts[0]?.message ??
+            "Scheduling or capacity conflict detected.",
+          evaluation,
+          requiresConfirmation: true,
+        },
+        { status: 409 }
+      );
+    }
+
+    const mergedFlags: OutOfScopeFlag[] = [...(outOfScopeFlags ?? [])];
+    for (const code of evaluation.suggestedOutOfScopeCodes) {
+      if (!mergedFlags.some((f) => f.code === code)) {
+        const meta = OUT_OF_SCOPE_OPTIONS.find((o) => o.code === code);
+        mergedFlags.push({
+          code,
+          label: meta?.label ?? code,
+          notes: "Auto-flagged from package scope check.",
+          flaggedAt: new Date().toISOString(),
+        });
+      }
+    }
+
+    const initialAuditEntry: TaskAuditEntry = {
+      at: new Date().toISOString(),
+      actorUsername: admin.username,
+      actorRole: admin.role,
+      action: "TASK_CREATED",
+      newDates: {
+        productionDeadline,
+        executionDate,
+        approvalDueDate,
+        publishDate,
+      },
+      reason:
+        evaluation.hasConflicts && body.acknowledgeConflicts === true
+          ? "Created with Admin conflict acknowledgment."
+          : null,
+      delayAttribution: delayAttribution as TaskAuditEntry["delayAttribution"],
+    };
+
     const [created] = await db
       .insert(calendarTasks)
       .values({
@@ -399,13 +527,21 @@ export async function POST(request: NextRequest) {
           stageOrder !== null && Number.isInteger(stageOrder) ? stageOrder : null,
         operationalTrack,
         cadenceSlot,
+        productionCategory,
+        waveType,
+        estimatedHours,
+        shootLocation,
+        equipmentRequired,
         isPieceWork,
-        outOfScopeFlags,
+        outOfScopeFlags: mergedFlags.length > 0 ? mergedFlags : null,
         extraScopeNotes,
         subActivities,
         scheduleDate,
         productionDeadline,
         executionDate,
+        approvalDueDate,
+        approvalType,
+        approverRole,
         publishDate,
         finalOutAssetUrl:
           typeof body.finalOutAssetUrl === "string" &&
@@ -413,6 +549,11 @@ export async function POST(request: NextRequest) {
             ? body.finalOutAssetUrl.trim()
             : null,
         isClientVisible: body.isClientVisible !== false,
+        isAdminVerified,
+        exceptionStatus,
+        delayAttribution,
+        versionNumber: 1,
+        activityLog: [initialAuditEntry],
         finalOutStatus: "NOT_READY",
         calendarColorState: "HAVENT_INITIATED",
         executionStatus: "HAVENT_INITIATED",
@@ -420,7 +561,7 @@ export async function POST(request: NextRequest) {
       })
       .returning();
 
-    return NextResponse.json({ task: created }, { status: 201 });
+    return NextResponse.json({ task: created, evaluation }, { status: 201 });
   } catch (error) {
     if (error instanceof AuthGuardError) {
       return NextResponse.json({ error: error.message }, { status: error.status });

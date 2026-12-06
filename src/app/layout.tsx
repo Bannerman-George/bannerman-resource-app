@@ -18,8 +18,11 @@ export const metadata: Metadata = {
   description:
     "Bannerman internal resource management, production schedules, and client content portal.",
   icons: {
-    icon: "/brand/bannerman-icon.png",
-    shortcut: "/brand/bannerman-icon.png",
+    icon: [
+      { url: "/brand/bannerman-icon.png", type: "image/png" },
+      { url: "/favicon.ico", sizes: "64x64" },
+    ],
+    shortcut: "/favicon.ico",
     apple: "/brand/bannerman-icon.png",
   },
 };

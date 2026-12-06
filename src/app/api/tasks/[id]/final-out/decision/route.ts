@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { desc, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { calendarTasks, clients, finalOutApprovals } from "@/db/schema";
-import { resolveClientProductionPolicy } from "@/lib/content-rollout";
+import { addDaysYmd, resolveClientProductionPolicy } from "@/lib/content-rollout";
 import { AuthGuardError, requireActiveUser } from "@/lib/session-guard";
 
 export async function POST(
@@ -28,12 +28,13 @@ export async function POST(
       decision !== "APPROVED" &&
       decision !== "CHANGES_REQUESTED" &&
       decision !== "LOG_FOLLOW_UP" &&
-      decision !== "ADVANCE_NO_RESPONSE"
+      decision !== "MARK_OVERDUE" &&
+      decision !== "LOG_WRITTEN_EXCEPTION"
     ) {
       return NextResponse.json(
         {
           error:
-            "decision must be APPROVED, CHANGES_REQUESTED, LOG_FOLLOW_UP, or ADVANCE_NO_RESPONSE.",
+            "decision must be APPROVED, CHANGES_REQUESTED, LOG_FOLLOW_UP, MARK_OVERDUE, or LOG_WRITTEN_EXCEPTION.",
         },
         { status: 400 }
       );
@@ -51,6 +52,16 @@ export async function POST(
       );
     }
 
+    if (decision === "LOG_WRITTEN_EXCEPTION" && !remarks) {
+      return NextResponse.json(
+        {
+          error:
+            "Documented written client exception note is required in remarks.",
+        },
+        { status: 400 }
+      );
+    }
+
     const [existing] = await db
       .select({
         id: calendarTasks.id,
@@ -59,6 +70,8 @@ export async function POST(
         finalOutAssetUrl: calendarTasks.finalOutAssetUrl,
         followUpCount: calendarTasks.followUpCount,
         approvalDueAt: calendarTasks.approvalDueAt,
+        approvalDueDate: calendarTasks.approvalDueDate,
+        activityLog: calendarTasks.activityLog,
         planTier: clients.planTier,
         productionPolicy: clients.productionPolicy,
       })
@@ -84,13 +97,24 @@ export async function POST(
       existing.planTier,
       existing.productionPolicy
     );
+    const priorLog = Array.isArray(existing.activityLog)
+      ? existing.activityLog
+      : [];
 
     if (decision === "LOG_FOLLOW_UP") {
+      const requestedStage =
+        typeof body.reminderStage === "string" && body.reminderStage.trim()
+          ? body.reminderStage.trim().toUpperCase()
+          : existing.followUpCount === 0
+            ? "PRIOR_24H"
+            : "DUE_DATE";
+
       const [updatedTask] = await db
         .update(calendarTasks)
         .set({
           followUpCount: existing.followUpCount + 1,
           lastFollowUpAt: now,
+          reminderStage: requestedStage,
           updatedAt: now,
         })
         .where(eq(calendarTasks.id, taskId))
@@ -105,48 +129,40 @@ export async function POST(
           actorUserId: admin.id,
           actorRole: "ADMIN",
           action: "SUBMITTED",
-          stageScope: "ADMIN_FOLLOW_UP",
+          stageScope: `ADMIN_REMINDER_${requestedStage}`,
           assetUrl: existing.finalOutAssetUrl,
           remarks:
             remarks ??
-            `Follow-up #${existing.followUpCount + 1} sent to client (${policy.approvalWindowHours}h approval window).`,
+            `Reminder (${requestedStage}) #${existing.followUpCount + 1} logged for client approval.`,
         })
         .returning();
 
       return NextResponse.json({ task: updatedTask, approvalEvent });
     }
 
-    if (decision === "ADVANCE_NO_RESPONSE") {
-      if (existing.finalOutStatus !== "PENDING_CLIENT_APPROVAL") {
-        return NextResponse.json(
-          {
-            error:
-              "Only Admin-approved items awaiting client response can be advanced for workflow continuity.",
-          },
-          { status: 400 }
-        );
-      }
-
-      const windowElapsed =
-        existing.approvalDueAt !== null && existing.approvalDueAt <= now;
-      if (existing.followUpCount === 0 && !windowElapsed) {
-        return NextResponse.json(
-          {
-            error:
-              "Log at least one follow-up or wait until the 1-day approval window elapses before advancing for continuity.",
-          },
-          { status: 400 }
-        );
-      }
-
+    if (decision === "MARK_OVERDUE") {
+      // 2027 Guide strict no-silence-is-approval rule:
+      // Never auto-approve or auto-publish on missed client deadlines.
       const [updatedTask] = await db
         .update(calendarTasks)
         .set({
-          finalOutStatus: "APPROVED",
-          executionStatus: "COMPLETE",
-          calendarColorState: "COMPLETE",
-          approvedAt: now,
-          noResponseAdvancedAt: now,
+          exceptionStatus: "OVERDUE",
+          delayAttribution: "CLIENT_DELAY",
+          isAtRisk: true,
+          reminderStage: "OVERDUE",
+          activityLog: [
+            ...priorLog,
+            {
+              at: now.toISOString(),
+              actorUsername: admin.username,
+              actorRole: "ADMIN",
+              action: "CLIENT_APPROVAL_OVERDUE",
+              reason:
+                remarks ??
+                "Client approval window elapsed with no response; dependent work flagged at risk (not auto-approved).",
+              delayAttribution: "CLIENT_DELAY",
+            },
+          ],
           updatedAt: now,
         })
         .where(eq(calendarTasks.id, taskId))
@@ -160,12 +176,52 @@ export async function POST(
           roundNumber,
           actorUserId: admin.id,
           actorRole: "ADMIN",
-          action: "APPROVED",
-          stageScope: "ADMIN_NO_RESPONSE_CONTINUITY",
+          action: "SUBMITTED",
+          stageScope: "CLIENT_APPROVAL_OVERDUE",
           assetUrl: existing.finalOutAssetUrl,
           remarks:
             remarks ??
-            "Advanced by Admin for workflow continuity after 1-day approval window & follow-up.",
+            "Marked Client Approval Overdue — silence is not approval; dependent work flagged at risk.",
+        })
+        .returning();
+
+      return NextResponse.json({ task: updatedTask, approvalEvent });
+    }
+
+    if (decision === "LOG_WRITTEN_EXCEPTION") {
+      const [updatedTask] = await db
+        .update(calendarTasks)
+        .set({
+          writtenClientExceptionNote: remarks,
+          isAtRisk: false,
+          activityLog: [
+            ...priorLog,
+            {
+              at: now.toISOString(),
+              actorUsername: admin.username,
+              actorRole: "ADMIN",
+              action: "WRITTEN_CLIENT_EXCEPTION",
+              reason: remarks,
+              delayAttribution: "CLIENT_DELAY",
+            },
+          ],
+          updatedAt: now,
+        })
+        .where(eq(calendarTasks.id, taskId))
+        .returning();
+
+      const [approvalEvent] = await db
+        .insert(finalOutApprovals)
+        .values({
+          taskId,
+          clientId: existing.clientId,
+          roundNumber,
+          actorUserId: admin.id,
+          actorRole: "ADMIN",
+          action: "SUBMITTED",
+          stageScope: "WRITTEN_CLIENT_EXCEPTION",
+          assetUrl: existing.finalOutAssetUrl,
+          remarks,
         })
         .returning();
 
@@ -176,6 +232,10 @@ export async function POST(
     const approvalDueAt = isApproved
       ? new Date(now.getTime() + policy.approvalWindowHours * 3600_000)
       : null;
+    const defaultDueYmd = addDaysYmd(
+      now.toISOString().slice(0, 10),
+      Math.max(1, Math.ceil(policy.approvalWindowHours / 24))
+    );
 
     const [updatedTask] = await db
       .update(calendarTasks)
@@ -183,12 +243,33 @@ export async function POST(
         finalOutStatus: isApproved
           ? "PENDING_CLIENT_APPROVAL"
           : "ADMIN_CHANGES_REQUESTED",
+        isAdminVerified: isApproved,
+        exceptionStatus: isApproved
+          ? "AWAITING_CLIENT"
+          : "AWAITING_INTERNAL_REVIEW",
+        delayAttribution: isApproved ? "NONE" : "INTERNAL_DELAY",
+        isAtRisk: false,
+        reminderStage: isApproved ? "INITIAL_RELEASE" : "NONE",
         executionStatus: isApproved ? "IN_REVIEW" : "PENDING",
         calendarColorState: "PENDING",
         approvedAt: null,
         submittedForClientAt: isApproved ? now : null,
         approvalDueAt,
+        approvalDueDate: isApproved
+          ? existing.approvalDueDate ?? defaultDueYmd
+          : existing.approvalDueDate,
         noResponseAdvancedAt: null,
+        activityLog: [
+          ...priorLog,
+          {
+            at: now.toISOString(),
+            actorUsername: admin.username,
+            actorRole: "ADMIN",
+            action: isApproved ? "ADMIN_VERIFIED_FOR_CLIENT" : "ADMIN_REJECTED",
+            reason: remarks,
+            delayAttribution: isApproved ? "NONE" : "INTERNAL_DELAY",
+          },
+        ],
         updatedAt: now,
       })
       .where(eq(calendarTasks.id, taskId))
@@ -208,7 +289,7 @@ export async function POST(
         remarks:
           remarks ??
           (isApproved
-            ? `Admin approved Final Out for client review (${policy.approvalWindowHours}h approval window).`
+            ? `Admin verified & released to Client Portal (${policy.approvalWindowHours}h approval window).`
             : null),
       })
       .returning();

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse, connection } from "next/server";
 import { and, asc, eq } from "drizzle-orm";
 import { db } from "@/db";
-import { clientAssignments, clients, users } from "@/db/schema";
+import { calendarTasks, clientAssignments, clients, users } from "@/db/schema";
 import {
   AuthGuardError,
   requireActiveUser,
@@ -101,6 +101,9 @@ export async function POST(request: NextRequest) {
         username: users.username,
         role: users.role,
         accountStatus: users.accountStatus,
+        staffTrack: users.staffTrack,
+        weeklyCapacityHours: users.weeklyCapacityHours,
+        unavailableDates: users.unavailableDates,
       })
       .from(users)
       .where(eq(users.id, userId))
@@ -112,6 +115,62 @@ export async function POST(request: NextRequest) {
       return NextResponse.json(
         { error: "Only ACTIVE internal staff can be assigned to clients." },
         { status: 400 }
+      );
+    }
+
+    // Surface pre-assignment capacity/unavailability/out-of-scope warnings if present
+    const clientTaskRows = await db
+      .select({
+        id: calendarTasks.id,
+        estimatedHours: calendarTasks.estimatedHours,
+        exceptionStatus: calendarTasks.exceptionStatus,
+        outOfScopeFlags: calendarTasks.outOfScopeFlags,
+      })
+      .from(calendarTasks)
+      .where(eq(calendarTasks.clientId, clientId));
+
+    const userActiveTasks = await db
+      .select({
+        id: calendarTasks.id,
+        estimatedHours: calendarTasks.estimatedHours,
+        exceptionStatus: calendarTasks.exceptionStatus,
+      })
+      .from(calendarTasks)
+      .where(eq(calendarTasks.assignedUserId, userId));
+
+    const currentAssignedHours = userActiveTasks
+      .filter((t) => t.exceptionStatus !== "CANCELLED")
+      .reduce((acc, t) => acc + (t.estimatedHours ?? 4), 0);
+    const hasUnavailableDates = (userRow.unavailableDates?.length ?? 0) > 0;
+    const outOfScopeCount = clientTaskRows.filter(
+      (t) => Array.isArray(t.outOfScopeFlags) && t.outOfScopeFlags.length > 0
+    ).length;
+
+    const capacityWarnings: string[] = [];
+    if (currentAssignedHours >= userRow.weeklyCapacityHours) {
+      capacityWarnings.push(
+        `${userRow.username} currently carries ${currentAssignedHours}h across active tasks (weekly cap: ${userRow.weeklyCapacityHours}h).`
+      );
+    }
+    if (hasUnavailableDates) {
+      capacityWarnings.push(
+        `${userRow.username} has scheduled unavailable/leave dates (${userRow.unavailableDates!.join(", ")}).`
+      );
+    }
+    if (outOfScopeCount > 0) {
+      capacityWarnings.push(
+        `This client has ${outOfScopeCount} out-of-scope deliverable/shoot flag(s) requiring review.`
+      );
+    }
+
+    if (capacityWarnings.length > 0 && body.acknowledgeConflicts !== true) {
+      return NextResponse.json(
+        {
+          error: capacityWarnings[0],
+          warnings: capacityWarnings,
+          requiresConfirmation: true,
+        },
+        { status: 409 }
       );
     }
 
@@ -135,7 +194,7 @@ export async function POST(request: NextRequest) {
       )
       .limit(1);
 
-    return NextResponse.json({ assignment }, { status: 201 });
+    return NextResponse.json({ assignment, warnings: capacityWarnings }, { status: 201 });
   } catch (error) {
     if (error instanceof AuthGuardError) {
       return NextResponse.json({ error: error.message }, { status: error.status });

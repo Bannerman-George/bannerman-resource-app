@@ -68,6 +68,9 @@ function mapTaskToPortalItem(
     scheduledDate,
     productionDeadline: normalizeOptionalYmd(t.productionDeadline),
     executionDate: normalizeOptionalYmd(t.executionDate),
+    approvalDueDate: normalizeOptionalYmd(t.approvalDueDate),
+    approvalType: t.approvalType ?? null,
+    approverRole: t.approverRole ?? null,
     publishDate: normalizeOptionalYmd(t.publishDate) ?? scheduledDate,
     approvedAt: t.approvedAt ? t.approvedAt.toISOString() : null,
     weekNumber:
@@ -81,8 +84,17 @@ function mapTaskToPortalItem(
     stageKey: t.stageKey ?? null,
     stageLabel: t.stageKey ? getStageLabel(t.stageKey) : null,
     operationalTrack: t.operationalTrack ?? null,
+    productionCategory: t.productionCategory ?? null,
+    waveType: t.waveType ?? null,
+    exceptionStatus: t.exceptionStatus ?? null,
+    delayAttribution: t.delayAttribution ?? null,
+    isAtRisk: t.isAtRisk,
+    versionNumber: t.versionNumber,
+    reminderStage: t.reminderStage ?? "NONE",
+    writtenClientExceptionNote: t.writtenClientExceptionNote ?? null,
     isPieceWork: t.isPieceWork,
     finalOutStatus: t.finalOutStatus,
+    isAdminVerified: t.isAdminVerified,
     submittedForClientAt: t.submittedForClientAt
       ? t.submittedForClientAt.toISOString()
       : null,
@@ -149,37 +161,60 @@ export async function GET(req: NextRequest) {
       nextPeriod.month
     );
 
-    const [currentMonthItems, clientTasks, configuredStages] = await Promise.all([
-      db
-        .select()
-        .from(contentItems)
-        .where(eq(contentItems.clientId, tenant.clientId))
-        .orderBy(
-          asc(contentItems.scheduledDate),
-          asc(contentItems.sortOrder),
-          asc(contentItems.id)
-        ),
-      db
-        .select()
-        .from(calendarTasks)
-        .where(
-          and(
-            eq(calendarTasks.clientId, tenant.clientId),
-            eq(calendarTasks.isClientVisible, true)
+    const [verifiedPlans, currentMonthItems, allClientTasks, configuredStages] =
+      await Promise.all([
+        db
+          .select({ id: monthlyContentPlans.id })
+          .from(monthlyContentPlans)
+          .where(
+            and(
+              eq(monthlyContentPlans.clientId, tenant.clientId),
+              eq(monthlyContentPlans.isAdminVerified, true)
+            )
+          ),
+        db
+          .select()
+          .from(contentItems)
+          .where(eq(contentItems.clientId, tenant.clientId))
+          .orderBy(
+            asc(contentItems.scheduledDate),
+            asc(contentItems.sortOrder),
+            asc(contentItems.id)
+          ),
+        db
+          .select()
+          .from(calendarTasks)
+          .where(
+            and(
+              eq(calendarTasks.clientId, tenant.clientId),
+              eq(calendarTasks.isClientVisible, true)
+            )
           )
-        )
-        .orderBy(asc(calendarTasks.scheduleDate), asc(calendarTasks.id)),
-      db
-        .select()
-        .from(clientWorkflowStages)
-        .where(
-          and(
-            eq(clientWorkflowStages.clientId, tenant.clientId),
-            eq(clientWorkflowStages.isEnabled, true)
+          .orderBy(asc(calendarTasks.scheduleDate), asc(calendarTasks.id)),
+        db
+          .select()
+          .from(clientWorkflowStages)
+          .where(
+            and(
+              eq(clientWorkflowStages.clientId, tenant.clientId),
+              eq(clientWorkflowStages.isEnabled, true)
+            )
           )
-        )
-        .orderBy(asc(clientWorkflowStages.sortOrder), asc(clientWorkflowStages.id)),
-    ]);
+          .orderBy(asc(clientWorkflowStages.sortOrder), asc(clientWorkflowStages.id)),
+      ]);
+
+    const verifiedPlanIds = new Set(verifiedPlans.map((p) => p.id));
+    const verifiedCurrentMonthItems = currentMonthItems.filter((item) =>
+      verifiedPlanIds.has(item.planId)
+    );
+    // Strict rule: Client Portal only displays deliverables verified by Admin
+    // (either explicitly isAdminVerified === true or already released to Client / Approved).
+    const clientTasks = allClientTasks.filter(
+      (t) =>
+        t.isAdminVerified ||
+        t.finalOutStatus === "PENDING_CLIENT_APPROVAL" ||
+        t.finalOutStatus === "APPROVED"
+    );
 
     const effectiveStages =
       configuredStages.length > 0
@@ -203,7 +238,7 @@ export async function GET(req: NextRequest) {
       );
 
     const filteredMonthItems = [
-      ...currentMonthItems
+      ...verifiedCurrentMonthItems
         .map((item) => mapContentItemToPortalItem(item, tenant.startDate))
         .filter(
           (item) =>
@@ -219,7 +254,7 @@ export async function GET(req: NextRequest) {
     const hasExplicitCycle = Boolean(tenant.startDate && tenant.endDate);
     const cycleItems = hasExplicitCycle
       ? [
-          ...currentMonthItems
+          ...verifiedCurrentMonthItems
             .map((item) => mapContentItemToPortalItem(item, tenant.startDate))
             .filter(
               (item) =>
@@ -247,7 +282,8 @@ export async function GET(req: NextRequest) {
         and(
           eq(monthlyContentPlans.clientId, tenant.clientId),
           eq(monthlyContentPlans.targetYear, nextPeriod.year),
-          eq(monthlyContentPlans.targetMonth, nextPeriod.month)
+          eq(monthlyContentPlans.targetMonth, nextPeriod.month),
+          eq(monthlyContentPlans.isAdminVerified, true)
         )
       )
       .limit(1);
@@ -337,24 +373,44 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    const pendingClientApprovals = pendingClientApprovalTasks.map((t) => ({
-      taskId: t.id,
-      title: t.title,
-      stageLabel: getStageLabel(t.stageKey),
-      platform: t.platform,
-      contentType: t.contentType,
-      publishDate: normalizeDateYmd(t.publishDate ?? t.scheduleDate),
-      assetUrl: t.finalOutAssetUrl,
-      description: t.description,
-      finalOutStatus: t.finalOutStatus,
-      submittedForClientAt: t.submittedForClientAt
-        ? t.submittedForClientAt.toISOString()
-        : null,
-      approvalDueAt: t.approvalDueAt ? t.approvalDueAt.toISOString() : null,
-      followUpCount: t.followUpCount,
-      clientRevisionCount: revisionCountByTask.get(t.id) ?? 0,
-      outOfScopeFlags: t.outOfScopeFlags ?? [],
-    }));
+    const nowMs = Date.now();
+    const todayYmd = new Date().toISOString().slice(0, 10);
+    const pendingClientApprovals = pendingClientApprovalTasks.map((t) => {
+      const dueDateStr = t.approvalDueDate
+        ? String(t.approvalDueDate).slice(0, 10)
+        : null;
+      const isOverdue = Boolean(
+        t.exceptionStatus === "OVERDUE" ||
+          (t.approvalDueAt && t.approvalDueAt.getTime() < nowMs) ||
+          (dueDateStr && dueDateStr < todayYmd)
+      );
+      return {
+        taskId: t.id,
+        title: t.title,
+        stageLabel: getStageLabel(t.stageKey),
+        platform: t.platform,
+        contentType: t.contentType,
+        publishDate: normalizeDateYmd(t.publishDate ?? t.scheduleDate),
+        approvalDueDate: dueDateStr,
+        approvalType: t.approvalType ?? null,
+        versionNumber: t.versionNumber,
+        assetUrl: t.finalOutAssetUrl,
+        description: t.description,
+        finalOutStatus: t.finalOutStatus,
+        exceptionStatus: t.exceptionStatus ?? null,
+        isApprovalOverdue: isOverdue,
+        isAtRisk: t.isAtRisk,
+        submittedForClientAt: t.submittedForClientAt
+          ? t.submittedForClientAt.toISOString()
+          : null,
+        approvalDueAt: t.approvalDueAt ? t.approvalDueAt.toISOString() : null,
+        followUpCount: t.followUpCount,
+        reminderStage: t.reminderStage ?? "NONE",
+        writtenClientExceptionNote: t.writtenClientExceptionNote ?? null,
+        clientRevisionCount: revisionCountByTask.get(t.id) ?? 0,
+        outOfScopeFlags: t.outOfScopeFlags ?? [],
+      };
+    });
 
     const totalTasks = clientTasks.length;
     const completedTasks = clientTasks.filter(
@@ -378,6 +434,9 @@ export async function GET(req: NextRequest) {
         clientGroup: tenant.clientGroup,
         operationalFocus: tenant.operationalFocus,
         productionPolicy: tenant.productionPolicy,
+        sundayExceptionAllowed: tenant.sundayExceptionAllowed,
+        holidayDates: tenant.holidayDates,
+        cycleStatus: tenant.cycleStatus,
         startDate: tenant.startDate,
         endDate: tenant.endDate,
       },

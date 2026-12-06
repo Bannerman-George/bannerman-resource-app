@@ -63,11 +63,13 @@ async function OperationsContent() {
           .select({
             id: clients.id,
             name: clients.name,
+            planTier: clients.planTier,
             timelineLabel: clients.timelineLabel,
             startDate: clients.startDate,
             endDate: clients.endDate,
             clientGroup: clients.clientGroup,
             operationalFocus: clients.operationalFocus,
+            cycleStatus: clients.cycleStatus,
           })
           .from(clients)
           .where(
@@ -97,6 +99,14 @@ async function OperationsContent() {
       stageKey: calendarTasks.stageKey,
       followUpCount: calendarTasks.followUpCount,
       approvalDueAt: calendarTasks.approvalDueAt,
+      approvalDueDate: calendarTasks.approvalDueDate,
+      isAdminVerified: calendarTasks.isAdminVerified,
+      exceptionStatus: calendarTasks.exceptionStatus,
+      delayAttribution: calendarTasks.delayAttribution,
+      isAtRisk: calendarTasks.isAtRisk,
+      versionNumber: calendarTasks.versionNumber,
+      reminderStage: calendarTasks.reminderStage,
+      activityLog: calendarTasks.activityLog,
     })
     .from(calendarTasks)
     .innerJoin(clients, eq(calendarTasks.clientId, clients.id))
@@ -106,6 +116,8 @@ async function OperationsContent() {
   const taskOptions = rawTaskOptions.map((t) => ({
     ...t,
     approvalDueAt: t.approvalDueAt ? t.approvalDueAt.toISOString() : null,
+    approvalDueDate: t.approvalDueDate ? String(t.approvalDueDate).slice(0, 10) : null,
+    activityLog: Array.isArray(t.activityLog) ? t.activityLog : [],
   }));
 
   const activeUsers = await db

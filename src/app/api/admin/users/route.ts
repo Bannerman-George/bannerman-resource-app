@@ -17,6 +17,9 @@ export async function GET() {
         role: users.role,
         accountStatus: users.accountStatus,
         clientId: users.clientId,
+        staffTrack: users.staffTrack,
+        weeklyCapacityHours: users.weeklyCapacityHours,
+        unavailableDates: users.unavailableDates,
         createdAt: users.createdAt,
         updatedAt: users.updatedAt,
       })

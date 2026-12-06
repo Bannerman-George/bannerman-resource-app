@@ -62,12 +62,15 @@ export async function POST(
       );
     }
 
-    // Strict rule: End-client approval is ONLY allowed after Admin approval
-    if (existing.finalOutStatus !== "PENDING_CLIENT_APPROVAL") {
+    // Strict rule: End-client approval is ONLY allowed after Admin verification
+    if (
+      !existing.isAdminVerified ||
+      existing.finalOutStatus !== "PENDING_CLIENT_APPROVAL"
+    ) {
       return NextResponse.json(
         {
           error:
-            "This deliverable must be approved by an Admin before client sign-off.",
+            "This deliverable must be verified and approved by an Admin before client sign-off.",
           finalOutStatus: existing.finalOutStatus,
         },
         { status: 403 }
@@ -118,43 +121,132 @@ export async function POST(
       ];
     }
 
-    const [updatedTask] = await db
-      .update(calendarTasks)
-      .set({
-        finalOutStatus: isApproved ? "APPROVED" : "CLIENT_CHANGES_REQUESTED",
-        executionStatus: isApproved ? "COMPLETE" : "PENDING",
-        calendarColorState: isApproved ? "COMPLETE" : "PENDING",
-        approvedAt: isApproved ? now : null,
-        outOfScopeFlags:
-          nextOutOfScopeFlags.length > 0 ? nextOutOfScopeFlags : null,
-        updatedAt: now,
-      })
-      .where(
-        and(
-          eq(calendarTasks.id, taskId),
-          eq(calendarTasks.clientId, tenant.clientId)
-        )
-      )
-      .returning();
+    const priorLog = Array.isArray(existing.activityLog)
+      ? existing.activityLog
+      : [];
 
-    const [approvalEvent] = await db
-      .insert(finalOutApprovals)
-      .values({
-        taskId,
-        clientId: tenant.clientId,
-        roundNumber,
-        actorUserId: tenant.userId,
-        actorRole: "CLIENT",
-        action: decision,
-        stageScope: "CLIENT_REVIEW",
-        assetUrl: existing.finalOutAssetUrl,
-        remarks: remarks ?? (isApproved ? "Approved by client." : null),
-      })
-      .returning();
+    const { updatedTask, approvalEvent, revisionTask } = await db.transaction(
+      async (tx) => {
+        const [uTask] = await tx
+          .update(calendarTasks)
+          .set({
+            finalOutStatus: isApproved ? "APPROVED" : "CLIENT_CHANGES_REQUESTED",
+            isAdminVerified: isApproved,
+            exceptionStatus: isApproved ? null : "AWAITING_INTERNAL_REVIEW",
+            delayAttribution: isApproved ? "NONE" : "CLIENT_DELAY",
+            isAtRisk: false,
+            executionStatus: isApproved ? "COMPLETE" : "PENDING",
+            calendarColorState: isApproved ? "COMPLETE" : "PENDING",
+            approvedAt: isApproved ? now : null,
+            outOfScopeFlags:
+              nextOutOfScopeFlags.length > 0 ? nextOutOfScopeFlags : null,
+            activityLog: [
+              ...priorLog,
+              {
+                at: now.toISOString(),
+                actorUsername: tenant.username,
+                actorRole: "CLIENT",
+                action: isApproved
+                  ? "CLIENT_APPROVED"
+                  : "CLIENT_REVISION_REQUESTED",
+                reason: remarks,
+                delayAttribution: isApproved ? "NONE" : "CLIENT_DELAY",
+              },
+            ],
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(calendarTasks.id, taskId),
+              eq(calendarTasks.clientId, tenant.clientId)
+            )
+          )
+          .returning();
+
+        const [ev] = await tx
+          .insert(finalOutApprovals)
+          .values({
+            taskId,
+            clientId: tenant.clientId,
+            roundNumber,
+            actorUserId: tenant.userId,
+            actorRole: "CLIENT",
+            action: decision,
+            stageScope: "CLIENT_REVIEW",
+            assetUrl: existing.finalOutAssetUrl,
+            remarks: remarks ?? (isApproved ? "Approved by client." : null),
+          })
+          .returning();
+
+        let revTask = null;
+        if (!isApproved) {
+          const nextVersion = (existing.versionNumber ?? 1) + 1;
+          const cleanBaseTitle = existing.title.replace(/\s*\(Rev v\d+\)$/i, "");
+          const [createdRev] = await tx
+            .insert(calendarTasks)
+            .values({
+              clientId: existing.clientId,
+              assignedUserId: existing.assignedUserId,
+              contentItemId: existing.contentItemId,
+              parentTaskId: existing.parentTaskId ?? existing.id,
+              versionNumber: nextVersion,
+              title: `${cleanBaseTitle} (Rev v${nextVersion})`,
+              description: `Revision v${nextVersion} requested by ${tenant.username}: ${remarks}`,
+              weekNumber: existing.weekNumber,
+              platform: existing.platform,
+              contentType: existing.contentType,
+              contentDetails: existing.contentDetails,
+              stageKey: existing.stageKey,
+              stageOrder: existing.stageOrder,
+              operationalTrack: existing.operationalTrack,
+              cadenceSlot: existing.cadenceSlot,
+              productionCategory: existing.productionCategory,
+              waveType: existing.waveType,
+              estimatedHours: Math.max(2, Math.round((existing.estimatedHours ?? 4) / 2)),
+              shootLocation: existing.shootLocation,
+              equipmentRequired: existing.equipmentRequired,
+              isPieceWork: existing.isPieceWork,
+              scheduleDate: existing.scheduleDate,
+              productionDeadline: existing.productionDeadline,
+              executionDate: existing.executionDate,
+              approvalDueDate: existing.approvalDueDate,
+              approvalType: existing.approvalType,
+              approverRole: existing.approverRole,
+              publishDate: existing.publishDate,
+              approvedAt: null,
+              isClientVisible: existing.isClientVisible,
+              isAdminVerified: false,
+              finalOutStatus: "NOT_READY",
+              exceptionStatus: "AWAITING_INTERNAL_REVIEW",
+              delayAttribution: "CLIENT_DELAY",
+              outOfScopeFlags:
+                nextOutOfScopeFlags.length > 0 ? nextOutOfScopeFlags : null,
+              calendarColorState: "PENDING",
+              executionStatus: "PENDING",
+              activityLog: [
+                {
+                  at: now.toISOString(),
+                  actorUsername: tenant.username,
+                  actorRole: "CLIENT",
+                  action: `REVISION_TASK_CREATED_V${nextVersion}`,
+                  reason: remarks,
+                  delayAttribution: "CLIENT_DELAY",
+                },
+              ],
+              createdBy: existing.createdBy,
+            })
+            .returning();
+          revTask = createdRev;
+        }
+
+        return { updatedTask: uTask, approvalEvent: ev, revisionTask: revTask };
+      }
+    );
 
     return NextResponse.json({
       task: updatedTask,
       approvalEvent,
+      revisionTask,
       clientRevisionCount: nextClientRevisionCount,
       includedRevisionRounds: tenant.productionPolicy.includedRevisionRounds,
       overRevisionLimit,

@@ -7,10 +7,13 @@ import {
   buildCrossMonthCycleDates,
   formatContentCycleRange,
   formatShortDateLabel,
+  getExceptionStatusMeta,
   getOperationalTrackMeta,
+  getProductionCategoryLabel,
   getUtcDayOfWeek,
   getWeek3HandoverWindow,
   getWeekdayNameUtc,
+  isOperationalDate,
 } from "@/lib/content-rollout";
 
 export interface DashboardCalendarClient {
@@ -20,6 +23,9 @@ export interface DashboardCalendarClient {
   startDate: string | null;
   endDate: string | null;
   clientGroup?: string | null;
+  sundayExceptionAllowed?: boolean;
+  holidayDates?: string[];
+  cycleStatus?: string | null;
 }
 
 export interface DashboardCalendarTask {
@@ -34,13 +40,19 @@ export interface DashboardCalendarTask {
   stageKey?: string | null;
   operationalTrack?: string | null;
   cadenceSlot?: string | null;
+  productionCategory?: string | null;
   isPieceWork?: boolean;
   finalOutStatus?: string | null;
   scheduleDate: string; // YYYY-MM-DD
   productionDeadline?: string | null;
   executionDate?: string | null;
+  approvalDueDate?: string | null;
   publishDate?: string | null;
   approvedAt?: string | null;
+  exceptionStatus?: string | null;
+  isAtRisk?: boolean;
+  isAdminVerified?: boolean;
+  versionNumber?: number;
   calendarColorState: string;
   executionStatus: string;
 }
@@ -82,22 +94,21 @@ function resolveInitialFocusDate(tasks: DashboardCalendarTask[]): Date {
   return new Date();
 }
 
-function getTodaySopSummary(): string {
-  const day = new Date().getDay();
+function getTodaySopSummary(day: number): string {
   switch (day) {
     case 1:
     case 2:
-      return "Mon–Tue SOP: Permanent client shoots & immediate same-day editing initialization.";
+      return "Mon–Tue SOP: Wave 1 prep (Tue for next week) + permanent client shoots & same-day edit init.";
     case 3:
-      return "Wednesday SOP: Initiate upcoming week's content plan & strategy alongside pre-production.";
+      return "Wednesday SOP: Mid-week edits, Wave 1 follow-ups, & Wave 2 strategy prep.";
     case 4:
-      return "Thursday SOP: Pre-production & scripts for Friday piece work + Primary client video edits confirmed (EOD).";
+      return "Thursday SOP: Prepare Wave 2 + Friday piece-work scripts & pre-prod (due Tue Wk N+1).";
     case 5:
-      return "Friday SOP: Execute Friday piece work shoots; use remaining bandwidth for next week's content prep.";
+      return "Friday SOP: Execute Friday piece-work shoots; Wave 1 client approvals due today.";
     case 6:
-      return "Saturday (EOD) SOP: Complete piece work edits, lock next week's pre-prod, & compile client performance metrics.";
+      return "Saturday SOP: Week 3 analytics / Week 4 cycle closeout & reporting (Mon–Sat op week).";
     default:
-      return "Sunday: Rollout publishing & prep review for Monday retainer shoots.";
+      return "Sunday (Non-Operational by default): Rollout pause unless Sunday exception is enabled.";
   }
 }
 
@@ -136,6 +147,7 @@ export function DashboardCalendar({
   }
 
   const [initialFocus] = useState<Date>(() => resolveInitialFocusDate(tasks));
+  const [todayWeekday] = useState<number>(() => new Date().getDay());
   const [viewYear, setViewYear] = useState<number>(initialFocus.getFullYear());
   const [viewMonth, setViewMonth] = useState<number>(initialFocus.getMonth());
   const [selectedDateKey, setSelectedDateKey] = useState<string>(
@@ -259,26 +271,40 @@ export function DashboardCalendar({
       effectiveCycleClient.endDate
     );
     const weeks: Array<{
-      weekNumber: number;
-      days: Array<{
-        dateKey: string;
-        shortLabel: string;
-        weekday: string;
-        isFriday: boolean;
-        dayTasks: DashboardCalendarTask[];
-      }>;
-    }> = [];
+        weekNumber: number;
+        days: Array<{
+          dateKey: string;
+          shortLabel: string;
+          weekday: string;
+          isFriday: boolean;
+          isNonOperational: boolean;
+          isHoliday: boolean;
+          dayTasks: DashboardCalendarTask[];
+        }>;
+      }> = [];
     for (let i = 0; i < allDates.length; i += 7) {
       const chunk = allDates.slice(i, i + 7);
       weeks.push({
         weekNumber: Math.floor(i / 7) + 1,
-        days: chunk.map((dateKey) => ({
-          dateKey,
-          shortLabel: formatShortDateLabel(dateKey),
-          weekday: getWeekdayNameUtc(dateKey),
-          isFriday: getUtcDayOfWeek(dateKey) === 5,
-          dayTasks: tasksByDate.get(dateKey) ?? [],
-        })),
+        days: chunk.map((dateKey) => {
+          const holidays = effectiveCycleClient.holidayDates ?? [];
+          const isHoliday = holidays.includes(dateKey);
+          const opCheck = isOperationalDate(dateKey, {
+            sundayExceptionAllowed: Boolean(
+              effectiveCycleClient.sundayExceptionAllowed
+            ),
+            holidayDates: holidays,
+          });
+          return {
+            dateKey,
+            shortLabel: formatShortDateLabel(dateKey),
+            weekday: getWeekdayNameUtc(dateKey),
+            isFriday: getUtcDayOfWeek(dateKey) === 5,
+            isNonOperational: !opCheck.operational,
+            isHoliday,
+            dayTasks: tasksByDate.get(dateKey) ?? [],
+          };
+        }),
       });
     }
     return weeks;
@@ -476,7 +502,7 @@ export function DashboardCalendar({
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#4C499E]/15 bg-[#EEF2FF]/60 px-3.5 py-2 text-xs text-[#1E2433]">
         <span>
           <strong className="text-[#4C499E]">Weekly Rhythm:</strong>{" "}
-          {getTodaySopSummary()}
+          {getTodaySopSummary(todayWeekday)}
         </span>
         {clientsInWeek3Today.length > 0 && (
           <span className="rounded-full bg-[#FACC15] px-2.5 py-0.5 text-[11px] font-bold text-[#1E293B]">
@@ -542,11 +568,13 @@ export function DashboardCalendar({
                           className={`flex min-h-[84px] flex-col justify-between rounded-xl border p-2 text-left transition ${
                             isSelected
                               ? "border-[#4C499E] bg-[#EEF2FF] shadow-xs"
-                              : isToday
-                                ? "border-[#4C499E]/50 bg-white ring-1 ring-[#4C499E]/30"
-                                : dayCell.isFriday
-                                  ? "border-amber-200 bg-amber-50/50 hover:border-[#4C499E]/40"
-                                  : "border-slate-200 bg-white hover:border-[#4C499E]/40"
+                              : dayCell.isNonOperational
+                                ? "border-dashed border-slate-300 bg-slate-100/80 text-slate-500"
+                                : isToday
+                                  ? "border-[#4C499E]/50 bg-white ring-1 ring-[#4C499E]/30"
+                                  : dayCell.isFriday
+                                    ? "border-amber-200 bg-amber-50/50 hover:border-[#4C499E]/40"
+                                    : "border-slate-200 bg-white hover:border-[#4C499E]/40"
                           }`}
                         >
                           <div className="flex items-center justify-between gap-1">
@@ -568,16 +596,28 @@ export function DashboardCalendar({
                             {dayCell.dayTasks.slice(0, 2).map((task) => (
                               <div
                                 key={task.id}
-                                className="truncate rounded-md bg-[#F8F9FC] px-1 py-0.5 text-[10px] font-medium text-[#525B6E]"
+                                className={`truncate rounded-md px-1 py-0.5 text-[10px] font-medium ${
+                                  task.isAtRisk || task.exceptionStatus === "OVERDUE"
+                                    ? "bg-rose-50 text-rose-700"
+                                    : "bg-[#F8F9FC] text-[#525B6E]"
+                                }`}
                               >
                                 {task.title}
                               </div>
                             ))}
-                            {dayCell.isFriday && dayCell.dayTasks.length === 0 && (
-                              <span className="block text-[9px] font-semibold text-amber-700">
-                                Piece Work Slot
-                              </span>
-                            )}
+                            {dayCell.isNonOperational &&
+                              dayCell.dayTasks.length === 0 && (
+                                <span className="block text-[9px] font-semibold text-slate-500">
+                                  {dayCell.isHoliday ? "Holiday" : "Sun Non-Op"}
+                                </span>
+                              )}
+                            {dayCell.isFriday &&
+                              !dayCell.isNonOperational &&
+                              dayCell.dayTasks.length === 0 && (
+                                <span className="block text-[9px] font-semibold text-amber-700">
+                                  Piece Work Slot
+                                </span>
+                              )}
                           </div>
                         </button>
                       );
@@ -739,17 +779,21 @@ export function DashboardCalendar({
 
                   {(task.productionDeadline ||
                     task.executionDate ||
+                    task.approvalDueDate ||
                     task.publishDate ||
                     task.approvedAt) && (
                     <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-[#525B6E]">
-                      {task.publishDate && (
-                        <span>Publish: {task.publishDate}</span>
-                      )}
                       {task.productionDeadline && (
-                        <span>Deadline: {task.productionDeadline}</span>
+                        <span>Prod Due: {task.productionDeadline}</span>
                       )}
                       {task.executionDate && (
                         <span>Shoot/Exec: {task.executionDate}</span>
+                      )}
+                      {task.approvalDueDate && (
+                        <span>Approval Due: {task.approvalDueDate}</span>
+                      )}
+                      {task.publishDate && (
+                        <span>Publish: {task.publishDate}</span>
                       )}
                       {task.approvedAt && (
                         <span>Approved: {task.approvedAt.slice(0, 10)}</span>
@@ -759,9 +803,39 @@ export function DashboardCalendar({
 
                   {(task.stageKey ||
                     task.operationalTrack ||
+                    task.productionCategory ||
+                    task.exceptionStatus ||
+                    task.isAtRisk ||
                     task.isPieceWork ||
+                    (task.versionNumber ?? 1) > 1 ||
                     (task.finalOutStatus && task.finalOutStatus !== "NOT_READY")) && (
                     <div className="mt-2 flex flex-wrap gap-1.5">
+                      {task.productionCategory && (
+                        <span className="rounded-full bg-[#EEF2FF] px-2 py-0.5 text-[10px] font-bold text-[#4C499E]">
+                          {getProductionCategoryLabel(task.productionCategory)}
+                        </span>
+                      )}
+                      {(task.versionNumber ?? 1) > 1 && (
+                        <span className="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-bold text-amber-800">
+                          Rev v{task.versionNumber}
+                        </span>
+                      )}
+                      {task.exceptionStatus && (
+                        <span
+                          className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${
+                            getExceptionStatusMeta(task.exceptionStatus)
+                              ?.badgeStyle ?? "border-slate-200 bg-slate-100 text-slate-700"
+                          }`}
+                        >
+                          {getExceptionStatusMeta(task.exceptionStatus)?.label ??
+                            task.exceptionStatus}
+                        </span>
+                      )}
+                      {task.isAtRisk && (
+                        <span className="rounded-full border border-rose-300 bg-rose-50 px-2 py-0.5 text-[10px] font-bold text-rose-700">
+                          At Risk
+                        </span>
+                      )}
                       {task.stageKey && (
                         <span className="rounded-full bg-[#EEF2FF] px-2 py-0.5 text-[10px] font-semibold text-[#4C499E]">
                           {task.stageKey.replaceAll("_", " ")}

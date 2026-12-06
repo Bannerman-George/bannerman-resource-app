@@ -14,8 +14,10 @@ import {
 } from "drizzle-orm/pg-core";
 import type {
   ClientProductionPolicy,
+  CycleCloseoutSummary,
   OutOfScopeFlag,
   SubActivityItem,
+  TaskAuditEntry,
 } from "@/lib/content-rollout";
 
 export const userRoleEnum = pgEnum("user_role", ["ADMIN", "USER", "CLIENT"]);
@@ -120,6 +122,9 @@ export const users = pgTable(
     clientId: integer("client_id").references((): AnyPgColumn => clients.id, {
       onDelete: "restrict",
     }),
+    staffTrack: text("staff_track"),
+    weeklyCapacityHours: integer("weekly_capacity_hours").notNull().default(40),
+    unavailableDates: jsonb("unavailable_dates").$type<string[] | null>(),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -148,6 +153,12 @@ export const clients = pgTable("clients", {
   clientGroup: text("client_group"),
   operationalFocus: text("operational_focus"),
   productionPolicy: jsonb("production_policy").$type<ClientProductionPolicy | null>(),
+  sundayExceptionAllowed: boolean("sunday_exception_allowed").notNull().default(false),
+  sundayExceptionNote: text("sunday_exception_note"),
+  holidayDates: jsonb("holiday_dates").$type<string[] | null>(),
+  cycleStatus: text("cycle_status").notNull().default("ACTIVE"),
+  closedOutAt: timestamp("closed_out_at", { withTimezone: true }),
+  closeoutSummary: jsonb("closeout_summary").$type<CycleCloseoutSummary | null>(),
   startDate: date("start_date"),
   endDate: date("end_date"),
   notes: text("notes"),
@@ -228,11 +239,22 @@ export const monthlyContentPlans = pgTable(
     targetMonth: integer("target_month").notNull(), // 1..12
     approvalAnchorDate: date("approval_anchor_date").notNull(),
     planTierSnapshot: clientPlanTierEnum("plan_tier_snapshot").notNull(),
+    waveType: text("wave_type").default("MONTHLY_PLAN"),
+    weekNumber: integer("week_number"),
+    isAdminVerified: boolean("is_admin_verified").notNull().default(false),
+    adminVerifiedByUserId: integer("admin_verified_by_user_id").references(
+      () => users.id,
+      { onDelete: "set null" }
+    ),
+    adminVerifiedAt: timestamp("admin_verified_at", { withTimezone: true }),
     status: monthlyPlanStatusEnum("status")
       .notNull()
       .default("PENDING_APPROVAL"),
     overviewNotes: text("overview_notes"),
     clientFeedback: text("client_feedback"),
+    writtenClientExceptionNote: text("written_client_exception_note"),
+    reminderStage: text("reminder_stage").default("NONE"),
+    versionNumber: integer("version_number").notNull().default(1),
     approvedByUserId: integer("approved_by_user_id").references(() => users.id, {
       onDelete: "set null",
     }),
@@ -363,12 +385,20 @@ export const calendarTasks = pgTable(
     stageOrder: integer("stage_order"),
     operationalTrack: text("operational_track"),
     cadenceSlot: text("cadence_slot"),
+    productionCategory: text("production_category"),
+    waveType: text("wave_type"),
+    estimatedHours: integer("estimated_hours"),
+    shootLocation: text("shoot_location"),
+    equipmentRequired: text("equipment_required"),
     isPieceWork: boolean("is_piece_work").notNull().default(false),
     subActivities: jsonb("sub_activities").$type<SubActivityItem[]>(),
-    // Primary calendar display date (aligned with publishDate ?? productionDeadline ?? executionDate)
+    // Primary calendar display date (fallback display key; distinct 4 dates stored below)
     scheduleDate: date("schedule_date").notNull(),
     productionDeadline: date("production_deadline"),
     executionDate: date("execution_date"),
+    approvalDueDate: date("approval_due_date"),
+    approvalType: text("approval_type"),
+    approverRole: text("approver_role"),
     publishDate: date("publish_date"),
     approvedAt: timestamp("approved_at", { withTimezone: true }),
     submittedForClientAt: timestamp("submitted_for_client_at", {
@@ -387,6 +417,15 @@ export const calendarTasks = pgTable(
       .default("NOT_READY"),
     finalOutAssetUrl: text("final_out_asset_url"),
     isClientVisible: boolean("is_client_visible").notNull().default(true),
+    isAdminVerified: boolean("is_admin_verified").notNull().default(false),
+    exceptionStatus: text("exception_status"),
+    delayAttribution: text("delay_attribution").default("NONE"),
+    isAtRisk: boolean("is_at_risk").notNull().default(false),
+    versionNumber: integer("version_number").notNull().default(1),
+    parentTaskId: integer("parent_task_id"),
+    reminderStage: text("reminder_stage").default("NONE"),
+    writtenClientExceptionNote: text("written_client_exception_note"),
+    activityLog: jsonb("activity_log").$type<TaskAuditEntry[] | null>(),
     calendarColorState: calendarColorStateEnum("calendar_color_state")
       .notNull()
       .default("HAVENT_INITIATED"),

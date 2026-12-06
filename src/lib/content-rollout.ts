@@ -21,7 +21,166 @@ export type CadenceSlotKey =
   | "THU_PRIMARY_EDIT_EOD"
   | "FRI_PIECE_WORK_SHOOT"
   | "SAT_DELIVERY_REPORT_EOD"
-  | "WEEK3_ANALYTICS_HANDOVER";
+  | "WEEK3_ANALYTICS_HANDOVER"
+  | "WEEK1_WAVE1_PREP"
+  | "WEEK1_WAVE2_PREP"
+  | "WEEK3_SAT_STRATEGY"
+  | "WEEK4_NEXT_CYCLE_WAVE1"
+  | "WEEK4_NEXT_CYCLE_WAVE2"
+  | "WEEK4_SAT_CLOSEOUT";
+
+export type ProductionCategory =
+  | "MONTHLY_SHOOT"
+  | "GROWTH_SHOOT"
+  | "PIECE_WORK"
+  | "EXTRA_SHOOT";
+
+export type WaveType = "WAVE_1" | "WAVE_2" | "MILESTONE" | "MONTHLY_PLAN";
+
+export type TaskExceptionStatus =
+  | "BLOCKED"
+  | "OVERDUE"
+  | "AWAITING_CLIENT"
+  | "AWAITING_INTERNAL_REVIEW"
+  | "RESCHEDULED"
+  | "CANCELLED";
+
+export type DelayAttribution =
+  | "NONE"
+  | "CLIENT_DELAY"
+  | "INTERNAL_DELAY"
+  | "HOLIDAY_SHIFT";
+
+export type ReminderStage =
+  | "NONE"
+  | "INITIAL_RELEASE"
+  | "PRIOR_24H"
+  | "DUE_DATE"
+  | "OVERDUE";
+
+export interface TaskAuditEntry {
+  at: string;
+  actorUsername: string;
+  actorRole: string;
+  action: string;
+  previousDates?: {
+    productionDeadline?: string | null;
+    executionDate?: string | null;
+    approvalDueDate?: string | null;
+    publishDate?: string | null;
+  };
+  newDates?: {
+    productionDeadline?: string | null;
+    executionDate?: string | null;
+    approvalDueDate?: string | null;
+    publishDate?: string | null;
+  };
+  reason?: string | null;
+  delayAttribution?: DelayAttribution | null;
+}
+
+export interface CycleCloseoutSummary {
+  closedByUsername: string;
+  closedAt: string;
+  totalTasks: number;
+  completedTasks: number;
+  overdueTasks: number;
+  blockedTasks: number;
+  cancelledTasks: number;
+  clientDelayCount: number;
+  internalDelayCount: number;
+  outOfScopeCount: number;
+  outstandingNotes: string | null;
+}
+
+export const PRODUCTION_CATEGORY_OPTIONS: readonly {
+  code: ProductionCategory;
+  label: string;
+  defaultHours: number;
+  requiresExtraScopeReview: boolean;
+}[] = [
+  {
+    code: "MONTHLY_SHOOT",
+    label: "Monthly Shoot",
+    defaultHours: 8,
+    requiresExtraScopeReview: false,
+  },
+  {
+    code: "GROWTH_SHOOT",
+    label: "Growth Shoot",
+    defaultHours: 10,
+    requiresExtraScopeReview: false,
+  },
+  {
+    code: "PIECE_WORK",
+    label: "Piece-work",
+    defaultHours: 4,
+    requiresExtraScopeReview: false,
+  },
+  {
+    code: "EXTRA_SHOOT",
+    label: "Extra Shoot",
+    defaultHours: 8,
+    requiresExtraScopeReview: true,
+  },
+];
+
+export const EXCEPTION_STATUS_OPTIONS: readonly {
+  code: TaskExceptionStatus;
+  label: string;
+  badgeStyle: string;
+}[] = [
+  {
+    code: "AWAITING_INTERNAL_REVIEW",
+    label: "Awaiting Internal Review",
+    badgeStyle: "border-[#4C499E]/30 bg-[#EEF2FF] text-[#4C499E]",
+  },
+  {
+    code: "AWAITING_CLIENT",
+    label: "Awaiting Client",
+    badgeStyle: "border-amber-300 bg-amber-50 text-amber-800",
+  },
+  {
+    code: "OVERDUE",
+    label: "Client Approval Overdue",
+    badgeStyle: "border-rose-300 bg-rose-50 text-rose-700",
+  },
+  {
+    code: "BLOCKED",
+    label: "Blocked",
+    badgeStyle: "border-[#E06D53]/40 bg-[#E06D53]/10 text-[#B5472F]",
+  },
+  {
+    code: "RESCHEDULED",
+    label: "Rescheduled",
+    badgeStyle: "border-[#D8BE18]/60 bg-[#D8BE18]/15 text-[#7A6600]",
+  },
+  {
+    code: "CANCELLED",
+    label: "Cancelled",
+    badgeStyle: "border-slate-300 bg-slate-100 text-slate-600",
+  },
+];
+
+export const DELAY_ATTRIBUTION_OPTIONS: readonly {
+  code: DelayAttribution;
+  label: string;
+}[] = [
+  { code: "NONE", label: "On Track / None" },
+  { code: "CLIENT_DELAY", label: "Client Delay" },
+  { code: "INTERNAL_DELAY", label: "Internal Delay" },
+  { code: "HOLIDAY_SHIFT", label: "Holiday / Non-Op Shift" },
+];
+
+export function getExceptionStatusMeta(code: string | null | undefined) {
+  if (!code) return null;
+  return EXCEPTION_STATUS_OPTIONS.find((e) => e.code === code) ?? null;
+}
+
+export function getProductionCategoryLabel(code: string | null | undefined): string {
+  if (!code) return "Standard";
+  return PRODUCTION_CATEGORY_OPTIONS.find((c) => c.code === code)?.label ?? code;
+}
 
 export interface ClientGroupMeta {
   code: ClientGroupCode;
@@ -118,6 +277,26 @@ export interface SopCadenceDefinition {
 
 export const SOP_WEEKLY_CADENCE: readonly SopCadenceDefinition[] = [
   {
+    slot: "WEEK1_WAVE1_PREP",
+    dayLabel: "Tuesday (Week N)",
+    title: "Wave 1 Prep for Week N+1 (Due Friday)",
+    track: "CONTENT_STRATEGY",
+    recommendedStage: "CONTENT_PREPARATION",
+    isPieceWork: false,
+    description:
+      "Prepare Wave 1 concepts, hooks, scripts, poster briefs & references for Week N+1; client approval due Friday of Week N.",
+  },
+  {
+    slot: "WEEK1_WAVE2_PREP",
+    dayLabel: "Thursday (Week N)",
+    title: "Wave 2 Prep + Friday Piece-Work Pre-Prod (Due Next Tue)",
+    track: "CONTENT_STRATEGY",
+    recommendedStage: "PRE_PRODUCTION",
+    isPieceWork: true,
+    description:
+      "Prepare Wave 2 for Week N+1 plus Friday piece-work scripts, requirements & pre-production; client approval due Tuesday of Week N+1.",
+  },
+  {
     slot: "MON_TUE_PERMANENT_SHOOT",
     dayLabel: "Mon–Tue",
     title: "Permanent Client Shoot & Same-Day Edit Init",
@@ -178,16 +357,61 @@ export const SOP_WEEKLY_CADENCE: readonly SopCadenceDefinition[] = [
       "Complete piece work edits, secure client confirmations, lock next week's pre-prod assets, and compile client performance metrics.",
   },
   {
-    slot: "WEEK3_ANALYTICS_HANDOVER",
-    dayLabel: "Week 3 (Content Month)",
-    title: "Monthly Performance Report & Content Plan Handover",
+    slot: "WEEK3_SAT_STRATEGY",
+    dayLabel: "Week 3 Saturday",
+    title: "Preliminary Performance Analysis & Next-Cycle Strategy",
     track: "PERFORMANCE_ANALYSIS",
     recommendedStage: "CONTENT_CONFIRMATION",
     isPieceWork: false,
     description:
-      "3rd week Content Month milestone: hand over monthly analytical performance report and upcoming monthly content plan to client.",
+      "Week 3 Saturday milestone: deliver preliminary performance analysis and strategic direction for next Content Month.",
+  },
+  {
+    slot: "WEEK4_NEXT_CYCLE_WAVE1",
+    dayLabel: "Week 4 Tuesday",
+    title: "Next-Cycle Week 1 Wave 1 Prep (Due Week 4 Fri)",
+    track: "CONTENT_STRATEGY",
+    recommendedStage: "CONTENT_PREPARATION",
+    isPieceWork: false,
+    description:
+      "Week 4 Tuesday: prepare Wave 1 concepts/scripts/briefs for next Content Month Week 1; approval due Week 4 Friday.",
+  },
+  {
+    slot: "WEEK4_NEXT_CYCLE_WAVE2",
+    dayLabel: "Week 4 Thursday",
+    title: "Next-Cycle Week 1 Wave 2 Prep (Due Next Cycle Tue)",
+    track: "CONTENT_STRATEGY",
+    recommendedStage: "PRE_PRODUCTION",
+    isPieceWork: false,
+    description:
+      "Week 4 Thursday: prepare Wave 2 + pre-production for next Content Month Week 1; approval due Tuesday of next cycle Week 1.",
+  },
+  {
+    slot: "WEEK4_SAT_CLOSEOUT",
+    dayLabel: "Week 4 Saturday",
+    title: "Cycle Closeout, Final Reporting & Outstanding Audit",
+    track: "PERFORMANCE_ANALYSIS",
+    recommendedStage: "SCHEDULING",
+    isPieceWork: false,
+    description:
+      "Week 4 Saturday: finalize cycle reporting, account for outstanding/delayed work, and complete cycle closeout.",
   },
 ];
+
+export function getDefaultClientGroupForTier(
+  tier?: ClientPlanTier | null
+): ClientGroupCode {
+  switch (tier) {
+    case "GROWTH":
+      return "GROUP_B";
+    case "AUTHORITY":
+      return "GROUP_D";
+    case "CUSTOM":
+      return "CUSTOM";
+    default:
+      return "GROUP_A";
+  }
+}
 
 export function getClientGroupMeta(
   code: string | null | undefined
@@ -520,12 +744,14 @@ export const PLAN_TIER_META: Record<
   GROWTH: {
     label: "Growth Plan",
     tagline: "Performance",
-    idealFor: "Growing brands seeking stronger positioning",
-    deliverables: "Strategic performance content built around business goals",
-    deliverableRangeLabel: "6–8 contents (videos & posters)",
+    idealFor: "Growing brands seeking stronger positioning & dedicated weekly cycles",
+    deliverables:
+      "Strategic performance content with dedicated weekly allocation & Friday piece-work shoot integration",
+    deliverableRangeLabel: "6–8 contents (videos & posters, up to 8 high-volume videos)",
     deliverableMinCount: 6,
     deliverableMaxCount: 8,
-    contentFocus: "Audience engagement where dynamic storytelling begins",
+    contentFocus:
+      "Audience engagement, dynamic storytelling, dedicated weekly shoot/edit rhythm & piece-work integration",
     startingPriceInr: 35000,
   },
   AUTHORITY: {
@@ -759,4 +985,605 @@ export function getUtcDayOfWeek(ymd: string): number | null {
   const ms = parseYmdUtcMs(ymd);
   if (ms === null) return null;
   return new Date(ms).getUTCDay();
+}
+
+export function isMondayYmd(ymd: string | null | undefined): boolean {
+  if (!ymd) return false;
+  return getUtcDayOfWeek(ymd.slice(0, 10)) === 1;
+}
+
+export function getNextMondayYmd(ymd: string): string {
+  const clean = ymd.slice(0, 10);
+  const dow = getUtcDayOfWeek(clean);
+  if (dow === null || dow === 1) return clean;
+  const delta = (8 - dow) % 7;
+  return addDaysYmd(clean, delta === 0 ? 7 : delta);
+}
+
+/**
+ * Given a Monday start date (YYYY-MM-DD), returns Week 4 Saturday (startDate + 26 days),
+ * spanning four Monday–Saturday operational weeks across a 28-calendar-day Content Month
+ * (e.g., Mon 11 Jan 2027 -> Sat 6 Feb 2027).
+ */
+export function getContentCycleEndDate(mondayStartYmd: string): string {
+  return addDaysYmd(mondayStartYmd.slice(0, 10), 26);
+}
+
+export function isOperationalDate(
+  ymd: string,
+  opts?: {
+    sundayExceptionAllowed?: boolean;
+    holidayDates?: readonly string[] | null;
+  }
+): { operational: boolean; reason: "SUNDAY_NON_OPERATIONAL" | "HOLIDAY" | null } {
+  const clean = ymd.slice(0, 10);
+  const dow = getUtcDayOfWeek(clean);
+  if (dow === 0 && !opts?.sundayExceptionAllowed) {
+    return { operational: false, reason: "SUNDAY_NON_OPERATIONAL" };
+  }
+  const holidays = opts?.holidayDates ?? [];
+  if (holidays.includes(clean)) {
+    return { operational: false, reason: "HOLIDAY" };
+  }
+  return { operational: true, reason: null };
+}
+
+/**
+ * Checks whether a target date falls on a non-operational Sunday or holiday and proposes
+ * the next valid operational date for Admin confirmation without mutating silently.
+ */
+export function proposeNextValidOperationalDate(
+  ymd: string,
+  opts?: {
+    sundayExceptionAllowed?: boolean;
+    holidayDates?: readonly string[] | null;
+  }
+): {
+  valid: boolean;
+  reason: "SUNDAY_NON_OPERATIONAL" | "HOLIDAY" | null;
+  suggestedDate: string;
+} {
+  const clean = ymd.slice(0, 10);
+  const initialCheck = isOperationalDate(clean, opts);
+  if (initialCheck.operational) {
+    return { valid: true, reason: null, suggestedDate: clean };
+  }
+  let cursor = clean;
+  for (let i = 1; i <= 14; i++) {
+    const candidate = addDaysYmd(clean, i);
+    const check = isOperationalDate(candidate, opts);
+    if (check.operational) {
+      cursor = candidate;
+      break;
+    }
+  }
+  return {
+    valid: false,
+    reason: initialCheck.reason,
+    suggestedDate: cursor,
+  };
+}
+
+/**
+ * Finds the YYYY-MM-DD date for targetWeekday (0=Sun..6=Sat) within a given Content Month week (1-based)
+ * starting at `baseStartYmd`.
+ */
+export function getRecommendedWeeklyScheduleDate(
+  baseStartYmd: string,
+  targetWeekday0To6: number,
+  weekNumber: number = 1
+): string {
+  const clean = baseStartYmd.slice(0, 10);
+  const startDow = getUtcDayOfWeek(clean);
+  if (startDow === null) return clean;
+  const safeWeek = Math.max(1, weekNumber);
+  const offsetDays =
+    ((targetWeekday0To6 - startDow + 7) % 7) + (safeWeek - 1) * 7;
+  return addDaysYmd(clean, offsetDays);
+}
+
+/**
+ * Generates exact 2027 Guide rolling Wave 1/Wave 2 & Week 3/Week 4 milestone dates
+ * from a Monday Content Month start date.
+ */
+export function getRollingCycleMilestones(mondayStartYmd: string) {
+  const clean = mondayStartYmd.slice(0, 10);
+  const waves = [1, 2, 3].map((wk) => {
+    const weekMonday = addDaysYmd(clean, (wk - 1) * 7);
+    return {
+      sourceWeek: wk,
+      targetWeek: wk + 1,
+      wave1PrepDate: addDaysYmd(weekMonday, 1), // Tuesday Week N
+      wave1ApprovalDueDate: addDaysYmd(weekMonday, 4), // Friday Week N
+      wave2PrepDate: addDaysYmd(weekMonday, 3), // Thursday Week N
+      pieceWorkShootDate: addDaysYmd(weekMonday, 4), // Friday Week N
+      wave2ApprovalDueDate: addDaysYmd(weekMonday, 8), // Tuesday Week N+1
+    };
+  });
+
+  return {
+    cycleStartDate: clean,
+    cycleEndDate: getContentCycleEndDate(clean),
+    waves,
+    week3SatStrategyDate: addDaysYmd(clean, 19), // Week 3 Saturday
+    week4TueNextWave1Prep: addDaysYmd(clean, 22), // Week 4 Tuesday
+    week4FriNextWave1ApprovalDue: addDaysYmd(clean, 25), // Week 4 Friday
+    week4ThuNextWave2Prep: addDaysYmd(clean, 24), // Week 4 Thursday
+    nextCycleWeek1TueWave2ApprovalDue: addDaysYmd(clean, 29), // Next Cycle Wk 1 Tue
+    week4SatCloseoutDate: addDaysYmd(clean, 26), // Week 4 Saturday
+  };
+}
+
+const STAGE_SOP_DEFAULTS: Record<
+  string,
+  {
+    track: OperationalTrackKey;
+    cadenceSlot: CadenceSlotKey;
+    productionCategory: ProductionCategory;
+    waveType: WaveType;
+    isPieceWork: boolean;
+    weekday: number;
+    weekOffset: number;
+    estimatedHours: number;
+    approvalType: string;
+    approverRole: string;
+  }
+> = {
+  PROFILE_OPTIMIZATION: {
+    track: "CONTENT_STRATEGY",
+    cadenceSlot: "WEEK1_WAVE1_PREP",
+    productionCategory: "MONTHLY_SHOOT",
+    waveType: "WAVE_1",
+    isPieceWork: false,
+    weekday: 2, // Tue
+    weekOffset: 1,
+    estimatedHours: 3,
+    approvalType: "WAVE_1_PLAN",
+    approverRole: "ADMIN_THEN_CLIENT",
+  },
+  CONTENT_PREPARATION: {
+    track: "CONTENT_STRATEGY",
+    cadenceSlot: "WEEK1_WAVE1_PREP",
+    productionCategory: "MONTHLY_SHOOT",
+    waveType: "WAVE_1",
+    isPieceWork: false,
+    weekday: 2, // Tue Wk N -> Fri Wk N approval due
+    weekOffset: 1,
+    estimatedHours: 6,
+    approvalType: "WAVE_1_PLAN",
+    approverRole: "ADMIN_THEN_CLIENT",
+  },
+  CONTENT_CONFIRMATION: {
+    track: "PERFORMANCE_ANALYSIS",
+    cadenceSlot: "WEEK1_WAVE1_PREP",
+    productionCategory: "MONTHLY_SHOOT",
+    waveType: "WAVE_1",
+    isPieceWork: false,
+    weekday: 5, // Fri Wk N
+    weekOffset: 1,
+    estimatedHours: 2,
+    approvalType: "WAVE_1_PLAN",
+    approverRole: "CLIENT",
+  },
+  PRE_PRODUCTION: {
+    track: "CONTENT_STRATEGY",
+    cadenceSlot: "WEEK1_WAVE2_PREP",
+    productionCategory: "PIECE_WORK",
+    waveType: "WAVE_2",
+    isPieceWork: true,
+    weekday: 4, // Thu Wk N -> Tue Wk N+1 approval due
+    weekOffset: 1,
+    estimatedHours: 5,
+    approvalType: "WAVE_2_PLAN",
+    approverRole: "ADMIN_THEN_CLIENT",
+  },
+  SHOOT: {
+    track: "EDITING_PRODUCTION",
+    cadenceSlot: "MON_TUE_PERMANENT_SHOOT",
+    productionCategory: "MONTHLY_SHOOT",
+    waveType: "MILESTONE",
+    isPieceWork: false,
+    weekday: 1, // Mon Wk 2
+    weekOffset: 2,
+    estimatedHours: 8,
+    approvalType: "FINAL_OUT",
+    approverRole: "ADMIN_THEN_CLIENT",
+  },
+  EDIT: {
+    track: "EDITING_PRODUCTION",
+    cadenceSlot: "THU_PRIMARY_EDIT_EOD",
+    productionCategory: "MONTHLY_SHOOT",
+    waveType: "MILESTONE",
+    isPieceWork: false,
+    weekday: 4, // Thu Wk 2
+    weekOffset: 2,
+    estimatedHours: 6,
+    approvalType: "FINAL_OUT",
+    approverRole: "ADMIN_THEN_CLIENT",
+  },
+  FINAL_OUT: {
+    track: "EDITING_PRODUCTION",
+    cadenceSlot: "THU_PRIMARY_EDIT_EOD",
+    productionCategory: "MONTHLY_SHOOT",
+    waveType: "MILESTONE",
+    isPieceWork: false,
+    weekday: 4, // Thu Wk 2
+    weekOffset: 2,
+    estimatedHours: 3,
+    approvalType: "FINAL_OUT",
+    approverRole: "ADMIN_THEN_CLIENT",
+  },
+  SCHEDULING: {
+    track: "PERFORMANCE_ANALYSIS",
+    cadenceSlot: "SAT_DELIVERY_REPORT_EOD",
+    productionCategory: "MONTHLY_SHOOT",
+    waveType: "MILESTONE",
+    isPieceWork: false,
+    weekday: 6, // Sat Wk 2
+    weekOffset: 2,
+    estimatedHours: 2,
+    approvalType: "FINAL_OUT",
+    approverRole: "ADMIN_THEN_CLIENT",
+  },
+};
+
+export function buildStarterTasksForStages(params: {
+  clientId: number;
+  clientName: string;
+  planTier: ClientPlanTier;
+  stages: Array<{ stageKey: string; label: string; sortOrder: number }>;
+  baseStartDate: string;
+  assignedUserId: number | null;
+  createdBy: number;
+  defaultContentPrepSubActivities: readonly Omit<SubActivityItem, "updatedAt">[];
+  sundayExceptionAllowed?: boolean;
+  holidayDates?: readonly string[] | null;
+}) {
+  const {
+    clientId,
+    clientName,
+    planTier,
+    stages,
+    baseStartDate,
+    assignedUserId,
+    createdBy,
+    defaultContentPrepSubActivities,
+    sundayExceptionAllowed = false,
+    holidayDates = null,
+  } = params;
+
+  const cleanStart = baseStartDate.slice(0, 10);
+  const tierLabel = PLAN_TIER_META[planTier].label;
+  const opOpts = { sundayExceptionAllowed, holidayDates };
+  const safeOpDate = (d: string) =>
+    proposeNextValidOperationalDate(d, opOpts).suggestedDate;
+  const milestones = getRollingCycleMilestones(cleanStart);
+  const createdTimestamp = new Date().toISOString();
+
+  const tasks: Array<{
+    clientId: number;
+    assignedUserId: number | null;
+    title: string;
+    description: string;
+    weekNumber: number;
+    stageKey: string;
+    stageOrder: number;
+    operationalTrack: OperationalTrackKey | null;
+    cadenceSlot: CadenceSlotKey | null;
+    productionCategory: ProductionCategory;
+    waveType: WaveType;
+    estimatedHours: number;
+    shootLocation: string | null;
+    equipmentRequired: string | null;
+    isPieceWork: boolean;
+    subActivities: SubActivityItem[] | null;
+    scheduleDate: string;
+    productionDeadline: string;
+    executionDate: string;
+    approvalDueDate: string;
+    approvalType: string;
+    approverRole: string;
+    publishDate: string;
+    finalOutStatus: "NOT_READY";
+    isClientVisible: boolean;
+    isAdminVerified: boolean;
+    exceptionStatus: TaskExceptionStatus | null;
+    delayAttribution: DelayAttribution;
+    versionNumber: number;
+    calendarColorState: "HAVENT_INITIATED";
+    executionStatus: "HAVENT_INITIATED";
+    activityLog: TaskAuditEntry[];
+    createdBy: number;
+  }> = stages.map((stage) => {
+    const sop = STAGE_SOP_DEFAULTS[stage.stageKey];
+    const weekNumber = sop?.weekOffset ?? 1;
+    const rawPrepOrExec = sop
+      ? getRecommendedWeeklyScheduleDate(cleanStart, sop.weekday, weekNumber)
+      : cleanStart;
+    const execDate = safeOpDate(rawPrepOrExec);
+    const prodDeadline = safeOpDate(
+      stage.stageKey === "SHOOT"
+        ? addDaysYmd(execDate, -2)
+        : stage.stageKey === "FINAL_OUT" || stage.stageKey === "EDIT"
+          ? getRecommendedWeeklyScheduleDate(cleanStart, 3, weekNumber)
+          : execDate
+    );
+    // Distinct rolling approval due dates:
+    // Wave 1 (Tue Wk N) -> Fri Wk N; Wave 2 (Thu Wk N) -> Tue Wk N+1
+    const rawApprovalDue =
+      sop?.waveType === "WAVE_1"
+        ? milestones.waves[0].wave1ApprovalDueDate
+        : sop?.waveType === "WAVE_2"
+          ? milestones.waves[0].wave2ApprovalDueDate
+          : safeOpDate(addDaysYmd(execDate, 1));
+    const approvalDueDate = safeOpDate(rawApprovalDue);
+    const pubDate = safeOpDate(
+      getRecommendedWeeklyScheduleDate(cleanStart, 6, weekNumber + (sop?.waveType === "WAVE_1" || sop?.waveType === "WAVE_2" ? 1 : 0))
+    );
+    const prodCategory: ProductionCategory =
+      stage.stageKey === "PRE_PRODUCTION"
+        ? "PIECE_WORK"
+        : planTier === "GROWTH" && (stage.stageKey === "SHOOT" || stage.stageKey === "EDIT")
+          ? "GROWTH_SHOOT"
+          : sop?.productionCategory ?? "MONTHLY_SHOOT";
+
+    return {
+      clientId,
+      assignedUserId,
+      title: `${stage.label} — ${clientName}`,
+      description: `${tierLabel} stage ${stage.sortOrder} (2027 Rolling SOP)`,
+      weekNumber,
+      stageKey: stage.stageKey,
+      stageOrder: stage.sortOrder,
+      operationalTrack: sop?.track ?? null,
+      cadenceSlot: sop?.cadenceSlot ?? null,
+      productionCategory: prodCategory,
+      waveType: sop?.waveType ?? "MILESTONE",
+      estimatedHours: sop?.estimatedHours ?? 4,
+      shootLocation:
+        stage.stageKey === "SHOOT" ? "Primary Practical Location (1–2 max)" : null,
+      equipmentRequired:
+        stage.stageKey === "SHOOT" ? "Camera + Microphone" : null,
+      isPieceWork: sop?.isPieceWork ?? false,
+      subActivities:
+        stage.stageKey === "CONTENT_PREPARATION"
+          ? defaultContentPrepSubActivities.map((a) => ({ ...a }))
+          : null,
+      scheduleDate: pubDate,
+      productionDeadline: prodDeadline,
+      executionDate: execDate,
+      approvalDueDate,
+      approvalType: sop?.approvalType ?? "FINAL_OUT",
+      approverRole: sop?.approverRole ?? "ADMIN_THEN_CLIENT",
+      publishDate: pubDate,
+      finalOutStatus: "NOT_READY" as const,
+      isClientVisible: true,
+      isAdminVerified: false,
+      exceptionStatus: null,
+      delayAttribution: "NONE" as const,
+      versionNumber: 1,
+      calendarColorState: "HAVENT_INITIATED" as const,
+      executionStatus: "HAVENT_INITIATED" as const,
+      activityLog: [
+        {
+          at: createdTimestamp,
+          actorUsername: "system",
+          actorRole: "ADMIN",
+          action: "CYCLE_GENERATED",
+          newDates: {
+            productionDeadline: prodDeadline,
+            executionDate: execDate,
+            approvalDueDate,
+            publishDate: pubDate,
+          },
+          reason: "Generated from Monday-start 28-day Content Month & rolling waves.",
+          delayAttribution: "NONE",
+        },
+      ],
+      createdBy,
+    };
+  });
+
+  // Add rolling Friday Piece-Work & Week 3/Week 4 milestones for GROWTH or standard 8-stage cycles
+  if (planTier === "GROWTH" || stages.some((s) => s.stageKey === "SHOOT")) {
+    const w1 = milestones.waves[0];
+    const friShoot = safeOpDate(w1.pieceWorkShootDate);
+    const thuPrep = safeOpDate(w1.wave2PrepDate);
+    const tueApproval = safeOpDate(w1.wave2ApprovalDueDate);
+    const satPublish = safeOpDate(addDaysYmd(friShoot, 1));
+    tasks.push({
+      clientId,
+      assignedUserId,
+      title: `Week 1 Friday Piece-Work Shoot — ${clientName}`,
+      description:
+        "Thu Week 1 pre-production + Friday piece-work shoot; Week 2 rollout & Tue Week 2 approval window.",
+      weekNumber: 1,
+      stageKey: "SHOOT",
+      stageOrder: 5,
+      operationalTrack: "EDITING_PRODUCTION",
+      cadenceSlot: "FRI_PIECE_WORK_SHOOT",
+      productionCategory: "PIECE_WORK",
+      waveType: "WAVE_2",
+      estimatedHours: 4,
+      shootLocation: "Client / On-Demand Location",
+      equipmentRequired: "Camera + Microphone",
+      isPieceWork: true,
+      subActivities: null,
+      scheduleDate: satPublish,
+      productionDeadline: thuPrep,
+      executionDate: friShoot,
+      approvalDueDate: tueApproval,
+      approvalType: "PIECE_WORK_PREPROD",
+      approverRole: "ADMIN_THEN_CLIENT",
+      publishDate: satPublish,
+      finalOutStatus: "NOT_READY" as const,
+      isClientVisible: true,
+      isAdminVerified: false,
+      exceptionStatus: null,
+      delayAttribution: "NONE" as const,
+      versionNumber: 1,
+      calendarColorState: "HAVENT_INITIATED" as const,
+      executionStatus: "HAVENT_INITIATED" as const,
+      activityLog: [],
+      createdBy,
+    });
+  }
+
+  if (stages.length > 0) {
+    const w3Sat = safeOpDate(milestones.week3SatStrategyDate);
+    const w4Tue = safeOpDate(milestones.week4TueNextWave1Prep);
+    const w4Fri = safeOpDate(milestones.week4FriNextWave1ApprovalDue);
+    const w4Thu = safeOpDate(milestones.week4ThuNextWave2Prep);
+    const nextW1Tue = safeOpDate(milestones.nextCycleWeek1TueWave2ApprovalDue);
+    const w4Sat = safeOpDate(milestones.week4SatCloseoutDate);
+
+    tasks.push(
+      {
+        clientId,
+        assignedUserId,
+        title: `Week 3 Sat Preliminary Analysis & Strategy — ${clientName}`,
+        description:
+          "Preliminary performance analysis & next-cycle strategic direction.",
+        weekNumber: 3,
+        stageKey: "CONTENT_CONFIRMATION",
+        stageOrder: 3,
+        operationalTrack: "PERFORMANCE_ANALYSIS",
+        cadenceSlot: "WEEK3_SAT_STRATEGY",
+        productionCategory: "MONTHLY_SHOOT",
+        waveType: "MILESTONE",
+        estimatedHours: 3,
+        shootLocation: null,
+        equipmentRequired: null,
+        isPieceWork: false,
+        subActivities: null,
+        scheduleDate: w3Sat,
+        productionDeadline: addDaysYmd(w3Sat, -1),
+        executionDate: w3Sat,
+        approvalDueDate: w4Tue,
+        approvalType: "CYCLE_HANDOVER",
+        approverRole: "ADMIN_THEN_CLIENT",
+        publishDate: w3Sat,
+        finalOutStatus: "NOT_READY" as const,
+        isClientVisible: true,
+        isAdminVerified: false,
+        exceptionStatus: null,
+        delayAttribution: "NONE" as const,
+        versionNumber: 1,
+        calendarColorState: "HAVENT_INITIATED" as const,
+        executionStatus: "HAVENT_INITIATED" as const,
+        activityLog: [],
+        createdBy,
+      },
+      {
+        clientId,
+        assignedUserId,
+        title: `Week 4 Tue Next-Cycle Week 1 Wave 1 Prep — ${clientName}`,
+        description:
+          "Prepare Wave 1 (concepts, hooks, scripts, poster briefs) for Next Cycle Week 1; client approval due Week 4 Friday.",
+        weekNumber: 4,
+        stageKey: "CONTENT_PREPARATION",
+        stageOrder: 2,
+        operationalTrack: "CONTENT_STRATEGY",
+        cadenceSlot: "WEEK4_NEXT_CYCLE_WAVE1",
+        productionCategory: "MONTHLY_SHOOT",
+        waveType: "WAVE_1",
+        estimatedHours: 5,
+        shootLocation: null,
+        equipmentRequired: null,
+        isPieceWork: false,
+        subActivities: null,
+        scheduleDate: w4Fri,
+        productionDeadline: w4Tue,
+        executionDate: w4Tue,
+        approvalDueDate: w4Fri,
+        approvalType: "WAVE_1_PLAN",
+        approverRole: "ADMIN_THEN_CLIENT",
+        publishDate: w4Fri,
+        finalOutStatus: "NOT_READY" as const,
+        isClientVisible: true,
+        isAdminVerified: false,
+        exceptionStatus: null,
+        delayAttribution: "NONE" as const,
+        versionNumber: 1,
+        calendarColorState: "HAVENT_INITIATED" as const,
+        executionStatus: "HAVENT_INITIATED" as const,
+        activityLog: [],
+        createdBy,
+      },
+      {
+        clientId,
+        assignedUserId,
+        title: `Week 4 Thu Next-Cycle Week 1 Wave 2 Prep — ${clientName}`,
+        description:
+          "Prepare Wave 2 for Next Cycle Week 1 + pre-production; client approval due Tuesday of Next Cycle Week 1.",
+        weekNumber: 4,
+        stageKey: "PRE_PRODUCTION",
+        stageOrder: 4,
+        operationalTrack: "CONTENT_STRATEGY",
+        cadenceSlot: "WEEK4_NEXT_CYCLE_WAVE2",
+        productionCategory: "MONTHLY_SHOOT",
+        waveType: "WAVE_2",
+        estimatedHours: 5,
+        shootLocation: null,
+        equipmentRequired: null,
+        isPieceWork: false,
+        subActivities: null,
+        scheduleDate: nextW1Tue,
+        productionDeadline: w4Thu,
+        executionDate: w4Thu,
+        approvalDueDate: nextW1Tue,
+        approvalType: "WAVE_2_PLAN",
+        approverRole: "ADMIN_THEN_CLIENT",
+        publishDate: nextW1Tue,
+        finalOutStatus: "NOT_READY" as const,
+        isClientVisible: true,
+        isAdminVerified: false,
+        exceptionStatus: null,
+        delayAttribution: "NONE" as const,
+        versionNumber: 1,
+        calendarColorState: "HAVENT_INITIATED" as const,
+        executionStatus: "HAVENT_INITIATED" as const,
+        activityLog: [],
+        createdBy,
+      },
+      {
+        clientId,
+        assignedUserId,
+        title: `Week 4 Sat Cycle Closeout & Final Reporting — ${clientName}`,
+        description:
+          "Cycle closeout check, performance report delivery, and outstanding work accounting.",
+        weekNumber: 4,
+        stageKey: "SCHEDULING",
+        stageOrder: 8,
+        operationalTrack: "PERFORMANCE_ANALYSIS",
+        cadenceSlot: "WEEK4_SAT_CLOSEOUT",
+        productionCategory: "MONTHLY_SHOOT",
+        waveType: "MILESTONE",
+        estimatedHours: 3,
+        shootLocation: null,
+        equipmentRequired: null,
+        isPieceWork: false,
+        subActivities: null,
+        scheduleDate: w4Sat,
+        productionDeadline: addDaysYmd(w4Sat, -1),
+        executionDate: w4Sat,
+        approvalDueDate: w4Sat,
+        approvalType: "CYCLE_HANDOVER",
+        approverRole: "ADMIN",
+        publishDate: w4Sat,
+        finalOutStatus: "NOT_READY" as const,
+        isClientVisible: false,
+        isAdminVerified: false,
+        exceptionStatus: null,
+        delayAttribution: "NONE" as const,
+        versionNumber: 1,
+        calendarColorState: "HAVENT_INITIATED" as const,
+        executionStatus: "HAVENT_INITIATED" as const,
+        activityLog: [],
+        createdBy,
+      }
+    );
+  }
+
+  return tasks;
 }

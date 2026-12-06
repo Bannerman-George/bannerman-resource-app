@@ -3,23 +3,36 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
+  addDaysYmd,
+  DELAY_ATTRIBUTION_OPTIONS,
+  EXCEPTION_STATUS_OPTIONS,
   formatContentCycleRange,
   formatShortDateLabel,
   getCadenceSlotMeta,
   getContentCycleWeekNumber,
+  getExceptionStatusMeta,
   getOperationalTrackMeta,
+  getProductionCategoryLabel,
+  getRecommendedWeeklyScheduleDate,
   getRolloutDateForWeek,
   getStageLabel,
   getWeek3HandoverWindow,
   OPERATIONAL_TRACKS,
   OUT_OF_SCOPE_OPTIONS,
+  PRODUCTION_CATEGORY_OPTIONS,
   resolveClientProductionPolicy,
   SOP_WEEKLY_CADENCE,
   STANDARD_WORKFLOW_STAGES,
   type ClientPlanTier,
   type ClientProductionPolicy,
+  type DelayAttribution,
   type OutOfScopeFlag,
+  type ProductionCategory,
+  type ReminderStage,
   type SubActivityItem,
+  type TaskAuditEntry,
+  type TaskExceptionStatus,
+  type WaveType,
 } from "@/lib/content-rollout";
 
 export type FinalOutStatus =
@@ -63,11 +76,19 @@ export interface TaskRow {
   stageOrder?: number | null;
   operationalTrack?: string | null;
   cadenceSlot?: string | null;
+  productionCategory?: ProductionCategory | null;
+  waveType?: WaveType | null;
+  estimatedHours?: number | null;
+  shootLocation?: string | null;
+  equipmentRequired?: string | null;
   isPieceWork?: boolean;
   subActivities?: SubActivityItem[] | null;
   scheduleDate: string;
   productionDeadline?: string | null;
   executionDate?: string | null;
+  approvalDueDate?: string | null;
+  approvalType?: string | null;
+  approverRole?: string | null;
   publishDate?: string | null;
   approvedAt?: string | null;
   submittedForClientAt?: string | null;
@@ -75,6 +96,15 @@ export interface TaskRow {
   followUpCount?: number;
   lastFollowUpAt?: string | null;
   noResponseAdvancedAt?: string | null;
+  isAdminVerified?: boolean;
+  exceptionStatus?: TaskExceptionStatus | null;
+  delayAttribution?: DelayAttribution | null;
+  isAtRisk?: boolean;
+  versionNumber?: number;
+  parentTaskId?: number | null;
+  reminderStage?: ReminderStage | null;
+  writtenClientExceptionNote?: string | null;
+  activityLog?: TaskAuditEntry[] | null;
   outOfScopeFlags?: OutOfScopeFlag[] | null;
   extraScopeNotes?: string | null;
   clientRevisionCount?: number;
@@ -239,7 +269,22 @@ export function TasksBoard({
   const [title, setTitle] = useState("");
   const [productionDeadline, setProductionDeadline] = useState("");
   const [executionDate, setExecutionDate] = useState("");
+  const [approvalDueDate, setApprovalDueDate] = useState("");
+  const [approvalType, setApprovalType] = useState("CLIENT_PLAN_WAVE_1");
+  const [approverRole, setApproverRole] = useState("CLIENT");
   const [publishDate, setPublishDate] = useState("");
+  const [productionCategory, setProductionCategory] =
+    useState<ProductionCategory>("MONTHLY_SHOOT");
+  const [waveType, setWaveType] = useState<WaveType>("WAVE_1");
+  const [estimatedHours, setEstimatedHours] = useState<string>("4");
+  const [shootLocation, setShootLocation] = useState("");
+  const [equipmentRequired, setEquipmentRequired] = useState(
+    "Camera + Microphone"
+  );
+  const [pendingCreateEvaluation, setPendingCreateEvaluation] = useState<{
+    conflicts: Array<{ code: string; severity: string; message: string }>;
+    suggestedDates: Record<string, string>;
+  } | null>(null);
   const [weekNumber, setWeekNumber] = useState("");
   const [platform, setPlatform] = useState("");
   const [contentType, setContentType] = useState("");
@@ -259,6 +304,36 @@ export function TasksBoard({
   >({});
   const [adminReviewRemarkDraft, setAdminReviewRemarkDraft] = useState<
     Record<number, string>
+  >({});
+  const [reminderStageDraft, setReminderStageDraft] = useState<
+    Record<number, ReminderStage>
+  >({});
+  const [taskEditDraft, setTaskEditDraft] = useState<
+    Record<
+      number,
+      {
+        productionDeadline: string;
+        executionDate: string;
+        approvalDueDate: string;
+        publishDate: string;
+        approvalType: string;
+        approverRole: string;
+        exceptionStatus: TaskExceptionStatus | "";
+        delayAttribution: DelayAttribution;
+        isAtRisk: boolean;
+        isAdminVerified: boolean;
+        rescheduleReason: string;
+      }
+    >
+  >({});
+  const [taskPatchConflicts, setTaskPatchConflicts] = useState<
+    Record<
+      number,
+      {
+        conflicts: Array<{ code: string; severity: string; message: string }>;
+        suggestedDates: Record<string, string>;
+      }
+    >
   >({});
   const [extraScopeNoteDraft, setExtraScopeNoteDraft] = useState<
     Record<number, string>
@@ -427,6 +502,15 @@ export function TasksBoard({
   function applySopTemplate(
     preset: (typeof SOP_WEEKLY_CADENCE)[number]
   ) {
+    const activeClientObj = clientList.find((c) => c.id === effectiveClientId);
+    const baseStart =
+      activeClientObj?.startDate?.slice(0, 10) ||
+      new Date().toISOString().slice(0, 10);
+    const targetWeek =
+      preset.slot === "WEEK3_ANALYTICS_HANDOVER"
+        ? 3
+        : Number(weekNumber) || 1;
+
     setOperationalTrack(preset.track);
     setCadenceSlot(preset.slot);
     setIsPieceWork(preset.isPieceWork);
@@ -438,26 +522,93 @@ export function TasksBoard({
       setStageKey(preset.recommendedStage);
     }
     if (!title.trim()) {
-      setTitle(preset.title);
+      setTitle(
+        activeClientObj
+          ? `${preset.title} — ${activeClientObj.name}`
+          : preset.title
+      );
     }
     if (!description.trim()) {
       setDescription(preset.description);
     }
+    if (!weekNumber) {
+      setWeekNumber(String(targetWeek));
+    }
+
     if (preset.slot === "WEEK3_ANALYTICS_HANDOVER") {
       setWeekNumber("3");
-      const activeClientObj = clientList.find(
-        (c) => c.id === effectiveClientId
-      );
-      const w3 = getWeek3HandoverWindow(activeClientObj?.startDate);
-      if (w3 && !publishDate) {
-        setPublishDate(w3.startDate);
+      const w3 = getWeek3HandoverWindow(baseStart);
+      if (w3) {
+        if (!productionDeadline) setProductionDeadline(w3.startDate);
+        if (!executionDate) setExecutionDate(w3.startDate);
+        if (!publishDate) setPublishDate(w3.endDate);
       }
+      return;
+    }
+
+    const weekdayBySlot: Record<string, number> = {
+      MON_TUE_PERMANENT_SHOOT: 1,
+      WED_PLAN_INITIATION: 3,
+      THU_PIECE_WORK_PREP: 4,
+      THU_PRIMARY_EDIT_EOD: 4,
+      FRI_PIECE_WORK_SHOOT: 5,
+      SAT_DELIVERY_REPORT_EOD: 6,
+    };
+    const slotWeekday = weekdayBySlot[preset.slot] ?? 5;
+    const execYmd = getRecommendedWeeklyScheduleDate(
+      baseStart,
+      slotWeekday,
+      targetWeek
+    );
+    if (!executionDate) setExecutionDate(execYmd);
+    if (!productionDeadline) {
+      setProductionDeadline(
+        preset.slot === "FRI_PIECE_WORK_SHOOT"
+          ? addDaysYmd(execYmd, -1)
+          : execYmd
+      );
+    }
+    if (!publishDate) {
+      setPublishDate(
+        preset.slot === "MON_TUE_PERMANENT_SHOOT"
+          ? addDaysYmd(execYmd, 3)
+          : preset.slot === "FRI_PIECE_WORK_SHOOT"
+            ? addDaysYmd(execYmd, 1)
+            : execYmd
+      );
     }
   }
 
-  async function handleCreateTask(e: React.FormEvent) {
-    e.preventDefault();
-    const resolvedSchedule = publishDate || productionDeadline || executionDate;
+  function applyBasicDesigningPreset() {
+    const activeClientObj = clientList.find((c) => c.id === effectiveClientId);
+    setOperationalTrack("BASIC_DESIGNING");
+    setCadenceSlot("");
+    setIsPieceWork(false);
+    if (
+      availableStagesForSelectedClient.some(
+        (s) => s.key === "CONTENT_PREPARATION"
+      )
+    ) {
+      setStageKey("CONTENT_PREPARATION");
+    }
+    if (!contentType.trim()) {
+      setContentType("Poster");
+    }
+    if (!title.trim()) {
+      setTitle(
+        activeClientObj
+          ? `Poster Works & Visual Design — ${activeClientObj.name}`
+          : "Poster Works & Visual Design"
+      );
+    }
+    if (!description.trim()) {
+      setDescription("Basic Designing track: poster works & visual delivery.");
+    }
+  }
+
+  async function submitCreateTask(acknowledgeConflicts: boolean) {
+    const resolvedSchedule =
+      publishDate || productionDeadline || executionDate || approvalDueDate;
     if (!effectiveClientId || !title.trim() || !resolvedSchedule) return;
 
     const selectedStageObj = availableStagesForSelectedClient.find(
@@ -478,29 +629,48 @@ export function TasksBoard({
           stageOrder: selectedStageObj?.order ?? null,
           operationalTrack: operationalTrack || null,
           cadenceSlot: cadenceSlot || null,
+          productionCategory,
+          waveType: waveType || null,
+          estimatedHours: estimatedHours ? Number(estimatedHours) : 4,
+          shootLocation: shootLocation.trim() || null,
+          equipmentRequired: equipmentRequired.trim() || null,
           isPieceWork,
           scheduleDate: resolvedSchedule,
           productionDeadline: productionDeadline || null,
           executionDate: executionDate || null,
+          approvalDueDate: approvalDueDate || null,
+          approvalType: approvalType || null,
+          approverRole: approverRole || null,
           publishDate: publishDate || null,
           weekNumber: weekNumber ? Number(weekNumber) : null,
           platform: platform.trim() || null,
           contentType: contentType.trim() || null,
           description: description.trim() || null,
           isClientVisible,
+          acknowledgeConflicts,
         }),
       });
       const data = await res.json();
+      if (res.status === 409 && data.requiresConfirmation && data.evaluation) {
+        setPendingCreateEvaluation({
+          conflicts: data.evaluation.conflicts ?? [],
+          suggestedDates: data.evaluation.suggestedDates ?? {},
+        });
+        return;
+      }
       if (!res.ok) {
         setFeedback({ type: "error", text: data.error || "Failed to create task." });
         return;
       }
 
+      setPendingCreateEvaluation(null);
       await fetchLatestTasksAndClients();
       setTitle("");
       setProductionDeadline("");
       setExecutionDate("");
+      setApprovalDueDate("");
       setPublishDate("");
+      setShootLocation("");
       setWeekNumber("");
       setPlatform("");
       setContentType("");
@@ -512,6 +682,91 @@ export function TasksBoard({
       router.refresh();
     } catch {
       setFeedback({ type: "error", text: "Network error creating task." });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCreateTask(e: React.FormEvent) {
+    e.preventDefault();
+    await submitCreateTask(false);
+  }
+
+  function getTaskDraft(t: TaskRow) {
+    return (
+      taskEditDraft[t.id] ?? {
+        productionDeadline: t.productionDeadline ?? "",
+        executionDate: t.executionDate ?? "",
+        approvalDueDate: t.approvalDueDate ?? "",
+        publishDate: t.publishDate ?? "",
+        approvalType: t.approvalType ?? "CLIENT_FINAL_OUT",
+        approverRole: t.approverRole ?? "CLIENT",
+        exceptionStatus: t.exceptionStatus ?? "",
+        delayAttribution: t.delayAttribution ?? "NONE",
+        isAtRisk: Boolean(t.isAtRisk),
+        isAdminVerified: Boolean(t.isAdminVerified),
+        rescheduleReason: "",
+      }
+    );
+  }
+
+  async function handleSaveTaskScheduleAndExceptions(
+    t: TaskRow,
+    acknowledgeConflicts: boolean
+  ) {
+    const draft = getTaskDraft(t);
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/tasks/${t.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          productionDeadline: draft.productionDeadline || null,
+          executionDate: draft.executionDate || null,
+          approvalDueDate: draft.approvalDueDate || null,
+          publishDate: draft.publishDate || null,
+          approvalType: draft.approvalType || null,
+          approverRole: draft.approverRole || null,
+          exceptionStatus: draft.exceptionStatus || null,
+          delayAttribution: draft.delayAttribution,
+          isAtRisk: draft.isAtRisk,
+          isAdminVerified: draft.isAdminVerified,
+          rescheduleReason: draft.rescheduleReason.trim() || undefined,
+          acknowledgeConflicts,
+        }),
+      });
+      const data = await res.json();
+      if (res.status === 409 && data.requiresConfirmation && data.evaluation) {
+        setTaskPatchConflicts((prev) => ({
+          ...prev,
+          [t.id]: {
+            conflicts: data.evaluation.conflicts ?? [],
+            suggestedDates: data.evaluation.suggestedDates ?? {},
+          },
+        }));
+        return;
+      }
+      if (!res.ok) {
+        setFeedback({
+          type: "error",
+          text: data.error || "Failed to update task schedule.",
+        });
+        return;
+      }
+      setTaskPatchConflicts((prev) => {
+        const next = { ...prev };
+        delete next[t.id];
+        return next;
+      });
+      await fetchLatestTasksAndClients();
+      setFeedback({
+        type: "success",
+        text: `Updated dates & exceptions for "${t.title}".`,
+      });
+      router.refresh();
+    } catch {
+      setFeedback({ type: "error", text: "Network error saving task dates." });
     } finally {
       setBusy(false);
     }
@@ -628,7 +883,8 @@ export function TasksBoard({
       | "APPROVED"
       | "CHANGES_REQUESTED"
       | "LOG_FOLLOW_UP"
-      | "ADVANCE_NO_RESPONSE"
+      | "MARK_OVERDUE"
+      | "LOG_WRITTEN_EXCEPTION"
   ) {
     setBusy(true);
     setFeedback(null);
@@ -639,6 +895,10 @@ export function TasksBoard({
         body: JSON.stringify({
           decision,
           remarks: adminReviewRemarkDraft[taskId] ?? "",
+          reminderStage:
+            decision === "LOG_FOLLOW_UP"
+              ? (reminderStageDraft[taskId] ?? "DUE_DATE")
+              : undefined,
         }),
       });
       const data = await res.json();
@@ -655,12 +915,14 @@ export function TasksBoard({
         type: "success",
         text:
           decision === "APPROVED"
-            ? "Admin approved Final Out — 24h client approval window started."
+            ? "Admin verified Final Out — 24h client approval window started."
             : decision === "LOG_FOLLOW_UP"
-              ? "Client approval follow-up logged."
-              : decision === "ADVANCE_NO_RESPONSE"
-                ? "Advanced for workflow continuity after 1-day approval window & follow-up."
-                : "Revision request sent back to production team.",
+              ? "Client approval reminder logged."
+              : decision === "MARK_OVERDUE"
+                ? "Marked Client Approval Overdue (client silence does not auto-approve)."
+                : decision === "LOG_WRITTEN_EXCEPTION"
+                  ? "Documented written client exception logged."
+                  : "Revision request sent back to production team.",
       });
       router.refresh();
     } finally {
@@ -799,10 +1061,22 @@ export function TasksBoard({
             </h2>
           </div>
 
-          <div className="space-y-1.5 rounded-xl border border-slate-200 bg-[#F8F9FC] p-3">
-            <p className="text-[11px] font-bold uppercase tracking-wider text-[#64748B]">
-              SOP Quick Presets (Optional)
-            </p>
+          <div className="space-y-2 rounded-xl border border-slate-200 bg-[#F8F9FC] p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-[#64748B]">
+                SOP Quick Presets (Optional)
+              </p>
+              {(() => {
+                const selectedClient = clientList.find(
+                  (c) => c.id === effectiveClientId
+                );
+                return selectedClient?.planTier === "GROWTH" ? (
+                  <span className="rounded-full bg-[#D8BE18]/20 px-2.5 py-0.5 text-[10px] font-bold text-[#7A6600]">
+                    GROWTH Client · Dedicated Weekly Allocation + Friday Piece Work
+                  </span>
+                ) : null;
+              })()}
+            </div>
             <div className="flex flex-wrap gap-1.5">
               {SOP_WEEKLY_CADENCE.map((preset) => (
                 <button
@@ -818,6 +1092,17 @@ export function TasksBoard({
                   {preset.dayLabel}: {preset.isPieceWork ? "Piece Work" : preset.recommendedStage.replaceAll("_", " ")}
                 </button>
               ))}
+              <button
+                type="button"
+                onClick={applyBasicDesigningPreset}
+                className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition ${
+                  operationalTrack === "BASIC_DESIGNING" && !cadenceSlot
+                    ? "border-[#4C499E] bg-[#4C499E] text-white"
+                    : "border-slate-200 bg-white text-[#525B6E] hover:border-[#4C499E] hover:text-[#4C499E]"
+                }`}
+              >
+                Basic Designing: Poster Works
+              </button>
             </div>
           </div>
 
@@ -899,7 +1184,7 @@ export function TasksBoard({
             </div>
           </div>
 
-          <div className="grid gap-4 sm:grid-cols-3">
+          <div className="grid gap-4 sm:grid-cols-4">
             <div>
               <label className="block text-xs font-semibold text-[#525B6E]">
                 Production Deadline
@@ -926,17 +1211,193 @@ export function TasksBoard({
 
             <div>
               <label className="block text-xs font-semibold text-[#525B6E]">
+                Approval Due Date
+              </label>
+              <input
+                type="date"
+                value={approvalDueDate}
+                onChange={(e) => setApprovalDueDate(e.target.value)}
+                className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#525B6E]">
                 Content Publish Date *
               </label>
               <input
                 type="date"
-                required={!productionDeadline && !executionDate}
+                required={!productionDeadline && !executionDate && !approvalDueDate}
                 value={publishDate}
                 onChange={(e) => setPublishDate(e.target.value)}
                 className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20"
               />
             </div>
           </div>
+
+          <div className="grid gap-4 sm:grid-cols-4">
+            <div>
+              <label className="block text-xs font-semibold text-[#525B6E]">
+                Production Category
+              </label>
+              <select
+                value={productionCategory}
+                onChange={(e) =>
+                  setProductionCategory(e.target.value as ProductionCategory)
+                }
+                className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-[#4C499E]"
+              >
+                {PRODUCTION_CATEGORY_OPTIONS.map((opt) => (
+                  <option key={opt.code} value={opt.code}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-[#525B6E]">
+                Rolling Wave
+              </label>
+              <select
+                value={waveType}
+                onChange={(e) => setWaveType(e.target.value as WaveType)}
+                className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-[#4C499E]"
+              >
+                <option value="WAVE_1">Wave 1 (Tue Prep → Fri Due)</option>
+                <option value="WAVE_2">Wave 2 (Thu Prep → Tue Due)</option>
+                <option value="MILESTONE">Milestone / Cycle Checkpoint</option>
+                <option value="MONTHLY_PLAN">Monthly Plan</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-[#525B6E]">
+                Shoot Location
+              </label>
+              <input
+                type="text"
+                value={shootLocation}
+                onChange={(e) => setShootLocation(e.target.value)}
+                placeholder="e.g., Studio A / Client HQ"
+                className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-[#4C499E]"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-xs font-semibold text-[#525B6E]">
+                  Est. Hours
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={40}
+                  value={estimatedHours}
+                  onChange={(e) => setEstimatedHours(e.target.value)}
+                  className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-sm text-slate-900 outline-none focus:border-[#4C499E]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#525B6E]">
+                  Approver
+                </label>
+                <select
+                  value={approverRole}
+                  onChange={(e) => {
+                    setApproverRole(e.target.value);
+                    setApprovalType(
+                      e.target.value === "ADMIN"
+                        ? "INTERNAL_ADMIN"
+                        : waveType === "WAVE_2"
+                          ? "CLIENT_PLAN_WAVE_2"
+                          : "CLIENT_PLAN_WAVE_1"
+                    );
+                  }}
+                  className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-2 py-2 text-xs text-slate-900 outline-none focus:border-[#4C499E]"
+                >
+                  <option value="CLIENT">CLIENT</option>
+                  <option value="ADMIN">ADMIN</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div>
+              <label className="block text-xs font-semibold text-[#525B6E]">
+                Equipment Required
+              </label>
+              <input
+                type="text"
+                value={equipmentRequired}
+                onChange={(e) => setEquipmentRequired(e.target.value)}
+                placeholder="Camera + Microphone (Standard)"
+                className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-[#4C499E]"
+              />
+            </div>
+            <div className="flex items-end text-[11px] text-[#64748B] pb-2">
+              Sunday non-operational by default unless Sunday exception is enabled for this client.
+            </div>
+          </div>
+
+          {pendingCreateEvaluation && (
+            <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-950 space-y-2.5">
+              <p className="font-bold text-amber-900">
+                Scheduling Conflict / Operational Calendar Warning
+              </p>
+              <ul className="list-disc pl-4 space-y-1">
+                {pendingCreateEvaluation.conflicts.map((c, idx) => (
+                  <li key={idx}>
+                    <strong>[{c.severity}]</strong> {c.message}
+                  </li>
+                ))}
+              </ul>
+              {Object.keys(pendingCreateEvaluation.suggestedDates).length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <span className="font-semibold">Proposed next valid operational dates:</span>
+                  {Object.entries(pendingCreateEvaluation.suggestedDates).map(
+                    ([field, ymd]) => (
+                      <span
+                        key={field}
+                        className="rounded-full border border-amber-300 bg-white px-2.5 py-0.5 font-semibold"
+                      >
+                        {field}: {ymd}
+                      </span>
+                    )
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const s = pendingCreateEvaluation.suggestedDates;
+                      if (s.productionDeadline) setProductionDeadline(s.productionDeadline);
+                      if (s.executionDate) setExecutionDate(s.executionDate);
+                      if (s.approvalDueDate) setApprovalDueDate(s.approvalDueDate);
+                      if (s.publishDate) setPublishDate(s.publishDate);
+                      setPendingCreateEvaluation(null);
+                    }}
+                    className="rounded-full bg-[#4C499E] px-3 py-1 text-[11px] font-bold text-white"
+                  >
+                    Apply Proposed Dates
+                  </button>
+                </div>
+              )}
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => submitCreateTask(true)}
+                  className="rounded-full bg-amber-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-amber-700"
+                >
+                  Confirm &amp; Schedule Anyway
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingCreateEvaluation(null)}
+                  className="rounded-full border border-amber-300 bg-white px-3 py-1.5 text-xs font-semibold text-amber-900"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
 
           <div className="grid gap-4 sm:grid-cols-3">
             <div>
@@ -1236,9 +1697,32 @@ export function TasksBoard({
                             {outOfScopeList.length} Out-of-Scope
                           </span>
                         )}
-                        {t.noResponseAdvancedAt && (
+                        {t.productionCategory && (
+                          <span className="rounded-full border border-[#4C499E]/25 bg-[#EEF2FF] px-2 py-0.5 text-[10px] font-bold text-[#4C499E]">
+                            {getProductionCategoryLabel(t.productionCategory)}
+                          </span>
+                        )}
+                        {(t.versionNumber ?? 1) > 1 && (
                           <span className="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-bold text-amber-800">
-                            Continuity Advanced
+                            Rev v{t.versionNumber}
+                          </span>
+                        )}
+                        {t.exceptionStatus && (
+                          <span
+                            className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${getExceptionStatusMeta(t.exceptionStatus)?.badgeStyle ?? "border-slate-200 bg-slate-100 text-slate-700"}`}
+                          >
+                            {getExceptionStatusMeta(t.exceptionStatus)?.label ??
+                              t.exceptionStatus}
+                          </span>
+                        )}
+                        {t.isAtRisk && (
+                          <span className="rounded-full border border-rose-300 bg-rose-50 px-2 py-0.5 text-[10px] font-bold text-rose-700">
+                            At Risk
+                          </span>
+                        )}
+                        {t.isAdminVerified && (
+                          <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-bold text-emerald-700">
+                            Admin Verified
                           </span>
                         )}
                       </div>
@@ -1248,13 +1732,9 @@ export function TasksBoard({
                       </h3>
 
                       <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-[#525B6E]">
-                        <span>
-                          <strong className="text-[#1E2433]">Publish:</strong>{" "}
-                          {t.publishDate || t.scheduleDate}
-                        </span>
                         {t.productionDeadline && (
                           <span>
-                            <strong className="text-[#1E2433]">Deadline:</strong>{" "}
+                            <strong className="text-[#1E2433]">Prod Due:</strong>{" "}
                             {t.productionDeadline}
                           </span>
                         )}
@@ -1264,6 +1744,17 @@ export function TasksBoard({
                             {t.executionDate}
                           </span>
                         )}
+                        {t.approvalDueDate && (
+                          <span>
+                            <strong className="text-[#1E2433]">Approval Due:</strong>{" "}
+                            {t.approvalDueDate}
+                            {t.approverRole ? ` (${t.approverRole})` : ""}
+                          </span>
+                        )}
+                        <span>
+                          <strong className="text-[#1E2433]">Publish:</strong>{" "}
+                          {t.publishDate || t.scheduleDate}
+                        </span>
                         {t.approvedAt && (
                           <span>
                             <strong className="text-[#1E2433]">Approved:</strong>{" "}
@@ -1537,6 +2028,22 @@ export function TasksBoard({
                               </button>
                               {foStatus === "PENDING_CLIENT_APPROVAL" && (
                                 <>
+                                  <select
+                                    aria-label="Reminder Stage"
+                                    value={reminderStageDraft[t.id] ?? "DUE_DATE"}
+                                    onChange={(e) =>
+                                      setReminderStageDraft((prev) => ({
+                                        ...prev,
+                                        [t.id]: e.target.value as ReminderStage,
+                                      }))
+                                    }
+                                    className="rounded-full border border-amber-300 bg-white px-2.5 py-1 text-xs font-semibold text-amber-900"
+                                  >
+                                    <option value="INITIAL_RELEASE">Initial Release</option>
+                                    <option value="PRIOR_24H">24h Prior Reminder</option>
+                                    <option value="DUE_DATE">Due Date Reminder</option>
+                                    <option value="OVERDUE">Overdue Escalation</option>
+                                  </select>
                                   <button
                                     type="button"
                                     disabled={busy}
@@ -1548,25 +2055,35 @@ export function TasksBoard({
                                     }
                                     className="rounded-full border border-amber-300 bg-white px-3 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-50 disabled:opacity-50"
                                   >
-                                    Log Follow-up
+                                    Log Reminder
                                   </button>
                                   <button
                                     type="button"
-                                    disabled={
-                                      busy ||
-                                      ((t.followUpCount ?? 0) === 0 &&
-                                        !isWindowElapsed)
-                                    }
-                                    title="Available after logging follow-up or once the 1-day approval window elapses"
+                                    disabled={busy}
+                                    title="Silence does NOT auto-approve; flags Client Approval Overdue & At Risk"
                                     onClick={() =>
                                       handleAdminFinalOutDecision(
                                         t.id,
-                                        "ADVANCE_NO_RESPONSE"
+                                        "MARK_OVERDUE"
+                                      )
+                                    }
+                                    className="rounded-full border border-rose-300 bg-rose-50 px-3 py-1.5 text-xs font-bold text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+                                  >
+                                    Mark Overdue (No Auto-Approve)
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    title="Requires documented written client exception in remark input"
+                                    onClick={() =>
+                                      handleAdminFinalOutDecision(
+                                        t.id,
+                                        "LOG_WRITTEN_EXCEPTION"
                                       )
                                     }
                                     className="rounded-full bg-[#FACC15] px-3.5 py-1.5 text-xs font-bold text-[#1E293B] hover:bg-[#EAB308] disabled:opacity-50"
                                   >
-                                    Advance (No Response)
+                                    Log Written Exception
                                   </button>
                                 </>
                               )}
@@ -1657,6 +2174,298 @@ export function TasksBoard({
                           )
                         )}
                       </div>
+
+                      {isAdmin && (
+                        <div className="space-y-3 rounded-xl border border-slate-200 bg-[#F8F9FC] p-3.5">
+                          {(() => {
+                            const draft = getTaskDraft(t);
+                            const patchWarn = taskPatchConflicts[t.id];
+                            return (
+                              <>
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <p className="text-xs font-bold text-[#1E2433]">
+                                    4-Date Lifecycle, Rescheduling &amp; Exceptions
+                                  </p>
+                                  <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#1E2433]">
+                                    <input
+                                      type="checkbox"
+                                      checked={draft.isAdminVerified}
+                                      onChange={(e) =>
+                                        setTaskEditDraft((prev) => ({
+                                          ...prev,
+                                          [t.id]: {
+                                            ...draft,
+                                            isAdminVerified: e.target.checked,
+                                          },
+                                        }))
+                                      }
+                                      className="rounded border-slate-300 text-[#4C499E]"
+                                    />
+                                    Admin Verified (Portal Release)
+                                  </label>
+                                </div>
+                                <div className="grid gap-2 sm:grid-cols-4">
+                                  <div>
+                                    <label className="block text-[10px] font-semibold text-[#525B6E]">
+                                      Production Deadline
+                                    </label>
+                                    <input
+                                      type="date"
+                                      value={draft.productionDeadline}
+                                      onChange={(e) =>
+                                        setTaskEditDraft((prev) => ({
+                                          ...prev,
+                                          [t.id]: {
+                                            ...draft,
+                                            productionDeadline: e.target.value,
+                                          },
+                                        }))
+                                      }
+                                      className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="block text-[10px] font-semibold text-[#525B6E]">
+                                      Execution / Shoot Date
+                                    </label>
+                                    <input
+                                      type="date"
+                                      value={draft.executionDate}
+                                      onChange={(e) =>
+                                        setTaskEditDraft((prev) => ({
+                                          ...prev,
+                                          [t.id]: {
+                                            ...draft,
+                                            executionDate: e.target.value,
+                                          },
+                                        }))
+                                      }
+                                      className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="block text-[10px] font-semibold text-[#525B6E]">
+                                      Approval Due Date
+                                    </label>
+                                    <input
+                                      type="date"
+                                      value={draft.approvalDueDate}
+                                      onChange={(e) =>
+                                        setTaskEditDraft((prev) => ({
+                                          ...prev,
+                                          [t.id]: {
+                                            ...draft,
+                                            approvalDueDate: e.target.value,
+                                          },
+                                        }))
+                                      }
+                                      className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="block text-[10px] font-semibold text-[#525B6E]">
+                                      Publish Date
+                                    </label>
+                                    <input
+                                      type="date"
+                                      value={draft.publishDate}
+                                      onChange={(e) =>
+                                        setTaskEditDraft((prev) => ({
+                                          ...prev,
+                                          [t.id]: {
+                                            ...draft,
+                                            publishDate: e.target.value,
+                                          },
+                                        }))
+                                      }
+                                      className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                                    />
+                                  </div>
+                                </div>
+                                <div className="grid gap-2 sm:grid-cols-4">
+                                  <select
+                                    aria-label="Exception Status"
+                                    value={draft.exceptionStatus}
+                                    onChange={(e) =>
+                                      setTaskEditDraft((prev) => ({
+                                        ...prev,
+                                        [t.id]: {
+                                          ...draft,
+                                          exceptionStatus: e.target.value as
+                                            | TaskExceptionStatus
+                                            | "",
+                                        },
+                                      }))
+                                    }
+                                    className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                                  >
+                                    <option value="">No Exception Status</option>
+                                    {EXCEPTION_STATUS_OPTIONS.map((opt) => (
+                                      <option key={opt.code} value={opt.code}>
+                                        {opt.label}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <select
+                                    aria-label="Delay Attribution"
+                                    value={draft.delayAttribution}
+                                    onChange={(e) =>
+                                      setTaskEditDraft((prev) => ({
+                                        ...prev,
+                                        [t.id]: {
+                                          ...draft,
+                                          delayAttribution: e.target
+                                            .value as DelayAttribution,
+                                        },
+                                      }))
+                                    }
+                                    className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                                  >
+                                    {DELAY_ATTRIBUTION_OPTIONS.map((opt) => (
+                                      <option key={opt.code} value={opt.code}>
+                                        {opt.label}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <input
+                                    type="text"
+                                    value={draft.rescheduleReason}
+                                    onChange={(e) =>
+                                      setTaskEditDraft((prev) => ({
+                                        ...prev,
+                                        [t.id]: {
+                                          ...draft,
+                                          rescheduleReason: e.target.value,
+                                        },
+                                      }))
+                                    }
+                                    placeholder="Audit reason if rescheduling..."
+                                    className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs sm:col-span-2"
+                                  />
+                                </div>
+                                {patchWarn && (
+                                  <div className="rounded-lg border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-950 space-y-2">
+                                    <ul className="list-disc pl-4">
+                                      {patchWarn.conflicts.map((c, idx) => (
+                                        <li key={idx}>{c.message}</li>
+                                      ))}
+                                    </ul>
+                                    <div className="flex flex-wrap gap-2">
+                                      {Object.keys(patchWarn.suggestedDates).length >
+                                        0 && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            const s = patchWarn.suggestedDates;
+                                            setTaskEditDraft((prev) => ({
+                                              ...prev,
+                                              [t.id]: {
+                                                ...draft,
+                                                productionDeadline:
+                                                  s.productionDeadline ??
+                                                  draft.productionDeadline,
+                                                executionDate:
+                                                  s.executionDate ??
+                                                  draft.executionDate,
+                                                approvalDueDate:
+                                                  s.approvalDueDate ??
+                                                  draft.approvalDueDate,
+                                                publishDate:
+                                                  s.publishDate ??
+                                                  draft.publishDate,
+                                              },
+                                            }));
+                                          }}
+                                          className="rounded-full bg-[#4C499E] px-2.5 py-1 text-[11px] font-bold text-white"
+                                        >
+                                          Use Proposed Operational Dates
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={() =>
+                                          handleSaveTaskScheduleAndExceptions(
+                                            t,
+                                            true
+                                          )
+                                        }
+                                        className="rounded-full bg-amber-600 px-2.5 py-1 text-[11px] font-bold text-white"
+                                      >
+                                        Confirm Save Anyway
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-rose-700">
+                                    <input
+                                      type="checkbox"
+                                      checked={draft.isAtRisk}
+                                      onChange={(e) =>
+                                        setTaskEditDraft((prev) => ({
+                                          ...prev,
+                                          [t.id]: {
+                                            ...draft,
+                                            isAtRisk: e.target.checked,
+                                          },
+                                        }))
+                                      }
+                                      className="rounded border-slate-300 text-rose-600"
+                                    />
+                                    Flag At Risk
+                                  </label>
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      handleSaveTaskScheduleAndExceptions(t, false)
+                                    }
+                                    className="rounded-full bg-[#4C499E] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#3F3C87] disabled:opacity-50"
+                                  >
+                                    Save Dates &amp; Exceptions
+                                  </button>
+                                </div>
+                              </>
+                            );
+                          })()}
+                        </div>
+                      )}
+
+                      {Array.isArray(t.activityLog) && t.activityLog.length > 0 && (
+                        <div className="space-y-1.5">
+                          <p className="text-xs font-bold uppercase tracking-wider text-[#64748B]">
+                            Reschedule &amp; Audit Trail
+                          </p>
+                          <div className="space-y-1">
+                            {t.activityLog.map((entry, idx) => (
+                              <div
+                                key={idx}
+                                className="rounded-lg border border-slate-100 bg-[#F8F9FC] px-3 py-1.5 text-[11px] text-[#525B6E]"
+                              >
+                                <strong className="text-[#1E2433]">
+                                  {entry.action}
+                                </strong>{" "}
+                                · {entry.actorUsername} ({entry.at.slice(0, 16).replace("T", " ")})
+                                {entry.delayAttribution &&
+                                  entry.delayAttribution !== "NONE" && (
+                                    <span className="ml-1.5 font-semibold text-rose-700">
+                                      [{entry.delayAttribution}]
+                                    </span>
+                                  )}
+                                {entry.reason && <span> — {entry.reason}</span>}
+                                {entry.previousDates && entry.newDates && (
+                                  <div className="text-[10px] text-[#64748B]">
+                                    Original:{" "}
+                                    {JSON.stringify(entry.previousDates)} → New:{" "}
+                                    {JSON.stringify(entry.newDates)}
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
 
                       {history.length > 0 && (
                         <div className="space-y-2">

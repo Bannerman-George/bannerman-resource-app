@@ -120,6 +120,13 @@ async function ClientsContent() {
         .orderBy(asc(users.username))
     : [];
 
+  const serializedClients = clientRows.map((c) => ({
+    ...c,
+    holidayDates: Array.isArray(c.holidayDates) ? c.holidayDates : [],
+    sundayExceptionAllowed: Boolean(c.sundayExceptionAllowed),
+    closedOutAt: c.closedOutAt ? c.closedOutAt.toISOString() : null,
+  }));
+
   return (
     <div className="min-h-screen bg-[#F8F9FC] text-[#1E2433]">
       <AppNavbar
@@ -143,12 +150,13 @@ async function ClientsContent() {
           </div>
 
           <span className="rounded-full border border-slate-200 bg-[#F8F9FC] px-3.5 py-1.5 text-xs font-semibold text-[#4C499E]">
-            {clientRows.length} {clientRows.length === 1 ? "client" : "clients"}
+            {serializedClients.length}{" "}
+            {serializedClients.length === 1 ? "client" : "clients"}
           </span>
         </div>
 
         <ClientsManager
-          initialClients={clientRows}
+          initialClients={serializedClients}
           initialAssignments={assignmentRows}
           initialStages={stageRows}
           activeUsers={activeUsers}
