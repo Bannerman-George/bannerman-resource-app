@@ -80,6 +80,9 @@ async function TasksContent() {
           productionPolicy: clients.productionPolicy,
           startDate: clients.startDate,
           endDate: clients.endDate,
+          sundayExceptionAllowed: clients.sundayExceptionAllowed,
+          holidayDates: clients.holidayDates,
+          cycleStatus: clients.cycleStatus,
         })
         .from(clients)
         .where(eq(clients.isArchived, false))

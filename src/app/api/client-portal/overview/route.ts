@@ -187,7 +187,8 @@ export async function GET(req: NextRequest) {
           .where(
             and(
               eq(calendarTasks.clientId, tenant.clientId),
-              eq(calendarTasks.isClientVisible, true)
+              eq(calendarTasks.isClientVisible, true),
+              eq(calendarTasks.isPieceWork, false)
             )
           )
           .orderBy(asc(calendarTasks.scheduleDate), asc(calendarTasks.id)),
@@ -207,13 +208,15 @@ export async function GET(req: NextRequest) {
     const verifiedCurrentMonthItems = currentMonthItems.filter((item) =>
       verifiedPlanIds.has(item.planId)
     );
-    // Strict rule: Client Portal only displays deliverables verified by Admin
-    // (either explicitly isAdminVerified === true or already released to Client / Approved).
+    // Strict rule: Client Portal only displays non-piece-work deliverables verified by Admin.
+    // Piece-work items (isPieceWork === true or productionCategory === "PIECE_WORK") are NEVER exposed.
     const clientTasks = allClientTasks.filter(
       (t) =>
-        t.isAdminVerified ||
-        t.finalOutStatus === "PENDING_CLIENT_APPROVAL" ||
-        t.finalOutStatus === "APPROVED"
+        !t.isPieceWork &&
+        t.productionCategory !== "PIECE_WORK" &&
+        (t.isAdminVerified ||
+          t.finalOutStatus === "PENDING_CLIENT_APPROVAL" ||
+          t.finalOutStatus === "APPROVED")
     );
 
     const effectiveStages =

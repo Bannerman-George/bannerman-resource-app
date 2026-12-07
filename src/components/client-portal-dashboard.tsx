@@ -2,6 +2,10 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { BannermanLogo } from "@/components/app-navbar";
+import {
+  DayItineraryOverlay,
+  useDayItineraryOverlay,
+} from "@/components/day-itinerary-overlay";
 import { InactivityGuard } from "@/components/inactivity-guard";
 import { SignOutButton } from "@/components/sign-out-button";
 import {
@@ -232,6 +236,7 @@ export default function ClientPortalDashboard({
   initialYear: number;
   initialMonth: number;
 }) {
+  const routerOverlay = useDayItineraryOverlay();
   const [year, setYear] = useState(initialYear);
   const [month, setMonth] = useState(initialMonth);
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
@@ -440,12 +445,19 @@ export default function ClientPortalDashboard({
         ? overview?.contentCycle?.items ?? []
         : overview?.viewedMonth.items ?? [];
     for (const item of activeItems) {
+      if (item.isPieceWork || item.productionCategory === "PIECE_WORK") {
+        continue;
+      }
       const existing = map.get(item.scheduledDate) ?? [];
       existing.push(item);
       map.set(item.scheduledDate, existing);
     }
     return map;
   }, [overview, calendarMode, hasExplicitCycle]);
+
+  const overlayItems = routerOverlay.activeDay
+    ? itemsByDate.get(routerOverlay.activeDay.dateKey) ?? []
+    : [];
 
   const cycleWeeks = useMemo(() => {
     if (
@@ -1091,7 +1103,9 @@ export default function ClientPortalDashboard({
                           <button
                             key={cell.ymd}
                             type="button"
-                            onClick={() => setSelectedDate(cell.ymd)}
+                            {...routerOverlay.getCellInteractionProps(cell.ymd, () =>
+                              setSelectedDate(cell.ymd)
+                            )}
                             className={`min-h-[86px] rounded-xl border p-2 text-left transition flex flex-col justify-between ${
                               isSelected
                                 ? "border-[#4C499E] bg-[#EEF2FF] shadow-xs"
@@ -1129,6 +1143,11 @@ export default function ClientPortalDashboard({
                                   {item.title}
                                 </div>
                               ))}
+                              {dayItems.length > 2 && (
+                                <div className="text-[10px] font-semibold text-[#4C499E]">
+                                  +{dayItems.length - 2} more
+                                </div>
+                              )}
                               {cell.isNonOperational && dayItems.length === 0 && (
                                 <span className="block text-[9px] font-semibold text-slate-500">
                                   {cell.isHoliday ? "Holiday" : "Sun Non-Op"}
@@ -1172,13 +1191,13 @@ export default function ClientPortalDashboard({
                   <button
                     key={cell.ymd}
                     type="button"
-                    onClick={() => {
+                    {...routerOverlay.getCellInteractionProps(cell.ymd, () => {
                       setSelectedDate(cell.ymd!);
                       if (cell.isLastDayOfMonth) {
                         setDecisionMessage(null);
                         setIsNextPlanModalOpen(true);
                       }
-                    }}
+                    })}
                     className={`min-h-[88px] rounded-xl border p-2 text-left transition flex flex-col justify-between ${
                       cell.isLastDayOfMonth
                         ? "border-[#D8BE18] bg-[#D8BE18]/12 hover:bg-[#D8BE18]/20 ring-1 ring-[#D8BE18]/30"
@@ -1219,6 +1238,11 @@ export default function ClientPortalDashboard({
                           {item.title}
                         </div>
                       ))}
+                      {dayItems.length > 2 && (
+                        <div className="text-[10px] font-semibold text-[#4C499E]">
+                          +{dayItems.length - 2} more
+                        </div>
+                      )}
 
                       {cell.isLastDayOfMonth && (
                         <div
@@ -1258,15 +1282,24 @@ export default function ClientPortalDashboard({
                     {selectedDate}
                   </h3>
                 </div>
-                {selectedDate === overview?.viewedMonth.lastDayAnchorDate && (
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => setIsNextPlanModalOpen(true)}
-                    className="text-xs font-bold text-[#4C499E] hover:underline"
+                    onClick={() => routerOverlay.openPinnedDay(selectedDate)}
+                    className="rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-semibold text-[#4C499E] transition hover:bg-indigo-100"
                   >
-                    Open {nextPeriodLabel} Plan →
+                    Full Itinerary
                   </button>
-                )}
+                  {selectedDate === overview?.viewedMonth.lastDayAnchorDate && (
+                    <button
+                      type="button"
+                      onClick={() => setIsNextPlanModalOpen(true)}
+                      className="text-xs font-bold text-[#4C499E] hover:underline"
+                    >
+                      Open {nextPeriodLabel} Plan →
+                    </button>
+                  )}
+                </div>
               </div>
 
               {selectedDateItems.length === 0 ? (
@@ -1755,6 +1788,89 @@ export default function ClientPortalDashboard({
           </div>
         </div>
       )}
+      <DayItineraryOverlay
+        activeDay={routerOverlay.activeDay}
+        popoverRef={routerOverlay.popoverRef}
+        title={
+          routerOverlay.activeDay
+            ? formatShortDateLabel(routerOverlay.activeDay.dateKey)
+            : ""
+        }
+        subtitle={
+          routerOverlay.activeDay
+            ? `${getWeekdayNameUtc(routerOverlay.activeDay.dateKey)} · ${routerOverlay.activeDay.dateKey}`
+            : undefined
+        }
+        itemCount={overlayItems.length}
+        onClose={routerOverlay.closeOverlay}
+        onMouseEnter={routerOverlay.onPopoverMouseEnter}
+        onMouseLeave={routerOverlay.onPopoverMouseLeave}
+      >
+        {overlayItems.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-slate-200 bg-[#F8F9FC] px-3 py-4 text-center text-xs text-[#64748B]">
+            No client-facing deliverables scheduled on this date.
+          </div>
+        ) : (
+          overlayItems.map((item) => {
+            const exMeta = getExceptionStatusMeta(item.exceptionStatus);
+            return (
+              <div
+                key={item.id}
+                className="rounded-xl border border-slate-200 bg-[#F8F9FC] p-3 text-xs"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <p className="font-bold text-[#1E2433]">{item.title}</p>
+                  <span
+                    className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${statusBadgeStyle(
+                      item.status
+                    )}`}
+                  >
+                    {item.status.replace(/_/g, " ")}
+                  </span>
+                </div>
+                <p className="mt-1 font-medium text-[#4C499E]">
+                  {item.channel}
+                  {item.contentFormat ? ` · ${item.contentFormat}` : ""}
+                  {item.stageLabel ? ` · ${item.stageLabel}` : ""}
+                  {item.productionCategory
+                    ? ` · ${getProductionCategoryLabel(item.productionCategory)}`
+                    : ""}
+                </p>
+                {item.exceptionStatus && item.exceptionStatus !== "NONE" && exMeta && (
+                  <p className="mt-1">
+                    <span
+                      className={`inline-block rounded-full border px-2 py-0.5 text-[10px] font-semibold ${exMeta.badgeStyle}`}
+                    >
+                      {exMeta.label}
+                    </span>
+                  </p>
+                )}
+                {item.briefOrCaption && (
+                  <p className="mt-1.5 text-[11px] text-[#525B6E]">
+                    {item.briefOrCaption}
+                  </p>
+                )}
+                <div className="mt-1.5 grid grid-cols-2 gap-1 text-[10px] text-[#64748B]">
+                  <span>Prod: {item.productionDeadline ?? "—"}</span>
+                  <span>Exec: {item.executionDate ?? "—"}</span>
+                  <span>Appr: {item.approvalDueDate ?? "—"}</span>
+                  <span>Pub: {item.publishDate ?? item.scheduledDate}</span>
+                </div>
+                {item.assetUrl && (
+                  <a
+                    href={item.assetUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="mt-1.5 inline-block text-[11px] font-semibold text-[#4C499E] hover:underline"
+                  >
+                    Open Deliverable Asset →
+                  </a>
+                )}
+              </div>
+            );
+          })
+        )}
+      </DayItineraryOverlay>
     </div>
   );
 }

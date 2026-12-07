@@ -57,12 +57,13 @@ export async function POST(
         and(
           eq(calendarTasks.id, taskId),
           eq(calendarTasks.clientId, tenant.clientId),
-          eq(calendarTasks.isClientVisible, true)
+          eq(calendarTasks.isClientVisible, true),
+          eq(calendarTasks.isPieceWork, false)
         )
       )
       .limit(1);
 
-    if (!existing) {
+    if (!existing || existing.isPieceWork || existing.productionCategory === "PIECE_WORK") {
       return NextResponse.json(
         { error: "Deliverable not found in your workspace." },
         { status: 404 }

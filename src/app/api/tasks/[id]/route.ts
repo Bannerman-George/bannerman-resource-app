@@ -281,6 +281,16 @@ export async function PATCH(
 
     if (typeof body.isPieceWork === "boolean") {
       updates.isPieceWork = body.isPieceWork;
+      if (body.isPieceWork) {
+        updates.isClientVisible = false;
+        if (updates.productionCategory === undefined && !existing.productionCategory) {
+          updates.productionCategory = "PIECE_WORK";
+        }
+      }
+    }
+    if (updates.productionCategory === "PIECE_WORK") {
+      updates.isPieceWork = true;
+      updates.isClientVisible = false;
     }
 
     const validOutOfScopeCodes = new Set(OUT_OF_SCOPE_OPTIONS.map((o) => o.code));
@@ -362,7 +372,11 @@ export async function PATCH(
     }
 
     if (typeof body.isClientVisible === "boolean") {
-      updates.isClientVisible = body.isClientVisible;
+      const effectivePieceWork =
+        updates.isPieceWork !== undefined
+          ? updates.isPieceWork
+          : existing.isPieceWork;
+      updates.isClientVisible = effectivePieceWork ? false : body.isClientVisible;
     }
 
     if (typeof body.finalOutAssetUrl === "string" || body.finalOutAssetUrl === null) {

@@ -3,9 +3,11 @@ import { db } from "@/db";
 import { clients, users } from "@/db/schema";
 import { getSessionFromCookies, type SessionRole } from "@/lib/auth";
 import {
+  normalizeEmployeeRoleScopes,
   resolveClientProductionPolicy,
   type ClientPlanTier,
   type ClientProductionPolicy,
+  type EmployeeRoleScope,
 } from "@/lib/content-rollout";
 
 export class AuthGuardError extends Error {
@@ -24,6 +26,8 @@ export interface ActiveSessionUser {
   role: "ADMIN" | "USER" | "CLIENT";
   accountStatus: "PENDING_APPROVAL" | "ACTIVE" | "REMOVED";
   clientId: number | null;
+  staffTrack?: string | null;
+  roleScopes?: EmployeeRoleScope[];
 }
 
 export interface AuthenticatedClientTenant {
@@ -64,6 +68,8 @@ export async function requireActiveUser(
       role: users.role,
       accountStatus: users.accountStatus,
       clientId: users.clientId,
+      staffTrack: users.staffTrack,
+      roleScopes: users.roleScopes,
     })
     .from(users)
     .where(eq(users.id, session.userId))
@@ -89,7 +95,10 @@ export async function requireActiveUser(
     }
   }
 
-  return dbUser;
+  return {
+    ...dbUser,
+    roleScopes: normalizeEmployeeRoleScopes(dbUser.roleScopes, dbUser.staffTrack),
+  };
 }
 
 /**

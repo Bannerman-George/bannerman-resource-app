@@ -8,8 +8,10 @@ import {
   users,
 } from "@/db/schema";
 import {
+  addDaysYmd,
   DEFAULT_CONTENT_PREP_SUBACTIVITIES,
   getContentCycleWeekNumber,
+  getPreferredPieceWorkFridayDate,
   getRequiredRoleForTask,
   OUT_OF_SCOPE_OPTIONS,
   resolveClientProductionPolicy,
@@ -19,7 +21,11 @@ import {
   type TaskAuditEntry,
 } from "@/lib/content-rollout";
 import { runMultiClientAutoScheduler } from "@/lib/auto-scheduler";
-import { buildTaskAccessCondition, getInternalScope } from "@/lib/internal-scope";
+import {
+  buildTaskAccessCondition,
+  filterTasksForStaffCalendar,
+  getInternalScope,
+} from "@/lib/internal-scope";
 import { evaluateTaskSchedulingConflicts } from "@/lib/scheduling-conflicts";
 import {
   AuthGuardError,
@@ -38,6 +44,7 @@ export async function GET(request: NextRequest) {
     const endDateFilter = request.nextUrl.searchParams.get("endDate")?.trim() || null;
     const trackFilter = request.nextUrl.searchParams.get("operationalTrack")?.trim() || null;
     const pieceWorkParam = request.nextUrl.searchParams.get("isPieceWork");
+    const calendarScopeMode = request.nextUrl.searchParams.get("scope") === "calendar";
 
     if (
       clientIdParam !== null &&
@@ -54,6 +61,9 @@ export async function GET(request: NextRequest) {
     const accessCondition = buildTaskAccessCondition(actor.id, scope);
     if (accessCondition) {
       conditions.push(accessCondition);
+    }
+    if (calendarScopeMode) {
+      conditions.push(eq(clients.isArchived, false));
     }
 
     if (clientIdFilter) {
@@ -196,7 +206,11 @@ export async function GET(request: NextRequest) {
       };
     });
 
-    return NextResponse.json({ tasks: enriched });
+    const scopedTasks = calendarScopeMode
+      ? filterTasksForStaffCalendar(enriched, actor)
+      : enriched;
+
+    return NextResponse.json({ tasks: scopedTasks });
   } catch (error) {
     if (error instanceof AuthGuardError) {
       return NextResponse.json({ error: error.message }, { status: error.status });
@@ -220,15 +234,19 @@ export async function POST(request: NextRequest) {
 
     const clientId = Number(body.clientId);
     const title = typeof body.title === "string" ? body.title.trim() : "";
-    const publishDate =
+    const isPieceWorkInput =
+      body.isPieceWork === true ||
+      (typeof body.productionCategory === "string" &&
+        body.productionCategory.trim().toUpperCase() === "PIECE_WORK");
+    let publishDate =
       typeof body.publishDate === "string" && body.publishDate.trim()
         ? body.publishDate.trim()
         : null;
-    const productionDeadline =
+    let productionDeadline =
       typeof body.productionDeadline === "string" && body.productionDeadline.trim()
         ? body.productionDeadline.trim()
         : null;
-    const executionDate =
+    let executionDate =
       typeof body.executionDate === "string" && body.executionDate.trim()
         ? body.executionDate.trim().slice(0, 10)
         : null;
@@ -247,14 +265,6 @@ export async function POST(request: NextRequest) {
     const explicitScheduleDate =
       typeof body.scheduleDate === "string" ? body.scheduleDate.trim() : "";
 
-    const scheduleDate =
-      explicitScheduleDate ||
-      publishDate ||
-      productionDeadline ||
-      executionDate ||
-      approvalDueDate ||
-      "";
-
     if (!Number.isInteger(clientId) || clientId <= 0) {
       return NextResponse.json(
         { error: "Valid clientId is required." },
@@ -267,6 +277,52 @@ export async function POST(request: NextRequest) {
         { status: 400 }
       );
     }
+
+    const [clientRow] = await db
+      .select({
+        id: clients.id,
+        startDate: clients.startDate,
+        endDate: clients.endDate,
+        sundayExceptionAllowed: clients.sundayExceptionAllowed,
+        holidayDates: clients.holidayDates,
+      })
+      .from(clients)
+      .where(eq(clients.id, clientId))
+      .limit(1);
+    if (!clientRow) {
+      return NextResponse.json({ error: "Client not found." }, { status: 404 });
+    }
+
+    // Piece-work tasks default/prefer operational Fridays unless explicit executionDate is selected
+    if (isPieceWorkInput && !executionDate) {
+      const refYmd =
+        productionDeadline ||
+        publishDate ||
+        explicitScheduleDate ||
+        (clientRow.startDate ? String(clientRow.startDate).slice(0, 10) : null) ||
+        new Date().toISOString().slice(0, 10);
+      executionDate = getPreferredPieceWorkFridayDate(refYmd, {
+        sundayExceptionAllowed: Boolean(clientRow.sundayExceptionAllowed),
+        holidayDates: Array.isArray(clientRow.holidayDates)
+          ? clientRow.holidayDates
+          : [],
+      });
+      if (!productionDeadline) {
+        productionDeadline = addDaysYmd(executionDate, -1);
+      }
+      if (!publishDate && !explicitScheduleDate) {
+        publishDate = executionDate;
+      }
+    }
+
+    const scheduleDate =
+      explicitScheduleDate ||
+      publishDate ||
+      productionDeadline ||
+      executionDate ||
+      approvalDueDate ||
+      "";
+
     if (!scheduleDate) {
       return NextResponse.json(
         {
@@ -275,19 +331,6 @@ export async function POST(request: NextRequest) {
         },
         { status: 400 }
       );
-    }
-
-    const [clientRow] = await db
-      .select({
-        id: clients.id,
-        startDate: clients.startDate,
-        endDate: clients.endDate,
-      })
-      .from(clients)
-      .where(eq(clients.id, clientId))
-      .limit(1);
-    if (!clientRow) {
-      return NextResponse.json({ error: "Client not found." }, { status: 404 });
     }
 
     let assignedUserId: number | null = null;
@@ -574,7 +617,7 @@ export async function POST(request: NextRequest) {
           body.finalOutAssetUrl.trim()
             ? body.finalOutAssetUrl.trim()
             : null,
-        isClientVisible: body.isClientVisible !== false,
+        isClientVisible: isPieceWork ? false : body.isClientVisible !== false,
         isAdminVerified,
         exceptionStatus,
         delayAttribution,

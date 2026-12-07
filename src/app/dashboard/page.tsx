@@ -13,7 +13,11 @@ import {
   statusUpdates,
   users,
 } from "@/db/schema";
-import { buildTaskAccessCondition, getInternalScope } from "@/lib/internal-scope";
+import {
+  buildTaskAccessCondition,
+  filterTasksForStaffCalendar,
+  getInternalScope,
+} from "@/lib/internal-scope";
 import { AuthGuardError, requireActiveUser } from "@/lib/session-guard";
 import { AppNavbar } from "@/components/app-navbar";
 import { ClientNotificationsPanel } from "@/components/client-notifications-panel";
@@ -166,6 +170,7 @@ async function DashboardContent() {
       operationalTrack: calendarTasks.operationalTrack,
       cadenceSlot: calendarTasks.cadenceSlot,
       productionCategory: calendarTasks.productionCategory,
+      requiredRole: calendarTasks.requiredRole,
       assignedUserId: calendarTasks.assignedUserId,
       isPieceWork: calendarTasks.isPieceWork,
       finalOutStatus: calendarTasks.finalOutStatus,
@@ -185,10 +190,19 @@ async function DashboardContent() {
     .from(calendarTasks)
     .innerJoin(clients, eq(calendarTasks.clientId, clients.id))
     .leftJoin(assignee, eq(calendarTasks.assignedUserId, assignee.id))
-    .where(taskAccessCondition)
+    .where(
+      taskAccessCondition
+        ? and(taskAccessCondition, eq(clients.isArchived, false))
+        : eq(clients.isArchived, false)
+    )
     .orderBy(asc(calendarTasks.scheduleDate), asc(calendarTasks.id));
 
-  const calendarTasksForView: DashboardCalendarTask[] = rawCalendarTasks.map(
+  const scopedCalendarTasks = filterTasksForStaffCalendar(
+    rawCalendarTasks,
+    internalActor
+  );
+
+  const calendarTasksForView: DashboardCalendarTask[] = scopedCalendarTasks.map(
     (t) => ({
       ...t,
       scheduleDate:
@@ -215,7 +229,7 @@ async function DashboardContent() {
     (t) => t.exceptionStatus === "OVERDUE"
   ).length;
   const atRiskTaskCount = calendarTasksForView.filter((t) => t.isAtRisk).length;
-  const blockedOrUnassignedCount = rawCalendarTasks.filter(
+  const blockedOrUnassignedCount = scopedCalendarTasks.filter(
     (t) =>
       t.exceptionStatus === "BLOCKED" ||
       (t.assignedUserId === null && t.exceptionStatus !== "CANCELLED")
@@ -384,6 +398,7 @@ async function DashboardContent() {
           tasks={calendarTasksForView}
           clients={calendarClients}
           isAdmin={isAdmin}
+          userRoleScopes={internalActor.roleScopes ?? []}
         />
       </main>
     </div>

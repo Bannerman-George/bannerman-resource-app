@@ -7,6 +7,7 @@ import {
   buildCrossMonthCycleDates,
   formatContentCycleRange,
   formatShortDateLabel,
+  getEmployeeRoleScopeMeta,
   getExceptionStatusMeta,
   getOperationalTrackMeta,
   getProductionCategoryLabel,
@@ -14,7 +15,12 @@ import {
   getWeek3HandoverWindow,
   getWeekdayNameUtc,
   isOperationalDate,
+  type EmployeeRoleScope,
 } from "@/lib/content-rollout";
+import {
+  DayItineraryOverlay,
+  useDayItineraryOverlay,
+} from "@/components/day-itinerary-overlay";
 
 export interface DashboardCalendarClient {
   id: number;
@@ -41,6 +47,8 @@ export interface DashboardCalendarTask {
   operationalTrack?: string | null;
   cadenceSlot?: string | null;
   productionCategory?: string | null;
+  requiredRole?: string | null;
+  assignedUserId?: number | null;
   isPieceWork?: boolean;
   finalOutStatus?: string | null;
   scheduleDate: string; // YYYY-MM-DD
@@ -61,6 +69,7 @@ interface DashboardCalendarProps {
   tasks: DashboardCalendarTask[];
   clients?: DashboardCalendarClient[];
   isAdmin?: boolean;
+  userRoleScopes?: EmployeeRoleScope[];
 }
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -116,8 +125,10 @@ export function DashboardCalendar({
   tasks,
   clients = [],
   isAdmin = false,
+  userRoleScopes = [],
 }: DashboardCalendarProps) {
   const router = useRouter();
+  const overlay = useDayItineraryOverlay();
   const [prevTasksProp, setPrevTasksProp] = useState(tasks);
   const [liveTasks, setLiveTasks] = useState<DashboardCalendarTask[]>(tasks);
   const [refreshing, setRefreshing] = useState(false);
@@ -159,7 +170,7 @@ export function DashboardCalendar({
   );
 
   const fetchLatestTasks = useCallback(async () => {
-    const res = await fetch("/api/tasks", { cache: "no-store" });
+    const res = await fetch("/api/tasks?scope=calendar", { cache: "no-store" });
     if (!res.ok) return;
     const data = await res.json();
     if (Array.isArray(data.tasks)) {
@@ -176,7 +187,7 @@ export function DashboardCalendar({
     let active = true;
     const sync = async () => {
       try {
-        const res = await fetch("/api/tasks", { cache: "no-store" });
+        const res = await fetch("/api/tasks?scope=calendar", { cache: "no-store" });
         if (!active || !res.ok) return;
         const data = await res.json();
         if (active && Array.isArray(data.tasks)) {
@@ -249,7 +260,11 @@ export function DashboardCalendar({
         ? liveTasks.filter((t) => t.clientId === effectiveCycleClient.id)
         : liveTasks;
     for (const task of filteredForCycle) {
-      const key = (task.publishDate || task.scheduleDate)?.slice(0, 10);
+      const key = (
+        task.isPieceWork
+          ? task.executionDate || task.publishDate || task.scheduleDate
+          : task.publishDate || task.scheduleDate
+      )?.slice(0, 10);
       if (!key) continue;
       const list = map.get(key) ?? [];
       list.push(task);
@@ -352,6 +367,9 @@ export function DashboardCalendar({
   }, [viewYear, viewMonth, tasksByDate]);
 
   const selectedTasks = tasksByDate.get(selectedDateKey) ?? [];
+  const overlayTasks = overlay.activeDay
+    ? tasksByDate.get(overlay.activeDay.dateKey) ?? []
+    : [];
   const todayKey = getTodayKey();
 
   const monthLabel = new Date(viewYear, viewMonth, 1).toLocaleDateString(
@@ -388,9 +406,20 @@ export function DashboardCalendar({
     <section className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-[0_4px_20px_rgba(15,23,42,0.05)]">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-4">
         <div>
-          <p className="text-xs font-bold uppercase tracking-wider text-[#4C499E]">
-            Schedule Overview
-          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <p className="text-xs font-bold uppercase tracking-wider text-[#4C499E]">
+              Schedule Overview
+            </p>
+            <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[10px] font-semibold text-[#4C499E]">
+              {isAdmin
+                ? "Admin · All Active Companies"
+                : userRoleScopes.length > 0
+                  ? `Staff Scopes · ${userRoleScopes
+                      .map((scope) => getEmployeeRoleScopeMeta(scope)?.shortLabel ?? scope)
+                      .join(", ")}`
+                  : "Staff · Assigned Tasks"}
+            </span>
+          </div>
           <h2 className="mt-1 text-lg font-bold tracking-tight text-[#1E2433]">
             {viewMode === "cycle" && effectiveCycleClient
               ? `${effectiveCycleClient.name} · ${formatContentCycleRange(
@@ -560,11 +589,17 @@ export function DashboardCalendar({
                     {wk.days.map((dayCell) => {
                       const isSelected = dayCell.dateKey === selectedDateKey;
                       const isToday = dayCell.dateKey === todayKey;
+                      const hasPieceWork = dayCell.dayTasks.some((t) => t.isPieceWork);
+                      const hasRisk = dayCell.dayTasks.some(
+                        (t) => t.isAtRisk || t.exceptionStatus === "OVERDUE"
+                      );
                       return (
                         <button
                           key={dayCell.dateKey}
                           type="button"
-                          onClick={() => setSelectedDateKey(dayCell.dateKey)}
+                          {...overlay.getCellInteractionProps(dayCell.dateKey, () =>
+                            setSelectedDateKey(dayCell.dateKey)
+                          )}
                           className={`flex min-h-[84px] flex-col justify-between rounded-xl border p-2 text-left transition ${
                             isSelected
                               ? "border-[#4C499E] bg-[#EEF2FF] shadow-xs"
@@ -586,11 +621,25 @@ export function DashboardCalendar({
                                 {dayCell.shortLabel}
                               </span>
                             </div>
-                            {dayCell.dayTasks.length > 0 && (
-                              <span className="rounded-full bg-[#F2B705]/20 px-1.5 py-0.5 text-[10px] font-bold text-[#9A6B00]">
-                                {dayCell.dayTasks.length}
-                              </span>
-                            )}
+                            <div className="flex items-center gap-1">
+                              {hasPieceWork && (
+                                <span
+                                  title="Includes piece-work"
+                                  className="h-1.5 w-1.5 rounded-full bg-amber-500"
+                                />
+                              )}
+                              {hasRisk && (
+                                <span
+                                  title="At-risk or overdue item"
+                                  className="h-1.5 w-1.5 rounded-full bg-rose-500"
+                                />
+                              )}
+                              {dayCell.dayTasks.length > 0 && (
+                                <span className="rounded-full bg-[#F2B705]/20 px-1.5 py-0.5 text-[10px] font-bold text-[#9A6B00]">
+                                  {dayCell.dayTasks.length}
+                                </span>
+                              )}
+                            </div>
                           </div>
                           <div className="mt-1 space-y-0.5 overflow-hidden">
                             {dayCell.dayTasks.slice(0, 2).map((task) => (
@@ -599,12 +648,20 @@ export function DashboardCalendar({
                                 className={`truncate rounded-md px-1 py-0.5 text-[10px] font-medium ${
                                   task.isAtRisk || task.exceptionStatus === "OVERDUE"
                                     ? "bg-rose-50 text-rose-700"
-                                    : "bg-[#F8F9FC] text-[#525B6E]"
+                                    : task.isPieceWork
+                                      ? "bg-amber-50 text-amber-800"
+                                      : "bg-[#F8F9FC] text-[#525B6E]"
                                 }`}
                               >
-                                {task.title}
+                                {task.isPieceWork ? "[PW] " : ""}
+                                {task.title} · {task.clientName}
                               </div>
                             ))}
+                            {dayCell.dayTasks.length > 2 && (
+                              <div className="text-[10px] font-semibold text-[#4C499E]">
+                                +{dayCell.dayTasks.length - 2} more
+                              </div>
+                            )}
                             {dayCell.isNonOperational &&
                               dayCell.dayTasks.length === 0 && (
                                 <span className="block text-[9px] font-semibold text-slate-500">
@@ -650,12 +707,18 @@ export function DashboardCalendar({
               const isSelected = cell.dateKey === selectedDateKey;
               const isToday = cell.dateKey === todayKey;
               const hasTasks = cell.dayTasks.length > 0;
+              const hasPieceWork = cell.dayTasks.some((t) => t.isPieceWork);
+              const hasRisk = cell.dayTasks.some(
+                (t) => t.isAtRisk || t.exceptionStatus === "OVERDUE"
+              );
 
               return (
                 <button
                   key={cell.dateKey}
                   type="button"
-                  onClick={() => setSelectedDateKey(cell.dateKey!)}
+                  {...overlay.getCellInteractionProps(cell.dateKey, () =>
+                    setSelectedDateKey(cell.dateKey!)
+                  )}
                   className={`flex h-22 flex-col justify-between rounded-xl border p-2 text-left transition ${
                     isSelected
                       ? "border-[#4C499E] bg-[#EEF2FF] shadow-xs"
@@ -676,11 +739,25 @@ export function DashboardCalendar({
                     >
                       {cell.day}
                     </span>
-                    {hasTasks && (
-                      <span className="rounded-full bg-[#F2B705]/20 px-1.5 py-0.5 text-[10px] font-bold text-[#9A6B00]">
-                        {cell.dayTasks.length}
-                      </span>
-                    )}
+                    <div className="flex items-center gap-1">
+                      {hasPieceWork && (
+                        <span
+                          title="Includes piece-work"
+                          className="h-1.5 w-1.5 rounded-full bg-amber-500"
+                        />
+                      )}
+                      {hasRisk && (
+                        <span
+                          title="At-risk or overdue item"
+                          className="h-1.5 w-1.5 rounded-full bg-rose-500"
+                        />
+                      )}
+                      {hasTasks && (
+                        <span className="rounded-full bg-[#F2B705]/20 px-1.5 py-0.5 text-[10px] font-bold text-[#9A6B00]">
+                          {cell.dayTasks.length}
+                        </span>
+                      )}
+                    </div>
                   </div>
 
                   <div className="space-y-0.5 overflow-hidden">
@@ -688,12 +765,17 @@ export function DashboardCalendar({
                       <div
                         key={task.id}
                         className={`truncate rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
-                          isSelected
-                            ? "bg-white/90 text-[#4C499E]"
-                            : "bg-[#F8F9FC] text-[#525B6E]"
+                          task.isAtRisk || task.exceptionStatus === "OVERDUE"
+                            ? "bg-rose-50 text-rose-700"
+                            : task.isPieceWork
+                              ? "bg-amber-50 text-amber-800"
+                              : isSelected
+                                ? "bg-white/90 text-[#4C499E]"
+                                : "bg-[#F8F9FC] text-[#525B6E]"
                         }`}
                       >
-                        {task.title}
+                        {task.isPieceWork ? "[PW] " : ""}
+                        {task.title} · {task.clientName}
                       </div>
                     ))}
                     {cell.dayTasks.length > 2 && (
@@ -721,10 +803,19 @@ export function DashboardCalendar({
                 {selectedDateKey}
               </h3>
             </div>
-            <span className="rounded-full border border-slate-200 bg-white px-2.5 py-0.5 text-xs font-semibold text-[#4C499E]">
-              {selectedTasks.length}{" "}
-              {selectedTasks.length === 1 ? "task" : "tasks"}
-            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => overlay.openPinnedDay(selectedDateKey)}
+                className="rounded-full border border-indigo-200 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-[#4C499E] transition hover:bg-indigo-50"
+              >
+                Full Itinerary
+              </button>
+              <span className="rounded-full border border-slate-200 bg-white px-2.5 py-0.5 text-xs font-semibold text-[#4C499E]">
+                {selectedTasks.length}{" "}
+                {selectedTasks.length === 1 ? "task" : "tasks"}
+              </span>
+            </div>
           </div>
 
           <div className="mt-3 space-y-2.5">
@@ -899,6 +990,91 @@ export function DashboardCalendar({
           </div>
         </div>
       </div>
+
+      <DayItineraryOverlay
+        activeDay={overlay.activeDay}
+        popoverRef={overlay.popoverRef}
+        title={overlay.activeDay ? formatShortDateLabel(overlay.activeDay.dateKey) : ""}
+        subtitle={
+          overlay.activeDay
+            ? `${getWeekdayNameUtc(overlay.activeDay.dateKey)} · ${overlay.activeDay.dateKey}`
+            : undefined
+        }
+        itemCount={overlayTasks.length}
+        onClose={overlay.closeOverlay}
+        onMouseEnter={overlay.onPopoverMouseEnter}
+        onMouseLeave={overlay.onPopoverMouseLeave}
+      >
+        {overlayTasks.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-slate-200 bg-[#F8F9FC] px-3 py-4 text-center text-xs text-[#64748B]">
+            No tasks scheduled for this date within your visible scope.
+          </div>
+        ) : (
+          overlayTasks.map((task) => {
+            const trackMeta = getOperationalTrackMeta(task.operationalTrack);
+            const exMeta = getExceptionStatusMeta(task.exceptionStatus);
+            return (
+              <div
+                key={task.id}
+                className="rounded-xl border border-slate-200 bg-[#F8F9FC] p-3 text-xs"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <p className="font-bold text-[#1E2433]">{task.title}</p>
+                  <div className="flex flex-wrap items-center gap-1">
+                    {task.isPieceWork && (
+                      <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-800">
+                        Piece-Work
+                      </span>
+                    )}
+                    {task.requiredRole && (
+                      <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[10px] font-semibold text-[#4C499E]">
+                        {getEmployeeRoleScopeMeta(task.requiredRole)?.shortLabel ??
+                          task.requiredRole}
+                      </span>
+                    )}
+                    {trackMeta && (
+                      <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-semibold text-[#525B6E]">
+                        {trackMeta.shortLabel}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <p className="mt-1 font-medium text-[#4C499E]">
+                  {task.clientName}
+                  {task.platform ? ` · ${task.platform}` : ""}
+                  {task.contentType ? ` · ${task.contentType}` : ""}
+                  {task.productionCategory
+                    ? ` · ${getProductionCategoryLabel(task.productionCategory)}`
+                    : ""}
+                </p>
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px] text-[#64748B]">
+                  <span className="rounded bg-white px-1.5 py-0.5 border border-slate-200">
+                    Exec: {task.executionStatus}
+                  </span>
+                  {task.exceptionStatus && task.exceptionStatus !== "NONE" && exMeta && (
+                    <span
+                      className={`rounded-full border px-2 py-0.5 font-semibold ${exMeta.badgeStyle}`}
+                    >
+                      {exMeta.label}
+                    </span>
+                  )}
+                  <span>
+                    {task.assignedUsername
+                      ? `Assignee: @${task.assignedUsername}`
+                      : "Unassigned (Role Pool)"}
+                  </span>
+                </div>
+                <div className="mt-1.5 grid grid-cols-2 gap-1 text-[10px] text-[#64748B]">
+                  <span>Prod: {task.productionDeadline ?? "—"}</span>
+                  <span>Exec: {task.executionDate ?? "—"}</span>
+                  <span>Appr: {task.approvalDueDate ?? "—"}</span>
+                  <span>Pub: {task.publishDate ?? task.scheduleDate}</span>
+                </div>
+              </div>
+            );
+          })
+        )}
+      </DayItineraryOverlay>
     </section>
   );
 }

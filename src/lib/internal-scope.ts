@@ -1,6 +1,11 @@
 import { eq, inArray, or, type SQL } from "drizzle-orm";
 import { db } from "@/db";
 import { calendarTasks, clientAssignments } from "@/db/schema";
+import {
+  getRequiredRoleForTask,
+  normalizeEmployeeRoleScopes,
+  type EmployeeRoleScope,
+} from "@/lib/content-rollout";
 import type { ActiveSessionUser } from "@/lib/session-guard";
 
 export interface InternalScope {
@@ -98,4 +103,61 @@ export function canAccessClientId(
 ): boolean {
   if (scope.isAdmin) return true;
   return (scope.accessibleClientIds ?? []).includes(clientId);
+}
+
+/**
+ * Filters and deduplicates calendar tasks for a staff user's calendar/feed:
+ * - Admin sees all passed tasks across active companies.
+ * - Staff sees tasks directly assigned to them (assignedUserId === actorId) OR
+ *   tasks within their assigned client scope whose requiredRole matches one of their
+ *   assigned multi-role scopes, deduplicated by task ID.
+ */
+export function filterTasksForStaffCalendar<
+  T extends {
+    id: number;
+    assignedUserId: number | null;
+    requiredRole?: string | null;
+    stageKey?: string | null;
+    operationalTrack?: string | null;
+    contentType?: string | null;
+    cadenceSlot?: string | null;
+    approverRole?: string | null;
+  },
+>(
+  rows: readonly T[],
+  actor: Pick<ActiveSessionUser, "id" | "role" | "roleScopes" | "staffTrack">
+): T[] {
+  if (actor.role === "ADMIN") {
+    const seen = new Set<number>();
+    const out: T[] = [];
+    for (const row of rows) {
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      out.push(row);
+    }
+    return out;
+  }
+
+  const userScopes = new Set<EmployeeRoleScope>(
+    actor.roleScopes ??
+      normalizeEmployeeRoleScopes(undefined, actor.staffTrack)
+  );
+
+  const seen = new Set<number>();
+  const filtered: T[] = [];
+  for (const row of rows) {
+    if (seen.has(row.id)) continue;
+    const isDirectAssignee = row.assignedUserId === actor.id;
+    const taskRole = getRequiredRoleForTask(row);
+    const matchesMultiRole =
+      row.assignedUserId === null && userScopes.has(taskRole);
+
+    // If assigned to this user directly OR matches one of the staff user's multi-role scopes
+    // (when unassigned or within their client scope and not exclusively assigned to a different staff user)
+    if (isDirectAssignee || matchesMultiRole) {
+      seen.add(row.id);
+      filtered.push(row);
+    }
+  }
+  return filtered;
 }

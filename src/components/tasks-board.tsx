@@ -14,6 +14,7 @@ import {
   getEmployeeRoleScopeMeta,
   getExceptionStatusMeta,
   getOperationalTrackMeta,
+  getPreferredPieceWorkFridayDate,
   getProductionCategoryLabel,
   getRecommendedWeeklyScheduleDate,
   getRolloutDateForWeek,
@@ -143,6 +144,8 @@ interface ClientOption {
   productionPolicy?: ClientProductionPolicy | null;
   startDate?: string | null;
   endDate?: string | null;
+  sundayExceptionAllowed?: boolean;
+  holidayDates?: string[] | null;
 }
 
 interface StageOption {
@@ -364,6 +367,8 @@ export function TasksBoard({
         delayAttribution: DelayAttribution;
         isAtRisk: boolean;
         isAdminVerified: boolean;
+        isPieceWork: boolean;
+        requiredRole: string;
         rescheduleReason: string;
       }
     >
@@ -794,6 +799,8 @@ export function TasksBoard({
         delayAttribution: t.delayAttribution ?? "NONE",
         isAtRisk: Boolean(t.isAtRisk),
         isAdminVerified: Boolean(t.isAdminVerified),
+        isPieceWork: Boolean(t.isPieceWork),
+        requiredRole: t.requiredRole ?? "",
         rescheduleReason: "",
       }
     );
@@ -821,6 +828,8 @@ export function TasksBoard({
           delayAttribution: draft.delayAttribution,
           isAtRisk: draft.isAtRisk,
           isAdminVerified: draft.isAdminVerified,
+          isPieceWork: draft.isPieceWork,
+          requiredRole: draft.requiredRole || null,
           rescheduleReason: draft.rescheduleReason.trim() || undefined,
           acknowledgeConflicts,
         }),
@@ -1576,16 +1585,75 @@ export function TasksBoard({
               </select>
             </div>
 
-            <div className="flex items-end pb-1">
+            <div className="flex flex-col justify-end gap-1 pb-1">
               <label className="inline-flex items-center gap-2 rounded-xl border border-[#D8BE18]/50 bg-[#D8BE18]/10 px-3 py-2 text-xs font-semibold text-[#7A6600]">
                 <input
                   type="checkbox"
                   checked={isPieceWork}
-                  onChange={(e) => setIsPieceWork(e.target.checked)}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setIsPieceWork(checked);
+                    if (checked) {
+                      setProductionCategory("PIECE_WORK");
+                      setIsClientVisible(false);
+                      const activeClientObj = clientList.find(
+                        (c) => c.id === effectiveClientId
+                      );
+                      const refDate =
+                        executionDate ||
+                        productionDeadline ||
+                        publishDate ||
+                        activeClientObj?.startDate ||
+                        new Date().toISOString().slice(0, 10);
+                      const fri = getPreferredPieceWorkFridayDate(refDate, {
+                        sundayExceptionAllowed:
+                          activeClientObj?.sundayExceptionAllowed,
+                        holidayDates: activeClientObj?.holidayDates,
+                      });
+                      if (!executionDate) setExecutionDate(fri);
+                      if (!productionDeadline) {
+                        setProductionDeadline(addDaysYmd(fri, -1));
+                      }
+                      if (!publishDate) {
+                        setPublishDate(addDaysYmd(fri, 1));
+                      }
+                    } else {
+                      if (productionCategory === "PIECE_WORK") {
+                        setProductionCategory("MONTHLY_SHOOT");
+                      }
+                      setIsClientVisible(true);
+                    }
+                  }}
                   className="h-4 w-4 rounded border-slate-300 text-[#4C499E] focus:ring-[#4C499E]"
                 />
-                Friday Piece Work Integration
+                Piece-Work Custom Task (Friday Preferred · Internal Only)
               </label>
+              {isPieceWork && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const activeClientObj = clientList.find(
+                      (c) => c.id === effectiveClientId
+                    );
+                    const refDate =
+                      executionDate ||
+                      productionDeadline ||
+                      activeClientObj?.startDate ||
+                      new Date().toISOString().slice(0, 10);
+                    const fri = getPreferredPieceWorkFridayDate(refDate, {
+                      sundayExceptionAllowed:
+                        activeClientObj?.sundayExceptionAllowed,
+                      holidayDates: activeClientObj?.holidayDates,
+                    });
+                    setExecutionDate(fri);
+                    setProductionDeadline(addDaysYmd(fri, -1));
+                    setPublishDate(addDaysYmd(fri, 1));
+                  }}
+                  className="w-fit text-[11px] font-semibold text-[#4C499E] hover:underline"
+                >
+                  Snap dates to nearest operational Friday
+                </button>
+              )}
             </div>
           </div>
 
@@ -1643,11 +1711,14 @@ export function TasksBoard({
             <label className="inline-flex items-center gap-2 text-xs font-medium text-[#525B6E]">
               <input
                 type="checkbox"
-                checked={isClientVisible}
+                disabled={isPieceWork}
+                checked={isPieceWork ? false : isClientVisible}
                 onChange={(e) => setIsClientVisible(e.target.checked)}
-                className="h-4 w-4 rounded border-slate-300 text-[#4C499E] focus:ring-[#4C499E]"
+                className="h-4 w-4 rounded border-slate-300 text-[#4C499E] focus:ring-[#4C499E] disabled:opacity-50"
               />
-              Surface production progress &amp; Final Out on Client Portal
+              {isPieceWork
+                ? "Piece-work tasks are strictly hidden from End Clients (Admin & Staff only)"
+                : "Surface production progress & Final Out on Client Portal"}
             </label>
 
             <button
@@ -2437,25 +2508,98 @@ export function TasksBoard({
                               <>
                                 <div className="flex flex-wrap items-center justify-between gap-2">
                                   <p className="text-xs font-bold text-[#1E2433]">
-                                    4-Date Lifecycle, Rescheduling &amp; Exceptions
+                                    4-Date Lifecycle, Piece-Work &amp; Exceptions
                                   </p>
-                                  <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#1E2433]">
-                                    <input
-                                      type="checkbox"
-                                      checked={draft.isAdminVerified}
-                                      onChange={(e) =>
-                                        setTaskEditDraft((prev) => ({
-                                          ...prev,
-                                          [t.id]: {
-                                            ...draft,
-                                            isAdminVerified: e.target.checked,
-                                          },
-                                        }))
-                                      }
-                                      className="rounded border-slate-300 text-[#4C499E]"
-                                    />
-                                    Admin Verified (Portal Release)
-                                  </label>
+                                  <div className="flex flex-wrap items-center gap-3">
+                                    <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#7A6600]">
+                                      <input
+                                        type="checkbox"
+                                        checked={draft.isPieceWork}
+                                        onChange={(e) => {
+                                          const checked = e.target.checked;
+                                          const clientMeta = clientList.find(
+                                            (c) => c.id === t.clientId
+                                          );
+                                          let nextExec = draft.executionDate;
+                                          if (checked && !nextExec) {
+                                            nextExec =
+                                              getPreferredPieceWorkFridayDate(
+                                                draft.productionDeadline ||
+                                                  draft.publishDate ||
+                                                  clientMeta?.startDate ||
+                                                  t.scheduleDate,
+                                                {
+                                                  sundayExceptionAllowed:
+                                                    clientMeta?.sundayExceptionAllowed,
+                                                  holidayDates:
+                                                    clientMeta?.holidayDates,
+                                                }
+                                              );
+                                          }
+                                          setTaskEditDraft((prev) => ({
+                                            ...prev,
+                                            [t.id]: {
+                                              ...draft,
+                                              isPieceWork: checked,
+                                              executionDate: nextExec,
+                                            },
+                                          }));
+                                        }}
+                                        className="rounded border-slate-300 text-[#4C499E]"
+                                      />
+                                      Piece-Work (Internal Only · Fri Preferred)
+                                    </label>
+                                    {draft.isPieceWork && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          const clientMeta = clientList.find(
+                                            (c) => c.id === t.clientId
+                                          );
+                                          const fri =
+                                            getPreferredPieceWorkFridayDate(
+                                              draft.executionDate ||
+                                                draft.productionDeadline ||
+                                                clientMeta?.startDate ||
+                                                t.scheduleDate,
+                                              {
+                                                sundayExceptionAllowed:
+                                                  clientMeta?.sundayExceptionAllowed,
+                                                holidayDates:
+                                                  clientMeta?.holidayDates,
+                                              }
+                                            );
+                                          setTaskEditDraft((prev) => ({
+                                            ...prev,
+                                            [t.id]: {
+                                              ...draft,
+                                              executionDate: fri,
+                                            },
+                                          }));
+                                        }}
+                                        className="text-[11px] font-semibold text-[#4C499E] hover:underline"
+                                      >
+                                        Prefer Fri
+                                      </button>
+                                    )}
+                                    <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#1E2433]">
+                                      <input
+                                        type="checkbox"
+                                        checked={draft.isAdminVerified}
+                                        onChange={(e) =>
+                                          setTaskEditDraft((prev) => ({
+                                            ...prev,
+                                            [t.id]: {
+                                              ...draft,
+                                              isAdminVerified: e.target.checked,
+                                            },
+                                          }))
+                                        }
+                                        className="rounded border-slate-300 text-[#4C499E]"
+                                      />
+                                      Admin Verified (Portal Release)
+                                    </label>
+                                  </div>
                                 </div>
                                 <div className="grid gap-2 sm:grid-cols-4">
                                   <div>
@@ -2535,7 +2679,28 @@ export function TasksBoard({
                                     />
                                   </div>
                                 </div>
-                                <div className="grid gap-2 sm:grid-cols-4">
+                                <div className="grid gap-2 sm:grid-cols-5">
+                                  <select
+                                    aria-label="Required Role Scope"
+                                    value={draft.requiredRole}
+                                    onChange={(e) =>
+                                      setTaskEditDraft((prev) => ({
+                                        ...prev,
+                                        [t.id]: {
+                                          ...draft,
+                                          requiredRole: e.target.value,
+                                        },
+                                      }))
+                                    }
+                                    className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                                  >
+                                    <option value="">Auto Role</option>
+                                    {EMPLOYEE_ROLE_SCOPE_OPTIONS.map((opt) => (
+                                      <option key={opt.code} value={opt.code}>
+                                        {opt.shortLabel}
+                                      </option>
+                                    ))}
+                                  </select>
                                   <select
                                     aria-label="Exception Status"
                                     value={draft.exceptionStatus}

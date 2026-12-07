@@ -1250,6 +1250,24 @@ export function proposeNextValidOperationalDate(
 }
 
 /**
+ * Returns the nearest operational Friday on or after `referenceYmd` for piece-work defaults.
+ * Respects holidays and Sunday non-operational constraints via proposeNextValidOperationalDate.
+ */
+export function getPreferredPieceWorkFridayDate(
+  referenceYmd: string,
+  opts?: {
+    sundayExceptionAllowed?: boolean;
+    holidayDates?: readonly string[] | null;
+  }
+): string {
+  const clean = referenceYmd.slice(0, 10);
+  const dow = getUtcDayOfWeek(clean);
+  const daysUntilFri = dow === null ? 0 : (5 - dow + 7) % 7;
+  const candidateFriday = addDaysYmd(clean, daysUntilFri);
+  return proposeNextValidOperationalDate(candidateFriday, opts).suggestedDate;
+}
+
+/**
  * Finds the YYYY-MM-DD date for targetWeekday (0=Sun..6=Sat) within a given Content Month week (1-based)
  * starting at `baseStartYmd`.
  */
@@ -1353,9 +1371,9 @@ const STAGE_SOP_DEFAULTS: Record<
   PRE_PRODUCTION: {
     track: "CONTENT_STRATEGY",
     cadenceSlot: "WEEK1_WAVE2_PREP",
-    productionCategory: "PIECE_WORK",
+    productionCategory: "MONTHLY_SHOOT",
     waveType: "WAVE_2",
-    isPieceWork: true,
+    isPieceWork: false,
     weekday: 4, // Thu Wk N -> Tue Wk N+1 approval due
     weekOffset: 1,
     estimatedHours: 5,
@@ -1551,7 +1569,7 @@ export function buildStarterTasksForStages(params: {
       approverRole: sop?.approverRole ?? "ADMIN_THEN_CLIENT",
       publishDate: pubDate,
       finalOutStatus: "NOT_READY" as const,
-      isClientVisible: true,
+      isClientVisible: false,
       isAdminVerified: false,
       exceptionStatus: null,
       delayAttribution: "NONE" as const,
@@ -1613,7 +1631,7 @@ export function buildStarterTasksForStages(params: {
       approverRole: "ADMIN_THEN_CLIENT",
       publishDate: satPublish,
       finalOutStatus: "NOT_READY" as const,
-      isClientVisible: true,
+      isClientVisible: false,
       isAdminVerified: false,
       exceptionStatus: null,
       delayAttribution: "NONE" as const,
