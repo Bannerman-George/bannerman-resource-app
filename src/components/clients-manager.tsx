@@ -11,6 +11,7 @@ import {
   getContentCycleEndDate,
   getDefaultClientGroupForTier,
   getDefaultProductionPolicy,
+  getEmployeeRoleScopeMeta,
   getNextMondayYmd,
   getWeek3HandoverWindow,
   isMondayYmd,
@@ -1049,7 +1050,9 @@ export function ClientsManager({
                     return (
                       <option key={u.id} value={u.id}>
                         {u.username} ({u.role}
-                        {scopes.length > 0 ? ` · ${scopes.join(", ")}` : ""})
+                        {scopes.length > 0
+                          ? ` · ${scopes.map((s) => getEmployeeRoleScopeMeta(s)?.shortLabel ?? s).join(", ")}`
+                          : ""})
                       </option>
                     );
                   })}
@@ -1491,7 +1494,9 @@ export function ClientsManager({
                     return (
                       <option key={u.id} value={u.id}>
                         {u.username} ({u.role}
-                        {scopes.length > 0 ? ` · ${scopes.join(", ")}` : ""})
+                        {scopes.length > 0
+                          ? ` · ${scopes.map((s) => getEmployeeRoleScopeMeta(s)?.shortLabel ?? s).join(", ")}`
+                          : ""})
                       </option>
                     );
                   })}

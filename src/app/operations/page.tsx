@@ -12,6 +12,10 @@ import {
   statusUpdates,
   users,
 } from "@/db/schema";
+import {
+  getRequiredRoleForTask,
+  normalizeEmployeeRoleScopes,
+} from "@/lib/content-rollout";
 import { buildTaskAccessCondition, getInternalScope } from "@/lib/internal-scope";
 import { AuthGuardError, requireActiveUser } from "@/lib/session-guard";
 import { AppNavbar } from "@/components/app-navbar";
@@ -119,22 +123,34 @@ async function OperationsContent() {
 
   const taskOptions = rawTaskOptions.map((t) => ({
     ...t,
+    requiredRole: getRequiredRoleForTask({
+      requiredRole: t.requiredRole,
+      stageKey: t.stageKey,
+    }),
     approvalDueAt: t.approvalDueAt ? t.approvalDueAt.toISOString() : null,
     approvalDueDate: t.approvalDueDate ? String(t.approvalDueDate).slice(0, 10) : null,
     activityLog: Array.isArray(t.activityLog) ? t.activityLog : [],
   }));
 
-  const activeUsers = await db
-    .select({
-      id: users.id,
-      username: users.username,
-      staffTrack: users.staffTrack,
-      roleScopes: users.roleScopes,
-      weeklyCapacityHours: users.weeklyCapacityHours,
-    })
-    .from(users)
-    .where(and(eq(users.accountStatus, "ACTIVE"), ne(users.role, "CLIENT")))
-    .orderBy(asc(users.username));
+  const activeUsers = (
+    await db
+      .select({
+        id: users.id,
+        username: users.username,
+        staffTrack: users.staffTrack,
+        roleScopes: users.roleScopes,
+        weeklyCapacityHours: users.weeklyCapacityHours,
+      })
+      .from(users)
+      .where(and(eq(users.accountStatus, "ACTIVE"), ne(users.role, "CLIENT")))
+      .orderBy(asc(users.username))
+  ).map((u) => {
+    const normalized = normalizeEmployeeRoleScopes(u.roleScopes, u.staffTrack);
+    return {
+      ...u,
+      roleScopes: normalized.length > 0 ? normalized : u.roleScopes,
+    };
+  });
 
   const initialUpdates = await db
     .select({

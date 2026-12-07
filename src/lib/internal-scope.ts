@@ -122,6 +122,9 @@ export function filterTasksForStaffCalendar<
     contentType?: string | null;
     cadenceSlot?: string | null;
     approverRole?: string | null;
+    title?: string | null;
+    productionCategory?: string | null;
+    isPieceWork?: boolean | null;
   },
 >(
   rows: readonly T[],

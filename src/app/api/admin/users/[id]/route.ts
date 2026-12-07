@@ -14,9 +14,10 @@ import {
 import { AuthGuardError, requireActiveUser } from "@/lib/session-guard";
 import type { SessionAccountStatus, SessionRole } from "@/lib/auth";
 import {
+  expandRoleScopeToken,
+  isValidOrLegacyRoleScope,
   normalizeEmployeeRoleScopes,
   roleScopeToLegacyTrack,
-  VALID_EMPLOYEE_ROLE_SCOPES,
   type EmployeeRoleScope,
 } from "@/lib/content-rollout";
 
@@ -112,17 +113,22 @@ export async function PATCH(
       } else if (Array.isArray(rawBody.roleScopes)) {
         const cleaned = rawBody.roleScopes
           .filter((item: unknown): item is string => typeof item === "string")
-          .map((s: string) => s.trim().toUpperCase() as EmployeeRoleScope);
-        const invalid = cleaned.filter(
-          (s) => !VALID_EMPLOYEE_ROLE_SCOPES.has(s)
-        );
+          .map((s: string) => s.trim().toUpperCase())
+          .filter(Boolean);
+        const invalid = cleaned.filter((s) => !isValidOrLegacyRoleScope(s));
         if (invalid.length > 0) {
           return NextResponse.json(
             { error: `Invalid roleScopes value(s): ${invalid.join(", ")}` },
             { status: 400 }
           );
         }
-        parsedRoleScopes = Array.from(new Set(cleaned));
+        const normalizedSet = new Set<EmployeeRoleScope>();
+        for (const token of cleaned) {
+          for (const mapped of expandRoleScopeToken(token)) {
+            normalizedSet.add(mapped);
+          }
+        }
+        parsedRoleScopes = Array.from(normalizedSet);
         if (parsedStaffTrack === undefined) {
           parsedStaffTrack =
             parsedRoleScopes.length > 0

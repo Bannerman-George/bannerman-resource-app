@@ -4,6 +4,7 @@ import { connection } from "next/server";
 import { asc, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { clients, users } from "@/db/schema";
+import { normalizeEmployeeRoleScopes } from "@/lib/content-rollout";
 import { AuthGuardError, requireActiveUser } from "@/lib/session-guard";
 import { AppNavbar } from "@/components/app-navbar";
 import { AdminUsersTable } from "@/components/admin-users-table";
@@ -61,10 +62,14 @@ async function AdminContent() {
       .orderBy(asc(clients.name)),
   ]);
 
-  const serializedUsers = rows.map((u) => ({
-    ...u,
-    createdAt: u.createdAt.toISOString(),
-  }));
+  const serializedUsers = rows.map((u) => {
+    const normalized = normalizeEmployeeRoleScopes(u.roleScopes, u.staffTrack);
+    return {
+      ...u,
+      roleScopes: normalized.length > 0 ? normalized : u.roleScopes,
+      createdAt: u.createdAt.toISOString(),
+    };
+  });
 
   return (
     <div className="min-h-screen bg-[#F8F9FC] text-[#1E2433]">

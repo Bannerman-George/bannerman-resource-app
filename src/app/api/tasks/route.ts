@@ -13,6 +13,7 @@ import {
   getContentCycleWeekNumber,
   getPreferredPieceWorkFridayDate,
   getRequiredRoleForTask,
+  isValidOrLegacyRoleScope,
   OUT_OF_SCOPE_OPTIONS,
   resolveClientProductionPolicy,
   STANDARD_WORKFLOW_STAGES,
@@ -200,6 +201,7 @@ export async function GET(request: NextRequest) {
       );
       return {
         ...row,
+        requiredRole: getRequiredRoleForTask(row),
         clientRevisionCount,
         clientPolicy,
         finalOutHistory: history,
@@ -487,6 +489,17 @@ export async function POST(request: NextRequest) {
       }));
     }
 
+    if (
+      typeof body.requiredRole === "string" &&
+      body.requiredRole.trim() &&
+      !isValidOrLegacyRoleScope(body.requiredRole)
+    ) {
+      return NextResponse.json(
+        { error: `Invalid requiredRole value: ${body.requiredRole}` },
+        { status: 400 }
+      );
+    }
+
     const requiredRole = getRequiredRoleForTask({
       requiredRole:
         typeof body.requiredRole === "string" ? body.requiredRole : null,
@@ -496,6 +509,9 @@ export async function POST(request: NextRequest) {
         typeof body.contentType === "string" ? body.contentType.trim() : null,
       cadenceSlot,
       approverRole,
+      title,
+      productionCategory,
+      isPieceWork,
     });
     const prerequisiteTaskId =
       body.prerequisiteTaskId !== undefined &&

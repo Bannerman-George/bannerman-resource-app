@@ -2,6 +2,7 @@ import { NextResponse, connection } from "next/server";
 import { asc } from "drizzle-orm";
 import { db } from "@/db";
 import { users } from "@/db/schema";
+import { normalizeEmployeeRoleScopes } from "@/lib/content-rollout";
 import { AuthGuardError, requireActiveUser } from "@/lib/session-guard";
 
 export async function GET() {
@@ -27,7 +28,15 @@ export async function GET() {
       .from(users)
       .orderBy(asc(users.id));
 
-    return NextResponse.json({ users: rows });
+    const normalizedUsers = rows.map((u) => {
+      const normalized = normalizeEmployeeRoleScopes(u.roleScopes, u.staffTrack);
+      return {
+        ...u,
+        roleScopes: normalized.length > 0 ? normalized : u.roleScopes,
+      };
+    });
+
+    return NextResponse.json({ users: normalizedUsers });
   } catch (error) {
     if (error instanceof AuthGuardError) {
       return NextResponse.json({ error: error.message }, { status: error.status });

@@ -5,6 +5,7 @@ import { calendarTasks, clients, users } from "@/db/schema";
 import {
   DEFAULT_CONTENT_PREP_SUBACTIVITIES,
   getRequiredRoleForTask,
+  isValidOrLegacyRoleScope,
   OUT_OF_SCOPE_OPTIONS,
   parseYmdUtcMs,
   resolveClientProductionPolicy,
@@ -145,11 +146,45 @@ export async function PATCH(
           : null;
     }
 
-    if (body.requiredRole === null || typeof body.requiredRole === "string") {
-      updates.requiredRole =
-        typeof body.requiredRole === "string" && body.requiredRole.trim()
-          ? body.requiredRole.trim().toUpperCase()
-          : null;
+    if (body.requiredRole === null || body.requiredRole === "") {
+      updates.requiredRole = null;
+    } else if (typeof body.requiredRole === "string" && body.requiredRole.trim()) {
+      if (!isValidOrLegacyRoleScope(body.requiredRole)) {
+        return NextResponse.json(
+          { error: `Invalid requiredRole value: ${body.requiredRole}` },
+          { status: 400 }
+        );
+      }
+      updates.requiredRole = getRequiredRoleForTask({
+        requiredRole: body.requiredRole,
+        stageKey:
+          updates.stageKey !== undefined ? updates.stageKey : existing.stageKey,
+        operationalTrack:
+          updates.operationalTrack !== undefined
+            ? updates.operationalTrack
+            : existing.operationalTrack,
+        contentType:
+          updates.contentType !== undefined
+            ? updates.contentType
+            : existing.contentType,
+        cadenceSlot:
+          updates.cadenceSlot !== undefined
+            ? updates.cadenceSlot
+            : existing.cadenceSlot,
+        approverRole:
+          updates.approverRole !== undefined
+            ? updates.approverRole
+            : existing.approverRole,
+        title: updates.title !== undefined ? updates.title : existing.title,
+        productionCategory:
+          updates.productionCategory !== undefined
+            ? updates.productionCategory
+            : existing.productionCategory,
+        isPieceWork:
+          updates.isPieceWork !== undefined
+            ? updates.isPieceWork
+            : existing.isPieceWork,
+      });
     }
 
     if (body.prerequisiteTaskId === null || body.prerequisiteTaskId === "") {
@@ -516,6 +551,12 @@ export async function PATCH(
         updates.approverRole !== undefined
           ? updates.approverRole
           : existing.approverRole,
+      title: updates.title !== undefined ? updates.title : existing.title,
+      productionCategory: nextProdCategory,
+      isPieceWork:
+        updates.isPieceWork !== undefined
+          ? updates.isPieceWork
+          : existing.isPieceWork,
     });
 
     let evaluation = null;

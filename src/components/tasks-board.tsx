@@ -629,6 +629,7 @@ export function TasksBoard({
   function applyBasicDesigningPreset() {
     const activeClientObj = clientList.find((c) => c.id === effectiveClientId);
     setOperationalTrack("BASIC_DESIGNING");
+    setRequiredRole("DESIGNER_L1");
     setCadenceSlot("");
     setIsPieceWork(false);
     if (

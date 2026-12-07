@@ -12,9 +12,10 @@ import {
   users,
 } from "@/db/schema";
 import {
+  getRequiredRoleForTask,
+  normalizeEmployeeRoleScopes,
   resolveClientProductionPolicy,
   type DelayAttribution,
-  type EmployeeRoleScope,
   type ProductionCategory,
   type ReminderStage,
   type TaskExceptionStatus,
@@ -273,7 +274,17 @@ async function TasksContent() {
       ...t,
       productionCategory: (t.productionCategory ?? null) as ProductionCategory | null,
       waveType: (t.waveType ?? null) as WaveType | null,
-      requiredRole: (t.requiredRole ?? null) as EmployeeRoleScope | null,
+      requiredRole: getRequiredRoleForTask({
+        requiredRole: t.requiredRole,
+        stageKey: t.stageKey,
+        operationalTrack: t.operationalTrack,
+        contentType: t.contentType,
+        cadenceSlot: t.cadenceSlot,
+        approverRole: t.approverRole,
+        title: t.title,
+        productionCategory: t.productionCategory,
+        isPieceWork: t.isPieceWork,
+      }),
       exceptionStatus: (t.exceptionStatus ?? null) as TaskExceptionStatus | null,
       delayAttribution: (t.delayAttribution ?? null) as DelayAttribution | null,
       reminderStage: (t.reminderStage ?? null) as ReminderStage | null,
@@ -301,17 +312,28 @@ async function TasksContent() {
   });
 
   const activeUsers = isAdmin
-    ? await db
-        .select({
-          id: users.id,
-          username: users.username,
-          staffTrack: users.staffTrack,
-          roleScopes: users.roleScopes,
-          weeklyCapacityHours: users.weeklyCapacityHours,
-        })
-        .from(users)
-        .where(and(eq(users.accountStatus, "ACTIVE"), ne(users.role, "CLIENT")))
-        .orderBy(asc(users.username))
+    ? (
+        await db
+          .select({
+            id: users.id,
+            username: users.username,
+            staffTrack: users.staffTrack,
+            roleScopes: users.roleScopes,
+            weeklyCapacityHours: users.weeklyCapacityHours,
+          })
+          .from(users)
+          .where(and(eq(users.accountStatus, "ACTIVE"), ne(users.role, "CLIENT")))
+          .orderBy(asc(users.username))
+      ).map((u) => {
+        const normalized = normalizeEmployeeRoleScopes(
+          u.roleScopes,
+          u.staffTrack
+        );
+        return {
+          ...u,
+          roleScopes: normalized.length > 0 ? normalized : u.roleScopes,
+        };
+      })
     : [];
 
   return (

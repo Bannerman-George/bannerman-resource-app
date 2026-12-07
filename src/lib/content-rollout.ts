@@ -59,11 +59,15 @@ export type ReminderStage =
   | "OVERDUE";
 
 export type EmployeeRoleScope =
-  | "CONTENT_WRITING"
-  | "EDITING_AND_PRODUCTION"
-  | "DESIGNING"
-  | "PERFORMANCE_ANALYST"
-  | "ADMIN_OPERATIONS";
+  | "BRAND_STRATEGIST"
+  | "MARKETING_STRATEGIST"
+  | "SOCIAL_MEDIA_MANAGER"
+  | "DESIGNER_L1"
+  | "DESIGNER_L2"
+  | "CONTENT_WRITER"
+  | "PRODUCTION_MANAGER"
+  | "VIDEOGRAPHER"
+  | "VIDEO_EDITOR";
 
 export const EMPLOYEE_ROLE_SCOPE_OPTIONS: readonly {
   code: EmployeeRoleScope;
@@ -74,48 +78,85 @@ export const EMPLOYEE_ROLE_SCOPE_OPTIONS: readonly {
   legacyTrack: OperationalTrackKey | null;
 }[] = [
   {
-    code: "CONTENT_WRITING",
-    label: "Content Writing & Strategy",
-    shortLabel: "Content Writing",
+    code: "BRAND_STRATEGIST",
+    label: "Brand Strategist",
+    shortLabel: "Brand Strategist",
     description:
-      "Content writing, hooks, scripts, briefs, Wave 1 & Wave 2 strategy prep.",
-    badgeStyle: "border-indigo-200 bg-indigo-50 text-indigo-800",
+      "Brand positioning, profile optimization, content pillars, and next-cycle Wave 1 strategy.",
+    badgeStyle: "border-purple-200 bg-purple-50 text-purple-800",
     legacyTrack: "CONTENT_STRATEGY",
   },
   {
-    code: "EDITING_AND_PRODUCTION",
-    label: "Filming, Editing & Production",
-    shortLabel: "Editing & Prod",
+    code: "MARKETING_STRATEGIST",
+    label: "Marketing Strategist",
+    shortLabel: "Marketing Strategist",
     description:
-      "Monthly/Growth/Piece-work shoots, video editing, and Final Out prep.",
-    badgeStyle: "border-amber-200 bg-amber-50 text-amber-800",
-    legacyTrack: "EDITING_PRODUCTION",
+      "Campaign strategy, Wave performance analysis, Week 3 strategic direction, and funnel alignment.",
+    badgeStyle: "border-cyan-200 bg-cyan-50 text-cyan-800",
+    legacyTrack: "PERFORMANCE_ANALYSIS",
   },
   {
-    code: "DESIGNING",
-    label: "Designing (Posters & Visuals)",
-    shortLabel: "Designing",
-    description: "Posters, carousels, thumbnails, and supporting visual assets.",
-    badgeStyle: "border-fuchsia-200 bg-fuchsia-50 text-fuchsia-800",
-    legacyTrack: "BASIC_DESIGNING",
-  },
-  {
-    code: "PERFORMANCE_ANALYST",
-    label: "Performance Analyst & Rollout",
-    shortLabel: "Perf Analyst",
+    code: "SOCIAL_MEDIA_MANAGER",
+    label: "Social Media Manager",
+    shortLabel: "Social Media Mgr",
     description:
-      "Approval windows, reminders, overdue flags, scheduling approved content, and performance reporting.",
+      "Client approval windows, content confirmation, rollout scheduling, reminders, and cycle closeout.",
     badgeStyle: "border-emerald-200 bg-emerald-50 text-emerald-800",
     legacyTrack: "PERFORMANCE_ANALYSIS",
   },
   {
-    code: "ADMIN_OPERATIONS",
-    label: "Admin Operations & Gates",
-    shortLabel: "Admin Ops",
+    code: "DESIGNER_L1",
+    label: "Designer L1",
+    shortLabel: "Designer L1",
     description:
-      "Internal verification, conflict & exception resolution, portal release, and cycle closeout.",
-    badgeStyle: "border-slate-300 bg-slate-100 text-slate-800",
-    legacyTrack: null,
+      "Standard posters, carousels, thumbnails, and supporting visual deliverables.",
+    badgeStyle: "border-fuchsia-200 bg-fuchsia-50 text-fuchsia-800",
+    legacyTrack: "BASIC_DESIGNING",
+  },
+  {
+    code: "DESIGNER_L2",
+    label: "Designer L2",
+    shortLabel: "Designer L2",
+    description:
+      "Senior campaign key visuals, brand kits, multi-slide motion posters, and L2 design QA.",
+    badgeStyle: "border-pink-200 bg-pink-50 text-pink-800",
+    legacyTrack: "BASIC_DESIGNING",
+  },
+  {
+    code: "CONTENT_WRITER",
+    label: "Content Writer",
+    shortLabel: "Content Writer",
+    description:
+      "Hooks, video scripts, captions, Wave 1 & Wave 2 copy preparation, and content briefs.",
+    badgeStyle: "border-indigo-200 bg-indigo-50 text-indigo-800",
+    legacyTrack: "CONTENT_STRATEGY",
+  },
+  {
+    code: "PRODUCTION_MANAGER",
+    label: "Production Manager",
+    shortLabel: "Prod Manager",
+    description:
+      "Pre-production logistics, locations, equipment readiness, crew coordination, and Final Out QA.",
+    badgeStyle: "border-amber-200 bg-amber-50 text-amber-800",
+    legacyTrack: "EDITING_PRODUCTION",
+  },
+  {
+    code: "VIDEOGRAPHER",
+    label: "Videographer",
+    shortLabel: "Videographer",
+    description:
+      "Monthly retainer shoots, Growth shoots, extra shoots, and Friday piece-work filming.",
+    badgeStyle: "border-orange-200 bg-orange-50 text-orange-800",
+    legacyTrack: "EDITING_PRODUCTION",
+  },
+  {
+    code: "VIDEO_EDITOR",
+    label: "Video Editor",
+    shortLabel: "Video Editor",
+    description:
+      "Post-production reels and video editing, client revision cuts, and Thursday EOD edit delivery.",
+    badgeStyle: "border-rose-200 bg-rose-50 text-rose-800",
+    legacyTrack: "EDITING_PRODUCTION",
   },
 ];
 
@@ -123,23 +164,66 @@ export const VALID_EMPLOYEE_ROLE_SCOPES = new Set<EmployeeRoleScope>(
   EMPLOYEE_ROLE_SCOPE_OPTIONS.map((o) => o.code)
 );
 
+const LEGACY_ROLE_SCOPE_EXPANSION: Record<string, readonly EmployeeRoleScope[]> = {
+  CONTENT_WRITING: ["CONTENT_WRITER", "BRAND_STRATEGIST"],
+  CONTENT_STRATEGY: ["CONTENT_WRITER", "BRAND_STRATEGIST"],
+  EDITING_AND_PRODUCTION: ["PRODUCTION_MANAGER", "VIDEOGRAPHER", "VIDEO_EDITOR"],
+  EDITING_PRODUCTION: ["PRODUCTION_MANAGER", "VIDEOGRAPHER", "VIDEO_EDITOR"],
+  DESIGNING: ["DESIGNER_L1", "DESIGNER_L2"],
+  BASIC_DESIGNING: ["DESIGNER_L1", "DESIGNER_L2"],
+  PERFORMANCE_ANALYST: ["MARKETING_STRATEGIST", "SOCIAL_MEDIA_MANAGER"],
+  PERFORMANCE_ANALYSIS: ["MARKETING_STRATEGIST", "SOCIAL_MEDIA_MANAGER"],
+  ADMIN_OPERATIONS: ["PRODUCTION_MANAGER", "SOCIAL_MEDIA_MANAGER"],
+};
+
+export function expandRoleScopeToken(rawToken: string): EmployeeRoleScope[] {
+  const clean = rawToken.trim().toUpperCase();
+  if (VALID_EMPLOYEE_ROLE_SCOPES.has(clean as EmployeeRoleScope)) {
+    return [clean as EmployeeRoleScope];
+  }
+  const legacy = LEGACY_ROLE_SCOPE_EXPANSION[clean];
+  return legacy ? [...legacy] : [];
+}
+
+export function isValidOrLegacyRoleScope(rawToken: string): boolean {
+  const clean = rawToken.trim().toUpperCase();
+  return (
+    VALID_EMPLOYEE_ROLE_SCOPES.has(clean as EmployeeRoleScope) ||
+    Object.prototype.hasOwnProperty.call(LEGACY_ROLE_SCOPE_EXPANSION, clean)
+  );
+}
+
 export function getEmployeeRoleScopeMeta(code: string | null | undefined) {
   if (!code) return null;
-  return EMPLOYEE_ROLE_SCOPE_OPTIONS.find((o) => o.code === code) ?? null;
+  const clean = code.trim().toUpperCase();
+  const direct = EMPLOYEE_ROLE_SCOPE_OPTIONS.find((o) => o.code === clean);
+  if (direct) return direct;
+  const expanded = LEGACY_ROLE_SCOPE_EXPANSION[clean];
+  if (expanded && expanded.length > 0) {
+    return (
+      EMPLOYEE_ROLE_SCOPE_OPTIONS.find((o) => o.code === expanded[0]) ?? null
+    );
+  }
+  return null;
 }
 
 export function legacyTrackToRoleScope(
   track: string | null | undefined
 ): EmployeeRoleScope | null {
-  switch (track) {
+  if (!track) return null;
+  const clean = track.trim().toUpperCase();
+  if (VALID_EMPLOYEE_ROLE_SCOPES.has(clean as EmployeeRoleScope)) {
+    return clean as EmployeeRoleScope;
+  }
+  switch (clean) {
     case "CONTENT_STRATEGY":
-      return "CONTENT_WRITING";
+      return "CONTENT_WRITER";
     case "EDITING_PRODUCTION":
-      return "EDITING_AND_PRODUCTION";
+      return "VIDEO_EDITOR";
     case "BASIC_DESIGNING":
-      return "DESIGNING";
+      return "DESIGNER_L1";
     case "PERFORMANCE_ANALYSIS":
-      return "PERFORMANCE_ANALYST";
+      return "SOCIAL_MEDIA_MANAGER";
     default:
       return null;
   }
@@ -160,16 +244,16 @@ export function normalizeEmployeeRoleScopes(
   if (Array.isArray(rawScopes)) {
     for (const item of rawScopes) {
       if (typeof item === "string") {
-        const clean = item.trim().toUpperCase() as EmployeeRoleScope;
-        if (VALID_EMPLOYEE_ROLE_SCOPES.has(clean)) {
-          result.add(clean);
+        for (const mapped of expandRoleScopeToken(item)) {
+          result.add(mapped);
         }
       }
     }
   }
   if (result.size === 0 && legacyStaffTrack) {
-    const mapped = legacyTrackToRoleScope(legacyStaffTrack.trim().toUpperCase());
-    if (mapped) result.add(mapped);
+    for (const mapped of expandRoleScopeToken(legacyStaffTrack)) {
+      result.add(mapped);
+    }
   }
   return Array.from(result);
 }
@@ -181,6 +265,9 @@ export function getRequiredRoleForTask(input: {
   contentType?: string | null;
   cadenceSlot?: string | null;
   approverRole?: string | null;
+  title?: string | null;
+  productionCategory?: string | null;
+  isPieceWork?: boolean | null;
 }): EmployeeRoleScope {
   if (input.requiredRole) {
     const clean = input.requiredRole.trim().toUpperCase() as EmployeeRoleScope;
@@ -188,40 +275,177 @@ export function getRequiredRoleForTask(input: {
       return clean;
     }
   }
+
   const typeLower = (input.contentType ?? "").trim().toLowerCase();
-  if (
+  const titleLower = (input.title ?? "").trim().toLowerCase();
+  const combinedText = `${typeLower} ${titleLower}`.trim();
+
+  // Handle legacy DESIGNING token or poster/visual deliverables -> Designer L1 / Designer L2
+  const isDesignContext =
+    input.requiredRole?.trim().toUpperCase() === "DESIGNING" ||
     input.operationalTrack === "BASIC_DESIGNING" ||
     typeLower.includes("poster") ||
     typeLower.includes("graphic") ||
     typeLower.includes("design") ||
     typeLower.includes("carousel") ||
-    typeLower.includes("thumbnail")
+    typeLower.includes("thumbnail") ||
+    typeLower.includes("static") ||
+    typeLower.includes("visual");
+
+  if (isDesignContext) {
+    if (
+      combinedText.includes("l2") ||
+      combinedText.includes("senior") ||
+      combinedText.includes("brand kit") ||
+      combinedText.includes("key visual") ||
+      combinedText.includes("campaign master")
+    ) {
+      return "DESIGNER_L2";
+    }
+    return "DESIGNER_L1";
+  }
+
+  // Handle legacy role tokens deterministically using stage/cadence context
+  const legacyReq = input.requiredRole?.trim().toUpperCase();
+  if (legacyReq === "EDITING_AND_PRODUCTION") {
+    if (
+      input.stageKey === "SHOOT" ||
+      input.isPieceWork ||
+      input.cadenceSlot === "FRI_PIECE_WORK_SHOOT" ||
+      input.cadenceSlot === "MON_TUE_PERMANENT_SHOOT" ||
+      input.productionCategory === "EXTRA_SHOOT"
+    ) {
+      return "VIDEOGRAPHER";
+    }
+    if (input.stageKey === "PRE_PRODUCTION" || input.stageKey === "FINAL_OUT") {
+      return "PRODUCTION_MANAGER";
+    }
+    return "VIDEO_EDITOR";
+  }
+  if (legacyReq === "PERFORMANCE_ANALYST") {
+    if (
+      input.cadenceSlot === "WEEK3_SAT_STRATEGY" ||
+      input.cadenceSlot === "WEEK3_ANALYTICS_HANDOVER" ||
+      combinedText.includes("strategy") ||
+      combinedText.includes("analytics")
+    ) {
+      return "MARKETING_STRATEGIST";
+    }
+    return "SOCIAL_MEDIA_MANAGER";
+  }
+  if (legacyReq === "CONTENT_WRITING") {
+    if (
+      input.stageKey === "PROFILE_OPTIMIZATION" ||
+      input.cadenceSlot === "WEEK4_NEXT_CYCLE_WAVE1" ||
+      combinedText.includes("brand")
+    ) {
+      return "BRAND_STRATEGIST";
+    }
+    return "CONTENT_WRITER";
+  }
+  if (legacyReq === "ADMIN_OPERATIONS") {
+    return input.stageKey === "SCHEDULING" ||
+      input.cadenceSlot === "WEEK4_SAT_CLOSEOUT"
+      ? "SOCIAL_MEDIA_MANAGER"
+      : "PRODUCTION_MANAGER";
+  }
+
+  // 1. Explicit cadenceSlot / stageKey checks (higher priority than loose title keywords)
+  if (
+    input.cadenceSlot === "WEEK3_SAT_STRATEGY" ||
+    input.cadenceSlot === "WEEK3_ANALYTICS_HANDOVER"
   ) {
-    return "DESIGNING";
+    return "MARKETING_STRATEGIST";
   }
-  if (input.operationalTrack) {
-    const mapped = legacyTrackToRoleScope(input.operationalTrack);
-    if (mapped) return mapped;
+
+  if (
+    input.stageKey === "PROFILE_OPTIMIZATION" ||
+    input.cadenceSlot === "WEEK4_NEXT_CYCLE_WAVE1"
+  ) {
+    return "BRAND_STRATEGIST";
   }
-  switch (input.stageKey) {
-    case "PROFILE_OPTIMIZATION":
-    case "CONTENT_PREPARATION":
-    case "PRE_PRODUCTION":
-      return "CONTENT_WRITING";
-    case "SHOOT":
-    case "EDIT":
-    case "FINAL_OUT":
-      return "EDITING_AND_PRODUCTION";
-    case "CONTENT_CONFIRMATION":
-    case "SCHEDULING":
-      return "PERFORMANCE_ANALYST";
-    default:
-      break;
+
+  if (
+    input.stageKey === "CONTENT_CONFIRMATION" ||
+    input.stageKey === "SCHEDULING" ||
+    input.cadenceSlot === "SAT_DELIVERY_REPORT_EOD" ||
+    input.cadenceSlot === "WEEK4_SAT_CLOSEOUT"
+  ) {
+    return "SOCIAL_MEDIA_MANAGER";
   }
-  if (input.cadenceSlot === "WEEK4_SAT_CLOSEOUT" || input.approverRole === "ADMIN") {
-    return "ADMIN_OPERATIONS";
+
+  if (
+    input.cadenceSlot === "THU_PIECE_WORK_PREP" ||
+    input.stageKey === "PRE_PRODUCTION" ||
+    input.stageKey === "FINAL_OUT"
+  ) {
+    return "PRODUCTION_MANAGER";
   }
-  return "CONTENT_WRITING";
+
+  if (
+    input.stageKey === "SHOOT" ||
+    input.cadenceSlot === "MON_TUE_PERMANENT_SHOOT" ||
+    input.cadenceSlot === "FRI_PIECE_WORK_SHOOT" ||
+    input.productionCategory === "EXTRA_SHOOT" ||
+    (input.isPieceWork === true && input.stageKey !== "EDIT")
+  ) {
+    return "VIDEOGRAPHER";
+  }
+
+  if (input.stageKey === "EDIT" || input.cadenceSlot === "THU_PRIMARY_EDIT_EOD") {
+    return "VIDEO_EDITOR";
+  }
+
+  if (
+    input.stageKey === "CONTENT_PREPARATION" ||
+    input.cadenceSlot === "WEEK1_WAVE1_PREP" ||
+    input.cadenceSlot === "WED_PLAN_INITIATION" ||
+    input.cadenceSlot === "WEEK4_NEXT_CYCLE_WAVE2"
+  ) {
+    return "CONTENT_WRITER";
+  }
+
+  // 2. Fallback keyword & operational track heuristics for free-form custom tasks
+  if (
+    combinedText.includes("marketing strategy") ||
+    combinedText.includes("funnel") ||
+    combinedText.includes("analytics")
+  ) {
+    return "MARKETING_STRATEGIST";
+  }
+
+  if (
+    combinedText.includes("brand strategy") ||
+    combinedText.includes("positioning")
+  ) {
+    return "BRAND_STRATEGIST";
+  }
+
+  if (
+    combinedText.includes("pre-prod") ||
+    combinedText.includes("logistics")
+  ) {
+    return "PRODUCTION_MANAGER";
+  }
+
+  if (
+    input.operationalTrack === "EDITING_PRODUCTION" ||
+    combinedText.includes("reel") ||
+    combinedText.includes("video") ||
+    combinedText.includes("edit")
+  ) {
+    return "VIDEO_EDITOR";
+  }
+
+  if (input.operationalTrack === "PERFORMANCE_ANALYSIS") {
+    return "SOCIAL_MEDIA_MANAGER";
+  }
+
+  if (input.operationalTrack === "CONTENT_STRATEGY") {
+    return "CONTENT_WRITER";
+  }
+
+  return "CONTENT_WRITER";
 }
 
 export function getDependsOnStageKey(stageKey: string | null | undefined): string | null {
@@ -1526,11 +1750,10 @@ export function buildStarterTasksForStages(params: {
       getRecommendedWeeklyScheduleDate(cleanStart, 6, weekNumber + (sop?.waveType === "WAVE_1" || sop?.waveType === "WAVE_2" ? 1 : 0))
     );
     const prodCategory: ProductionCategory =
-      stage.stageKey === "PRE_PRODUCTION"
-        ? "PIECE_WORK"
-        : planTier === "GROWTH" && (stage.stageKey === "SHOOT" || stage.stageKey === "EDIT")
-          ? "GROWTH_SHOOT"
-          : sop?.productionCategory ?? "MONTHLY_SHOOT";
+      planTier === "GROWTH" &&
+      (stage.stageKey === "SHOOT" || stage.stageKey === "EDIT")
+        ? "GROWTH_SHOOT"
+        : sop?.productionCategory ?? "MONTHLY_SHOOT";
 
     return {
       clientId,
@@ -1547,6 +1770,9 @@ export function buildStarterTasksForStages(params: {
         operationalTrack: sop?.track ?? null,
         cadenceSlot: sop?.cadenceSlot ?? null,
         approverRole: sop?.approverRole ?? null,
+        title: `${stage.label} — ${clientName}`,
+        productionCategory: prodCategory,
+        isPieceWork: sop?.isPieceWork ?? false,
       }),
       dependsOnStageKey: getDependsOnStageKey(stage.stageKey),
       productionCategory: prodCategory,
@@ -1614,7 +1840,7 @@ export function buildStarterTasksForStages(params: {
       stageOrder: 5,
       operationalTrack: "EDITING_PRODUCTION",
       cadenceSlot: "FRI_PIECE_WORK_SHOOT",
-      requiredRole: "EDITING_AND_PRODUCTION",
+      requiredRole: "VIDEOGRAPHER",
       dependsOnStageKey: "PRE_PRODUCTION",
       productionCategory: "PIECE_WORK",
       waveType: "WAVE_2",
@@ -1663,7 +1889,7 @@ export function buildStarterTasksForStages(params: {
         stageOrder: 3,
         operationalTrack: "PERFORMANCE_ANALYSIS",
         cadenceSlot: "WEEK3_SAT_STRATEGY",
-        requiredRole: "PERFORMANCE_ANALYST",
+        requiredRole: "MARKETING_STRATEGIST",
         dependsOnStageKey: null,
         productionCategory: "MONTHLY_SHOOT",
         waveType: "MILESTONE",
@@ -1701,7 +1927,7 @@ export function buildStarterTasksForStages(params: {
         stageOrder: 2,
         operationalTrack: "CONTENT_STRATEGY",
         cadenceSlot: "WEEK4_NEXT_CYCLE_WAVE1",
-        requiredRole: "CONTENT_WRITING",
+        requiredRole: "BRAND_STRATEGIST",
         dependsOnStageKey: null,
         productionCategory: "MONTHLY_SHOOT",
         waveType: "WAVE_1",
@@ -1739,7 +1965,7 @@ export function buildStarterTasksForStages(params: {
         stageOrder: 4,
         operationalTrack: "CONTENT_STRATEGY",
         cadenceSlot: "WEEK4_NEXT_CYCLE_WAVE2",
-        requiredRole: "CONTENT_WRITING",
+        requiredRole: "CONTENT_WRITER",
         dependsOnStageKey: null,
         productionCategory: "MONTHLY_SHOOT",
         waveType: "WAVE_2",
@@ -1777,7 +2003,7 @@ export function buildStarterTasksForStages(params: {
         stageOrder: 8,
         operationalTrack: "PERFORMANCE_ANALYSIS",
         cadenceSlot: "WEEK4_SAT_CLOSEOUT",
-        requiredRole: "ADMIN_OPERATIONS",
+        requiredRole: "SOCIAL_MEDIA_MANAGER",
         dependsOnStageKey: "FINAL_OUT",
         productionCategory: "MONTHLY_SHOOT",
         waveType: "MILESTONE",

@@ -100,11 +100,7 @@ function userHasScope(
   user: SchedulerCandidateUser,
   requiredRole: EmployeeRoleScope
 ): boolean {
-  if (user.roleScopes.includes(requiredRole)) return true;
-  if (requiredRole === "ADMIN_OPERATIONS" && user.role === "ADMIN") {
-    return true;
-  }
-  return false;
+  return user.roleScopes.includes(requiredRole);
 }
 
 function isPhysicalShootTask(task: {

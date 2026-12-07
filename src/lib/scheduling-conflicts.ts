@@ -3,6 +3,7 @@ import { db } from "@/db";
 import { calendarTasks, clients, users } from "@/db/schema";
 import {
   addDaysYmd,
+  getRequiredRoleForTask,
   getUtcDayOfWeek,
   normalizeEmployeeRoleScopes,
   parseYmdUtcMs,
@@ -242,19 +243,23 @@ export async function evaluateTaskSchedulingConflicts(params: {
     if (assignee) {
       weeklyCapacityHours = assignee.weeklyCapacityHours;
       if (params.requiredRole) {
+        const effectiveRequiredRole = getRequiredRoleForTask({
+          requiredRole: params.requiredRole,
+          stageKey: params.stageKey,
+          contentType: params.contentType,
+          productionCategory: params.productionCategory,
+        });
         const scopes = normalizeEmployeeRoleScopes(
           assignee.roleScopes,
           assignee.staffTrack
         );
-        const matchesRole =
-          scopes.includes(params.requiredRole as never) ||
-          (params.requiredRole === "ADMIN_OPERATIONS" && assignee.role === "ADMIN");
+        const matchesRole = scopes.includes(effectiveRequiredRole);
         if (!matchesRole) {
           conflicts.push({
             code: "ROLE_SCOPE_MISMATCH",
             severity: "warning",
             field: "assignedUserId",
-            message: `${assignee.username} does not hold the required role scope (${params.requiredRole}).`,
+            message: `${assignee.username} does not hold the required role scope (${effectiveRequiredRole}).`,
           });
         }
       }

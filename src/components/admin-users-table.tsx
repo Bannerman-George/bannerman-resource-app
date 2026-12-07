@@ -497,7 +497,7 @@ export function AdminUsersTable({
                                   "border-slate-200 bg-[#EEF2FF] text-[#4C499E]"
                                 }`}
                               >
-                                {meta?.shortLabel ?? scope}
+                                {meta?.label ?? scope}
                               </span>
                             );
                           })}
@@ -593,7 +593,7 @@ export function AdminUsersTable({
                                     }`}
                                   >
                                     {active ? "✓ " : "+ "}
-                                    {opt.shortLabel}
+                                    {opt.label}
                                   </button>
                                 );
                               })}
