@@ -1,5 +1,7 @@
 @import "tailwindcss";
 
+@custom-variant dark (&:where(.dark, .dark *));
+
 :root {
   --background: #f8f9fc;
   --foreground: #1e2433;
@@ -8,6 +10,17 @@
   --brand-indigo: #4c499e;
   --brand-gold: #d8be18;
   --brand-coral: #e06d53;
+}
+
+html.dark {
+  color-scheme: dark;
+  --background: #0b1120;
+  --foreground: #f1f5f9;
+  --surface: #111827;
+  --border: #334155;
+  --brand-indigo: #818cf8;
+  --brand-gold: #facc15;
+  --brand-coral: #fb7185;
 }
 
 @theme inline {
@@ -23,7 +36,69 @@ body {
   font-family: var(--font-plus-jakarta), ui-sans-serif, system-ui, sans-serif;
 }
 
-/* Light agency scrollbar */
+/* Global Dark Mode surface, text, input & border adaptation */
+html.dark .bg-\[\#F8F9FC\],
+html.dark .bg-\[\#F8F9FC\]\/60,
+html.dark .bg-\[\#F8F9FC\]\/70,
+html.dark .bg-slate-50,
+html.dark .bg-slate-100,
+html.dark .bg-slate-100\/80 {
+  background-color: #0f172a !important;
+}
+
+html.dark .bg-white,
+html.dark .bg-white\/95,
+html.dark .bg-white\/90 {
+  background-color: #162033 !important;
+}
+
+html.dark .bg-\[\#EEF2FF\],
+html.dark .bg-\[\#EEF2FF\]\/50,
+html.dark .bg-\[\#EEF2FF\]\/60,
+html.dark .bg-\[\#EEF2FF\]\/70 {
+  background-color: #1e293b !important;
+}
+
+html.dark .border-slate-100,
+html.dark .border-slate-200,
+html.dark .border-slate-200\/70,
+html.dark .border-slate-200\/80,
+html.dark .border-slate-300 {
+  border-color: #334155 !important;
+}
+
+html.dark .text-\[\#1E2433\],
+html.dark .text-slate-900,
+html.dark .text-slate-800 {
+  color: #f1f5f9 !important;
+}
+
+html.dark .text-\[\#525B6E\],
+html.dark .text-\[\#64748B\],
+html.dark .text-slate-700,
+html.dark .text-slate-600,
+html.dark .text-slate-500 {
+  color: #cbd5e1 !important;
+}
+
+html.dark .text-\[\#4C499E\] {
+  color: #a5b4fc !important;
+}
+
+html.dark input:not([type="checkbox"]):not([type="radio"]),
+html.dark select,
+html.dark textarea {
+  background-color: #0f172a !important;
+  color: #f1f5f9 !important;
+  border-color: #475569 !important;
+}
+
+html.dark input::placeholder,
+html.dark textarea::placeholder {
+  color: #64748b !important;
+}
+
+/* Agency scrollbar */
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;
@@ -40,4 +115,16 @@ body {
 
 ::-webkit-scrollbar-thumb:hover {
   background: #94a3b8;
+}
+
+html.dark ::-webkit-scrollbar-track {
+  background: #0f172a;
+}
+
+html.dark ::-webkit-scrollbar-thumb {
+  background: #334155;
+}
+
+html.dark ::-webkit-scrollbar-thumb:hover {
+  background: #475569;
 }

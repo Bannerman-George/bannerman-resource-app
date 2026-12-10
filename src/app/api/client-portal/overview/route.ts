@@ -127,9 +127,11 @@ function mapTaskToPortalItem(
     status:
       t.executionStatus === "COMPLETE"
         ? ("PUBLISHED" as const)
-        : t.executionStatus === "IN_REVIEW"
+        : t.executionStatus === "SENT_FOR_REVIEW" ||
+            t.executionStatus === "IN_REVIEW"
           ? ("READY_FOR_REVIEW" as const)
-          : t.executionStatus === "PENDING"
+          : t.executionStatus === "IN_PROGRESS" ||
+              t.executionStatus === "PENDING"
             ? ("IN_PROGRESS" as const)
             : ("PLANNED" as const),
     sortOrder: t.id,
@@ -357,7 +359,10 @@ export async function GET(req: NextRequest) {
       ).length;
       const inProgressCount = stageTasks.filter(
         (t) =>
-          t.executionStatus === "PENDING" || t.executionStatus === "IN_REVIEW"
+          t.executionStatus === "IN_PROGRESS" ||
+          t.executionStatus === "SENT_FOR_REVIEW" ||
+          t.executionStatus === "PENDING" ||
+          t.executionStatus === "IN_REVIEW"
       ).length;
 
       return {
@@ -370,9 +375,10 @@ export async function GET(req: NextRequest) {
       };
     });
 
-    const pendingClientApprovalTasks = clientTasks.filter(
-      (t) => t.finalOutStatus === "PENDING_CLIENT_APPROVAL"
-    );
+    const pendingClientApprovalTasks: typeof clientTasks = [];
+    void finalOutApprovals;
+    void inArray;
+    void getStageLabel;
     const pendingTaskIds = pendingClientApprovalTasks.map((t) => t.id);
     const pendingRevisionRows =
       pendingTaskIds.length === 0

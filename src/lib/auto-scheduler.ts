@@ -276,15 +276,13 @@ export async function syncDownstreamHandoffs(params: {
     const client = clientById.get(task.clientId);
     if (!client || client.isArchived || client.cycleStatus === "CLOSED") continue;
 
-    const requiresClientApprovalGate =
+    const requiresInternalApprovalGate =
       task.stageKey === "SCHEDULING" || prereq.stageKey === "FINAL_OUT";
 
-    const prereqOverdueOrRevision =
-      prereq.exceptionStatus === "OVERDUE" ||
-      prereq.finalOutStatus === "ADMIN_CHANGES_REQUESTED" ||
-      prereq.finalOutStatus === "CLIENT_CHANGES_REQUESTED";
+    const prereqRevisionOrBlocked =
+      prereq.finalOutStatus === "ADMIN_CHANGES_REQUESTED";
 
-    const prereqSatisfied = requiresClientApprovalGate
+    const prereqSatisfied = requiresInternalApprovalGate
       ? prereq.isAdminVerified === true &&
         prereq.finalOutStatus === "APPROVED" &&
         prereq.approvedAt !== null
@@ -293,11 +291,8 @@ export async function syncDownstreamHandoffs(params: {
 
     const priorLog = Array.isArray(task.activityLog) ? task.activityLog : [];
 
-    if (prereqOverdueOrRevision) {
-      const nextNote =
-        prereq.exceptionStatus === "OVERDUE"
-          ? `Blocked: upstream "${prereq.title}" client approval is overdue (silence does not approve).`
-          : `Blocked: upstream "${prereq.title}" is in revision (${prereq.finalOutStatus}).`;
+    if (prereqRevisionOrBlocked) {
+      const nextNote = `Blocked: upstream "${prereq.title}" requires internal revisions (${prereq.finalOutStatus}).`;
       const needsUpdate =
         task.exceptionStatus !== "BLOCKED" ||
         !task.isAtRisk ||
@@ -382,8 +377,8 @@ export async function syncDownstreamHandoffs(params: {
           .where(eq(calendarTasks.id, task.id));
       }
     } else if (!prereqSatisfied && task.stageKey === "SCHEDULING" && task.exceptionStatus === null) {
-      // Keep scheduling gated until Final Out has Admin verification + explicit Client approval
-      const detail = `Awaiting upstream Admin + Client approval on "${prereq.title}" before scheduling/publishing.`;
+      // Keep scheduling gated until Final Out has internal Admin sign-off
+      const detail = `Awaiting internal Admin sign-off on "${prereq.title}" before scheduling/publishing.`;
       events.push({
         taskId: task.id,
         clientId: task.clientId,

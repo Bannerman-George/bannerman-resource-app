@@ -22,7 +22,9 @@ interface StatusUpdateItem {
   submittedByUsername: string;
   proposedStatus:
     | "HAVENT_INITIATED"
+    | "IN_PROGRESS"
     | "PENDING"
+    | "SENT_FOR_REVIEW"
     | "IN_REVIEW"
     | "COMPLETE";
   remarks: string;
@@ -1345,7 +1347,7 @@ export function OperationsPanel({
 
         {finalOutQueue.length === 0 ? (
           <p className="text-xs text-[#64748B]">
-            No Final Out deliverables currently awaiting Admin or Client review.
+            No Final Out deliverables currently awaiting internal Admin sign-off.
           </p>
         ) : (
           <div className="divide-y divide-slate-100 text-sm">
@@ -1406,7 +1408,7 @@ export function OperationsPanel({
                           onClick={() => decideFinalOut(item.id, "APPROVED")}
                           className="rounded-full bg-[#4C499E] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#3F3C87] disabled:opacity-50"
                         >
-                          Approve for Client
+                          Approve Final Out
                         </button>
                         <button
                           type="button"
@@ -1510,6 +1512,8 @@ export function OperationsPanel({
             className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20"
           >
             <option value="HAVENT_INITIATED">HAVENT_INITIATED</option>
+            <option value="IN_PROGRESS">IN_PROGRESS</option>
+            <option value="SENT_FOR_REVIEW">SENT_FOR_REVIEW</option>
             <option value="PENDING">PENDING</option>
             <option value="IN_REVIEW">IN_REVIEW</option>
             <option value="COMPLETE">COMPLETE</option>

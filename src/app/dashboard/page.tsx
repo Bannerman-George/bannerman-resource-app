@@ -164,6 +164,8 @@ async function DashboardContent() {
       clientName: clients.name,
       assignedUsername: assignee.username,
       title: calendarTasks.title,
+      description: calendarTasks.description,
+      contentDetails: calendarTasks.contentDetails,
       weekNumber: calendarTasks.weekNumber,
       platform: calendarTasks.platform,
       contentType: calendarTasks.contentType,

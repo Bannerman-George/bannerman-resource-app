@@ -177,6 +177,34 @@ export function ClientsManager({
   const [confirmDeleteClientId, setConfirmDeleteClientId] = useState<
     number | null
   >(null);
+  const [selectedClientIds, setSelectedClientIds] = useState<number[]>([]);
+  const [bulkClientDeletePreview, setBulkClientDeletePreview] = useState<{
+    clients: Array<{
+      id: number;
+      name: string;
+      timelineLabel: string;
+      planTier: string;
+      cascadedCounts: {
+        tasks: number;
+        monthlyPlans: number;
+        contentItems: number;
+        workflowStages: number;
+        assignments: number;
+        queries: number;
+        portalUsersRevoked: number;
+      };
+    }>;
+    totals: {
+      clients: number;
+      tasks: number;
+      monthlyPlans: number;
+      contentItems: number;
+      workflowStages: number;
+      assignments: number;
+      queries: number;
+      portalUsersRevoked: number;
+    };
+  } | null>(null);
 
   // Assignment form state
   const [selectedClientId, setSelectedClientId] = useState<number>(
@@ -598,6 +626,90 @@ export function ClientsManager({
       router.refresh();
     } catch {
       setMessage({ type: "error", text: "Network error deleting client." });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function toggleClientSelection(clientId: number) {
+    setSelectedClientIds((prev) =>
+      prev.includes(clientId)
+        ? prev.filter((id) => id !== clientId)
+        : [...prev, clientId]
+    );
+  }
+
+  async function openBulkDeleteClientsPreview() {
+    if (selectedClientIds.length === 0) return;
+    setBusy(true);
+    setMessage(null);
+    try {
+      const res = await fetch("/api/clients/bulk-delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clientIds: selectedClientIds, preview: true }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setMessage({
+          type: "error",
+          text: data.error || "Failed to load deletion preview.",
+        });
+        return;
+      }
+      setBulkClientDeletePreview({
+        clients: data.clients ?? [],
+        totals: data.totals,
+      });
+    } catch {
+      setMessage({
+        type: "error",
+        text: "Network error preparing bulk delete preview.",
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function confirmBulkDeleteClients() {
+    if (!bulkClientDeletePreview || selectedClientIds.length === 0) return;
+    setBusy(true);
+    setMessage(null);
+    try {
+      const res = await fetch("/api/clients/bulk-delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clientIds: selectedClientIds, preview: false }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setMessage({
+          type: "error",
+          text: data.error || "Bulk client deletion failed.",
+        });
+        return;
+      }
+      const deletedSet = new Set<number>(data.deletedIds ?? selectedClientIds);
+      setClientList((prev) => prev.filter((c) => !deletedSet.has(c.id)));
+      setAssignmentList((prev) =>
+        prev.filter((a) => !deletedSet.has(a.clientId))
+      );
+      setStagesList((prev) => prev.filter((s) => !deletedSet.has(s.clientId)));
+      if (workflowClientId && deletedSet.has(workflowClientId)) {
+        setWorkflowClientId(null);
+      }
+      setSelectedClientIds([]);
+      setBulkClientDeletePreview(null);
+      setMessage({
+        type: "success",
+        text: `Hard-deleted ${data.deletedCount ?? deletedSet.size} client(s) and their cascaded records.`,
+      });
+      router.refresh();
+    } catch {
+      setMessage({
+        type: "error",
+        text: "Network error performing bulk client delete.",
+      });
     } finally {
       setBusy(false);
     }
@@ -1549,6 +1661,28 @@ export function ClientsManager({
             {isAdmin ? "All Clients" : "Assigned Clients"}
           </h2>
           <div className="flex flex-wrap items-center gap-2">
+            {isAdmin && selectedClientIds.length > 0 && (
+              <div className="flex items-center gap-2 rounded-full border border-rose-200 bg-rose-50 px-3 py-1">
+                <span className="text-xs font-bold text-rose-700">
+                  {selectedClientIds.length} selected
+                </span>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={openBulkDeleteClientsPreview}
+                  className="rounded-full bg-rose-600 px-3 py-1 text-xs font-bold text-white hover:bg-rose-700 disabled:opacity-50"
+                >
+                  Delete Selected
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedClientIds([])}
+                  className="text-xs font-semibold text-[#525B6E] hover:underline"
+                >
+                  Clear
+                </button>
+              </div>
+            )}
             <select
               aria-label="Filter by SOP group"
               value={groupFilter}
@@ -1579,6 +1713,37 @@ export function ClientsManager({
             <table className="w-full border-collapse text-left text-sm">
               <thead>
                 <tr className="border-b border-slate-200 text-xs font-semibold uppercase tracking-wider text-[#64748B]">
+                  {isAdmin && (
+                    <th className="py-3 pr-2 w-8">
+                      <input
+                        type="checkbox"
+                        aria-label="Select all visible clients"
+                        checked={(() => {
+                          const visible = clientList.filter(
+                            (c) =>
+                              groupFilter === "ALL" || c.clientGroup === groupFilter
+                          );
+                          return (
+                            visible.length > 0 &&
+                            visible.every((c) => selectedClientIds.includes(c.id))
+                          );
+                        })()}
+                        onChange={(e) => {
+                          const visibleIds = clientList
+                            .filter(
+                              (c) =>
+                                groupFilter === "ALL" ||
+                                c.clientGroup === groupFilter
+                            )
+                            .map((c) => c.id);
+                          setSelectedClientIds(
+                            e.target.checked ? visibleIds : []
+                          );
+                        }}
+                        className="h-4 w-4 rounded border-slate-300 text-[#4C499E]"
+                      />
+                    </th>
+                  )}
                   <th className="py-3 pr-4">Client &amp; SOP Group</th>
                   <th className="py-3 px-4">Plan &amp; Workflow</th>
                   <th className="py-3 px-4">Content Month Window</th>
@@ -1601,6 +1766,17 @@ export function ClientsManager({
 
                   return (
                     <tr key={c.id} className="hover:bg-[#F8F9FC]/70">
+                      {isAdmin && (
+                        <td className="py-3.5 pr-2 align-top">
+                          <input
+                            type="checkbox"
+                            aria-label={`Select ${c.name}`}
+                            checked={selectedClientIds.includes(c.id)}
+                            onChange={() => toggleClientSelection(c.id)}
+                            className="mt-1 h-4 w-4 rounded border-slate-300 text-[#4C499E]"
+                          />
+                        </td>
+                      )}
                       <td className="py-3.5 pr-4 font-semibold text-[#1E2433]">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span>{c.name}</span>
@@ -2264,6 +2440,80 @@ export function ClientsManager({
           </div>
         )}
       </div>
+
+      {isAdmin && bulkClientDeletePreview && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm Bulk Hard Delete Clients"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs"
+        >
+          <div className="w-full max-w-xl rounded-2xl border border-rose-200 bg-white p-6 shadow-2xl space-y-4">
+            <div>
+              <p className="text-[11px] font-bold uppercase tracking-wider text-rose-600">
+                Permanent Bulk Hard Delete
+              </p>
+              <h3 className="mt-1 text-lg font-bold text-[#1E2433]">
+                Confirm Hard Deletion of{" "}
+                {bulkClientDeletePreview.totals.clients} Client(s)
+              </h3>
+              <p className="mt-1 text-xs text-[#525B6E]">
+                This action permanently deletes the selected client workspaces and cascades all child records:
+              </p>
+            </div>
+
+            <div className="max-h-64 overflow-y-auto rounded-xl border border-slate-200 bg-[#F8F9FC] p-3 space-y-2">
+              {bulkClientDeletePreview.clients.map((c) => (
+                <div
+                  key={c.id}
+                  className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
+                >
+                  <p className="font-bold text-[#1E2433]">
+                    {c.name}{" "}
+                    <span className="font-normal text-[#64748B]">
+                      ({c.planTier} · {c.timelineLabel})
+                    </span>
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-[#525B6E]">
+                    Cascades: {c.cascadedCounts.tasks} task(s),{" "}
+                    {c.cascadedCounts.monthlyPlans} plan(s),{" "}
+                    {c.cascadedCounts.contentItems} content item(s),{" "}
+                    {c.cascadedCounts.workflowStages} stage(s),{" "}
+                    {c.cascadedCounts.assignments} assignment(s),{" "}
+                    {c.cascadedCounts.portalUsersRevoked} portal user(s) revoked
+                  </p>
+                </div>
+              ))}
+            </div>
+
+            <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-800">
+              Total impact: {bulkClientDeletePreview.totals.clients} client(s),{" "}
+              {bulkClientDeletePreview.totals.tasks} tasks,{" "}
+              {bulkClientDeletePreview.totals.monthlyPlans} monthly plans,{" "}
+              {bulkClientDeletePreview.totals.portalUsersRevoked} portal accounts revoked.
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setBulkClientDeletePreview(null)}
+                className="rounded-full border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-[#525B6E] hover:bg-slate-100 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={confirmBulkDeleteClients}
+                className="rounded-full bg-rose-600 px-5 py-2 text-xs font-bold text-white hover:bg-rose-700 disabled:opacity-50"
+              >
+                {busy ? "Deleting..." : "Confirm Hard Delete"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

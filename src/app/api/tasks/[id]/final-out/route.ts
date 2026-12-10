@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { desc, eq } from "drizzle-orm";
 import { db } from "@/db";
-import { calendarTasks, finalOutApprovals } from "@/db/schema";
+import { calendarTasks, clients, finalOutApprovals } from "@/db/schema";
 import { canAccessTaskRecord, getInternalScope } from "@/lib/internal-scope";
+import { notifyAdminsForTaskReview } from "@/lib/notifications";
 import { AuthGuardError, requireInternalUser } from "@/lib/session-guard";
 
 export async function POST(
@@ -32,12 +33,15 @@ export async function POST(
       .select({
         id: calendarTasks.id,
         clientId: calendarTasks.clientId,
+        clientName: clients.name,
+        title: calendarTasks.title,
         assignedUserId: calendarTasks.assignedUserId,
         finalOutAssetUrl: calendarTasks.finalOutAssetUrl,
         versionNumber: calendarTasks.versionNumber,
         activityLog: calendarTasks.activityLog,
       })
       .from(calendarTasks)
+      .innerJoin(clients, eq(calendarTasks.clientId, clients.id))
       .where(eq(calendarTasks.id, taskId))
       .limit(1);
 
@@ -73,7 +77,7 @@ export async function POST(
         exceptionStatus: "AWAITING_INTERNAL_REVIEW",
         reminderStage: "NONE",
         isAtRisk: false,
-        executionStatus: "IN_REVIEW",
+        executionStatus: "SENT_FOR_REVIEW",
         calendarColorState: "PENDING",
         approvedAt: null,
         activityLog: [
@@ -105,6 +109,16 @@ export async function POST(
         remarks,
       })
       .returning();
+
+    await notifyAdminsForTaskReview({
+      actorId: actor.id,
+      actorUsername: actor.username,
+      clientId: existing.clientId,
+      clientName: existing.clientName,
+      taskId,
+      taskTitle: existing.title,
+      remarks,
+    });
 
     return NextResponse.json(
       { task: updatedTask, approvalEvent },

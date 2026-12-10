@@ -1,7 +1,9 @@
 import Image from "next/image";
 import Link from "next/link";
 import { InactivityGuard } from "@/components/inactivity-guard";
+import { NotificationsDrawer } from "@/components/notifications-drawer";
 import { SignOutButton } from "@/components/sign-out-button";
+import { ThemeToggle } from "@/components/theme-toggle";
 
 export function BannermanMark({ className = "h-8 w-8" }: { className?: string }) {
   return (
@@ -58,7 +60,9 @@ export function AppNavbar({ active, username, role }: AppNavbarProps) {
       <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-4 py-3 sm:px-8">
         <div className="flex items-center gap-6">
           <Link href="/dashboard" className="flex items-center gap-2.5 group">
-            <BannermanLogo className="h-8 w-auto transition-transform group-hover:scale-[1.02]" />
+            <span className="inline-flex items-center dark:rounded-lg dark:bg-white/95 dark:px-2 dark:py-0.5">
+              <BannermanLogo className="h-8 w-auto transition-transform group-hover:scale-[1.02]" />
+            </span>
             <span className="hidden rounded-full bg-[#EEF2FF] px-2 py-0.5 text-[10px] font-bold uppercase tracking-widest text-[#4C499E] sm:inline-block">
               IRM
             </span>
@@ -84,7 +88,9 @@ export function AppNavbar({ active, username, role }: AppNavbarProps) {
           </nav>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2.5">
+          <NotificationsDrawer />
+          <ThemeToggle />
           <div className="hidden items-center gap-2 rounded-full border border-slate-200 bg-[#F8F9FC] px-3 py-1.5 sm:flex">
             <span className="h-2 w-2 rounded-full bg-emerald-500" />
             <span className="text-xs font-semibold text-[#1E2433]">{username}</span>

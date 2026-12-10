@@ -2,16 +2,19 @@ import { NextRequest, NextResponse, connection } from "next/server";
 import { alias } from "drizzle-orm/pg-core";
 import { desc, eq } from "drizzle-orm";
 import { db } from "@/db";
-import { calendarTasks, statusUpdates, users } from "@/db/schema";
+import { calendarTasks, clients, statusUpdates, users } from "@/db/schema";
 import {
   buildTaskAccessCondition,
   canAccessTaskRecord,
   getInternalScope,
 } from "@/lib/internal-scope";
+import { notifyAdminsForTaskReview } from "@/lib/notifications";
 import { AuthGuardError, requireInternalUser } from "@/lib/session-guard";
 
 const VALID_PROPOSED = new Set([
   "HAVENT_INITIATED",
+  "IN_PROGRESS",
+  "SENT_FOR_REVIEW",
   "PENDING",
   "IN_REVIEW",
   "COMPLETE",
@@ -91,9 +94,12 @@ export async function POST(request: NextRequest) {
       .select({
         id: calendarTasks.id,
         clientId: calendarTasks.clientId,
+        clientName: clients.name,
+        title: calendarTasks.title,
         assignedUserId: calendarTasks.assignedUserId,
       })
       .from(calendarTasks)
+      .innerJoin(clients, eq(calendarTasks.clientId, clients.id))
       .where(eq(calendarTasks.id, taskId))
       .limit(1);
 
@@ -120,6 +126,21 @@ export async function POST(request: NextRequest) {
         reviewStatus: "PENDING_REVIEW",
       })
       .returning();
+
+    if (
+      proposedStatus === "SENT_FOR_REVIEW" ||
+      proposedStatus === "IN_REVIEW"
+    ) {
+      await notifyAdminsForTaskReview({
+        actorId: actor.id,
+        actorUsername: actor.username,
+        clientId: taskRow.clientId,
+        clientName: taskRow.clientName,
+        taskId,
+        taskTitle: taskRow.title,
+        remarks,
+      });
+    }
 
     return NextResponse.json({ statusUpdate: created }, { status: 201 });
   } catch (error) {

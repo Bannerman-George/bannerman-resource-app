@@ -58,6 +58,61 @@ export type ReminderStage =
   | "DUE_DATE"
   | "OVERDUE";
 
+export type ExecutionStatusCode =
+  | "HAVENT_INITIATED"
+  | "IN_PROGRESS"
+  | "SENT_FOR_REVIEW"
+  | "PENDING"
+  | "IN_REVIEW"
+  | "COMPLETE";
+
+export function normalizeExecutionStatus(
+  status: string | null | undefined
+): "HAVENT_INITIATED" | "IN_PROGRESS" | "SENT_FOR_REVIEW" | "COMPLETE" {
+  switch (status) {
+    case "COMPLETE":
+      return "COMPLETE";
+    case "SENT_FOR_REVIEW":
+    case "IN_REVIEW":
+      return "SENT_FOR_REVIEW";
+    case "IN_PROGRESS":
+    case "PENDING":
+      return "IN_PROGRESS";
+    default:
+      return "HAVENT_INITIATED";
+  }
+}
+
+export function getExecutionStatusMeta(status: string | null | undefined) {
+  const canonical = normalizeExecutionStatus(status);
+  switch (canonical) {
+    case "COMPLETE":
+      return {
+        canonical,
+        label: "COMPLETE",
+        badgeStyle: "border-emerald-200 bg-emerald-50 text-emerald-700",
+      };
+    case "SENT_FOR_REVIEW":
+      return {
+        canonical,
+        label: "SENT_FOR_REVIEW",
+        badgeStyle: "border-amber-200 bg-amber-50 text-amber-800",
+      };
+    case "IN_PROGRESS":
+      return {
+        canonical,
+        label: "IN_PROGRESS",
+        badgeStyle: "border-[#4C499E]/30 bg-[#EEF2FF] text-[#4C499E]",
+      };
+    default:
+      return {
+        canonical,
+        label: "HAVENT_INITIATED",
+        badgeStyle: "border-slate-200 bg-slate-100 text-slate-600",
+      };
+  }
+}
+
 export type EmployeeRoleScope =
   | "BRAND_STRATEGIST"
   | "MARKETING_STRATEGIST"

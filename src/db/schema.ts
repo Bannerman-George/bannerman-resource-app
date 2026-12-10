@@ -71,6 +71,8 @@ export const calendarColorStateEnum = pgEnum("calendar_color_state", [
 
 export const executionStatusEnum = pgEnum("execution_status", [
   "HAVENT_INITIATED",
+  "IN_PROGRESS",
+  "SENT_FOR_REVIEW",
   "PENDING",
   "IN_REVIEW",
   "COMPLETE",
@@ -542,3 +544,38 @@ export const handoverRequests = pgTable("handover_requests", {
     .notNull()
     .defaultNow(),
 });
+
+export const notifications = pgTable(
+  "notifications",
+  {
+    id: serial("id").primaryKey(),
+    recipientUserId: integer("recipient_user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    actorUserId: integer("actor_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    clientId: integer("client_id").references(() => clients.id, {
+      onDelete: "cascade",
+    }),
+    taskId: integer("task_id").references(() => calendarTasks.id, {
+      onDelete: "cascade",
+    }),
+    type: text("type").notNull(),
+    title: text("title").notNull(),
+    message: text("message").notNull(),
+    linkHref: text("link_href"),
+    isRead: boolean("is_read").notNull().default(false),
+    readAt: timestamp("read_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("notifications_recipient_read_idx").on(
+      table.recipientUserId,
+      table.isRead,
+      table.createdAt
+    ),
+  ]
+);

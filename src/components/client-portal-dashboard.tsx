@@ -8,6 +8,7 @@ import {
 } from "@/components/day-itinerary-overlay";
 import { InactivityGuard } from "@/components/inactivity-guard";
 import { SignOutButton } from "@/components/sign-out-button";
+import { ThemeToggle } from "@/components/theme-toggle";
 import {
   buildCrossMonthCycleDates,
   formatShortDateLabel,
@@ -257,14 +258,6 @@ export default function ClientPortalDashboard({
   });
   const [isNextPlanModalOpen, setIsNextPlanModalOpen] = useState(false);
 
-  // Plan decision states
-  const [feedbackText, setFeedbackText] = useState("");
-  const [submittingDecision, setSubmittingDecision] = useState(false);
-  const [decisionMessage, setDecisionMessage] = useState<{
-    type: "success" | "error";
-    text: string;
-  } | null>(null);
-
   // Queries states
   const [queries, setQueries] = useState<ClientQuery[]>([]);
   const [loadingQueries, setLoadingQueries] = useState(true);
@@ -276,45 +269,6 @@ export default function ClientPortalDashboard({
     type: "success" | "error";
     text: string;
   } | null>(null);
-
-  // Final Out client deliverable decision states
-  const [deliverableRemarkByTask, setDeliverableRemarkByTask] = useState<
-    Record<number, string>
-  >({});
-  const [submittingDeliverableId, setSubmittingDeliverableId] = useState<
-    number | null
-  >(null);
-  const [deliverableAlert, setDeliverableAlert] = useState<{
-    type: "success" | "error";
-    text: string;
-  } | null>(null);
-
-  const loadOverview = useCallback(async (targetY: number, targetM: number) => {
-    setLoadingOverview(true);
-    setOverviewError(null);
-    try {
-      const res = await fetch(
-        `/api/client-portal/overview?year=${targetY}&month=${targetM}`,
-        { cache: "no-store" }
-      );
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Failed to load content calendar.");
-      }
-      setOverview(data);
-      if (data.nextMonthPlan?.plan?.clientFeedback) {
-        setFeedbackText(data.nextMonthPlan.plan.clientFeedback);
-      } else {
-        setFeedbackText("");
-      }
-    } catch (err) {
-      setOverviewError(
-        err instanceof Error ? err.message : "Failed to load overview."
-      );
-    } finally {
-      setLoadingOverview(false);
-    }
-  }, []);
 
   const loadQueries = useCallback(async () => {
     setLoadingQueries(true);
@@ -346,11 +300,6 @@ export default function ClientPortalDashboard({
         }
         setOverview(data);
         setOverviewError(null);
-        if (data.nextMonthPlan?.plan?.clientFeedback) {
-          setFeedbackText(data.nextMonthPlan.plan.clientFeedback);
-        } else {
-          setFeedbackText("");
-        }
       } catch (err) {
         if (active) {
           setOverviewError(
@@ -537,47 +486,6 @@ export default function ClientPortalDashboard({
     setSelectedDate(`${y}-${pad2(m)}-${pad2(d)}`);
   };
 
-  const handlePlanDecision = async (
-    decision: "APPROVED" | "CHANGES_REQUESTED"
-  ) => {
-    const plan = overview?.nextMonthPlan.plan;
-    if (!plan) return;
-
-    setSubmittingDecision(true);
-    setDecisionMessage(null);
-    try {
-      const res = await fetch(`/api/client-portal/plans/${plan.id}/decision`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          decision,
-          feedback: feedbackText,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Unable to submit decision.");
-      }
-      setDecisionMessage({
-        type: "success",
-        text:
-          decision === "APPROVED"
-            ? "Next month's content itinerary has been approved."
-            : data.overRevisionLimit
-              ? `Change request sent (revision #${data.revisionCount}; exceeds included ${data.includedRevisionRounds} review rounds — extra-scope policy may apply).`
-              : "Change request sent to the Bannerman team.",
-      });
-      await loadOverview(year, month);
-    } catch (err) {
-      setDecisionMessage({
-        type: "error",
-        text: err instanceof Error ? err.message : "Action failed.",
-      });
-    } finally {
-      setSubmittingDecision(false);
-    }
-  };
-
   const handleCreateQuery = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!querySubject.trim() || !queryMessage.trim()) return;
@@ -619,46 +527,6 @@ export default function ClientPortalDashboard({
     }
   };
 
-  const handleDeliverableDecision = async (
-    taskId: number,
-    decision: "APPROVED" | "CHANGES_REQUESTED"
-  ) => {
-    setSubmittingDeliverableId(taskId);
-    setDeliverableAlert(null);
-    try {
-      const res = await fetch(`/api/client-portal/tasks/${taskId}/decision`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          decision,
-          remarks: deliverableRemarkByTask[taskId] ?? "",
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Unable to submit deliverable decision.");
-      }
-      setDeliverableRemarkByTask((prev) => ({ ...prev, [taskId]: "" }));
-      setDeliverableAlert({
-        type: "success",
-        text:
-          decision === "APPROVED"
-            ? "Deliverable approved for Scheduling!"
-            : data.overRevisionLimit
-              ? `Revision request sent (revision #${data.clientRevisionCount}; exceeds included ${data.includedRevisionRounds} review rounds — extra-scope terms apply).`
-              : "Revision request sent back to the Bannerman production team.",
-      });
-      await loadOverview(year, month);
-    } catch (err) {
-      setDeliverableAlert({
-        type: "error",
-        text: err instanceof Error ? err.message : "Decision failed.",
-      });
-    } finally {
-      setSubmittingDeliverableId(null);
-    }
-  };
-
   const nextPlan = overview?.nextMonthPlan.plan ?? null;
   const nextPeriodLabel = overview
     ? formatMonthTitle(
@@ -683,7 +551,9 @@ export default function ClientPortalDashboard({
         <div className="mx-auto max-w-7xl px-4 py-4 sm:px-6 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div>
             <div className="flex flex-wrap items-center gap-2.5">
-              <BannermanLogo className="h-8 w-auto" />
+              <span className="inline-flex items-center dark:rounded-lg dark:bg-white/95 dark:px-2 dark:py-0.5">
+                <BannermanLogo className="h-8 w-auto" />
+              </span>
               <span className="rounded-full bg-[#4C499E] px-2.5 py-0.5 text-[11px] font-semibold text-white">
                 Client Portal
               </span>
@@ -709,7 +579,6 @@ export default function ClientPortalDashboard({
               <button
                 type="button"
                 onClick={() => {
-                  setDecisionMessage(null);
                   setIsNextPlanModalOpen(true);
                 }}
                 className={`rounded-full px-4 py-2 text-xs font-bold shadow-xs transition ${
@@ -719,10 +588,11 @@ export default function ClientPortalDashboard({
                 }`}
               >
                 {nextPlan.status === "APPROVED"
-                  ? `✓ ${nextPeriodLabel} Plan Approved`
-                  : `Review & Approve ${nextPeriodLabel} Plan`}
+                  ? `✓ ${nextPeriodLabel} Plan Ready`
+                  : `View ${nextPeriodLabel} Plan`}
               </button>
             )}
+            <ThemeToggle />
             <SignOutButton />
           </div>
         </div>
@@ -803,164 +673,6 @@ export default function ClientPortalDashboard({
                     </div>
                   );
                 })}
-              </div>
-            )}
-
-            {deliverableAlert && (
-              <div
-                className={`rounded-xl border px-3.5 py-2.5 text-xs font-medium ${
-                  deliverableAlert.type === "success"
-                    ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-                    : "border-rose-200 bg-rose-50 text-rose-700"
-                }`}
-              >
-                {deliverableAlert.text}
-              </div>
-            )}
-
-            {overview.productionProgress.pendingClientApprovals.length > 0 && (
-              <div className="space-y-3 border-t border-slate-100 pt-4">
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-sm font-bold text-[#1E2433]">
-                    Final Out Ready for Your Approval (
-                    {overview.productionProgress.pendingClientApprovals.length})
-                  </h3>
-                  <span className="rounded-full bg-[#FACC15] px-2.5 py-0.5 text-[11px] font-bold text-[#1E293B]">
-                    Admin Verified
-                  </span>
-                </div>
-
-                <div className="space-y-2.5">
-                  {overview.productionProgress.pendingClientApprovals.map(
-                    (item) => {
-                      const isBusy = submittingDeliverableId === item.taskId;
-                      return (
-                        <div
-                          key={item.taskId}
-                          className="rounded-xl border border-[#4C499E]/25 bg-[#F8F9FC] p-4 space-y-2.5"
-                        >
-                          <div className="flex flex-wrap items-start justify-between gap-2">
-                            <div>
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <p className="text-sm font-bold text-[#1E2433]">
-                                  {item.title}
-                                </p>
-                                {(item.versionNumber ?? 1) > 1 && (
-                                  <span className="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-bold text-amber-800">
-                                    Rev v{item.versionNumber}
-                                  </span>
-                                )}
-                                {(item.isApprovalOverdue || item.exceptionStatus === "OVERDUE") && (
-                                  <span className="rounded-full border border-rose-300 bg-rose-50 px-2 py-0.5 text-[10px] font-bold text-rose-700">
-                                    Client Approval Overdue (Action Required — Silence Does Not Approve)
-                                  </span>
-                                )}
-                              </div>
-                              <p className="text-xs text-[#525B6E]">
-                                {item.stageLabel} · Publish: {item.publishDate}
-                                {item.platform ? ` · ${item.platform}` : ""}
-                                {item.contentType
-                                  ? ` · ${item.contentType}`
-                                  : ""}
-                              </p>
-                              {(item.productionDeadline ||
-                                item.executionDate ||
-                                item.approvalDueDate) && (
-                                <p className="mt-0.5 text-[11px] text-[#525B6E]">
-                                  {item.productionDeadline
-                                    ? `Prod Due: ${item.productionDeadline} · `
-                                    : ""}
-                                  {item.executionDate
-                                    ? `Exec/Shoot: ${item.executionDate} · `
-                                    : ""}
-                                  {item.approvalDueDate
-                                    ? `Approval Due: ${item.approvalDueDate}`
-                                    : ""}
-                                </p>
-                              )}
-                              <div className="mt-1 flex flex-wrap gap-2 text-[11px] text-[#525B6E]">
-                                {item.approvalDueAt && (
-                                  <span className="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 font-semibold text-amber-800">
-                                    1-Day Approval Window (Due:{" "}
-                                    {item.approvalDueAt.slice(0, 10)})
-                                  </span>
-                                )}
-                                {item.reminderStage && (
-                                  <span className="rounded-full border border-amber-200 bg-white px-2 py-0.5 font-semibold text-amber-800">
-                                    Reminder: {item.reminderStage}
-                                  </span>
-                                )}
-                                <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 font-semibold text-[#525B6E]">
-                                  Revision Rounds Used:{" "}
-                                  {item.clientRevisionCount ?? 0} /{" "}
-                                  {
-                                    resolveClientProductionPolicy(
-                                      client.planTier,
-                                      client.productionPolicy
-                                    ).includedRevisionRounds
-                                  }
-                                </span>
-                              </div>
-                            </div>
-                            {item.assetUrl && (
-                              <a
-                                href={item.assetUrl}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="rounded-full border border-[#4C499E]/30 bg-white px-3 py-1 text-xs font-semibold text-[#4C499E] hover:bg-[#EEF2FF]"
-                              >
-                                Preview Final Out ↗
-                              </a>
-                            )}
-                          </div>
-
-                          <div className="flex flex-col gap-2 sm:flex-row">
-                            <input
-                              type="text"
-                              value={deliverableRemarkByTask[item.taskId] ?? ""}
-                              onChange={(e) =>
-                                setDeliverableRemarkByTask((prev) => ({
-                                  ...prev,
-                                  [item.taskId]: e.target.value,
-                                }))
-                              }
-                              placeholder="Optional note on approval, or required feedback for edits..."
-                              className="flex-1 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 placeholder-slate-400 outline-none focus:border-[#4C499E]"
-                            />
-                            <div className="flex items-center gap-2">
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() =>
-                                  handleDeliverableDecision(
-                                    item.taskId,
-                                    "CHANGES_REQUESTED"
-                                  )
-                                }
-                                className="rounded-full border border-amber-300 bg-amber-50 px-3.5 py-1.5 text-xs font-bold text-amber-800 hover:bg-amber-100 disabled:opacity-50"
-                              >
-                                Request Edits
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() =>
-                                  handleDeliverableDecision(
-                                    item.taskId,
-                                    "APPROVED"
-                                  )
-                                }
-                                className="rounded-full bg-[#4C499E] px-4 py-1.5 text-xs font-bold text-white hover:bg-[#3F3C87] disabled:opacity-50"
-                              >
-                                {isBusy ? "Saving..." : "Approve Final Out"}
-                              </button>
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    }
-                  )}
-                </div>
               </div>
             )}
           </section>
@@ -1194,7 +906,6 @@ export default function ClientPortalDashboard({
                     {...routerOverlay.getCellInteractionProps(cell.ymd, () => {
                       setSelectedDate(cell.ymd!);
                       if (cell.isLastDayOfMonth) {
-                        setDecisionMessage(null);
                         setIsNextPlanModalOpen(true);
                       }
                     })}
@@ -1249,9 +960,9 @@ export default function ClientPortalDashboard({
                           className={`rounded-md border px-1.5 py-0.5 text-[10px] font-semibold leading-tight ${anchorBadgeStyle}`}
                         >
                           {nextPlan?.status === "APPROVED"
-                            ? "Next Plan: Approved"
+                            ? "Next Plan: Ready"
                             : nextPlan
-                            ? "Approve Next Plan"
+                            ? "View Next Plan"
                             : "Next Month Plan"}
                         </div>
                       )}
@@ -1732,56 +1443,9 @@ export default function ClientPortalDashboard({
                   )}
                 </div>
 
-                {decisionMessage && (
-                  <div
-                    className={`rounded-xl border px-3.5 py-2.5 text-xs font-medium ${
-                      decisionMessage.type === "success"
-                        ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-                        : "border-rose-200 bg-rose-50 text-rose-700"
-                    }`}
-                  >
-                    {decisionMessage.text}
-                  </div>
-                )}
-
-                <div className="space-y-3 border-t border-slate-200 pt-4">
-                  <div>
-                    <label className="block text-xs font-semibold text-[#525B6E] mb-1">
-                      Approval Notes or Requested Changes
-                    </label>
-                    <textarea
-                      rows={2}
-                      value={feedbackText}
-                      onChange={(e) => setFeedbackText(e.target.value)}
-                      placeholder="Optional note when approving, or required details if requesting changes..."
-                      className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 placeholder-slate-400 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20"
-                    />
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-end gap-2.5">
-                    <button
-                      type="button"
-                      disabled={submittingDecision}
-                      onClick={() => handlePlanDecision("CHANGES_REQUESTED")}
-                      className="rounded-full border border-amber-300 bg-amber-50 px-4 py-2 text-xs font-bold text-amber-800 transition hover:bg-amber-100 disabled:opacity-50"
-                    >
-                      {submittingDecision
-                        ? "Submitting..."
-                        : "Request Changes"}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={submittingDecision}
-                      onClick={() => handlePlanDecision("APPROVED")}
-                      className="rounded-full bg-[#4C499E] px-5 py-2 text-xs font-bold text-white shadow-xs transition hover:bg-[#3F3C87] disabled:opacity-50"
-                    >
-                      {submittingDecision
-                        ? "Saving..."
-                        : nextPlan.status === "APPROVED"
-                        ? "Approved ✓"
-                        : `Approve ${nextPeriodLabel} Plan`}
-                    </button>
-                  </div>
+                <div className="rounded-xl border border-slate-200 bg-[#F8F9FC] px-4 py-3 text-xs text-[#525B6E]">
+                  Final plan sign-off and production approvals are managed internally by Bannerman Admin &amp; production leads so scheduled work proceeds uninterrupted. For questions or feedback on scheduled items, please submit a query in{" "}
+                  <strong className="text-[#1E2433]">Questions &amp; Queries</strong>.
                 </div>
               </>
             )}

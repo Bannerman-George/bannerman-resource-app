@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { eq } from "drizzle-orm";
 import { db } from "@/db";
-import { calendarTasks, statusUpdates } from "@/db/schema";
+import { calendarTasks, clients, statusUpdates } from "@/db/schema";
+import { notifyStaffForReviewDecision } from "@/lib/notifications";
 import { AuthGuardError, requireActiveUser } from "@/lib/session-guard";
 
 export async function PATCH(
@@ -63,6 +64,21 @@ export async function PATCH(
       .where(eq(statusUpdates.id, updateId))
       .returning();
 
+    const [taskContext] = await db
+      .select({
+        id: calendarTasks.id,
+        title: calendarTasks.title,
+        clientId: calendarTasks.clientId,
+        clientName: clients.name,
+        assignedUserId: calendarTasks.assignedUserId,
+        requiredRole: calendarTasks.requiredRole,
+        stageKey: calendarTasks.stageKey,
+      })
+      .from(calendarTasks)
+      .innerJoin(clients, eq(calendarTasks.clientId, clients.id))
+      .where(eq(calendarTasks.id, existing.taskId))
+      .limit(1);
+
     if (decision === "APPROVED") {
       const nextColor: typeof calendarTasks.$inferInsert.calendarColorState =
         existing.proposedStatus === "COMPLETE"
@@ -79,6 +95,28 @@ export async function PATCH(
           updatedAt: new Date(),
         })
         .where(eq(calendarTasks.id, existing.taskId));
+    }
+
+    if (taskContext) {
+      const isApproved = decision === "APPROVED";
+      await notifyStaffForReviewDecision({
+        actorId: admin.id,
+        actorUsername: admin.username,
+        clientId: taskContext.clientId,
+        clientName: taskContext.clientName,
+        taskId: taskContext.id,
+        taskTitle: taskContext.title,
+        assignedUserId: taskContext.assignedUserId ?? existing.submittedBy,
+        requiredRole: taskContext.requiredRole,
+        stageKey: taskContext.stageKey,
+        type: isApproved ? "REVIEW_APPROVED" : "CHANGES_REQUESTED",
+        title: isApproved
+          ? `Status update approved: ${taskContext.title}`
+          : `Status update rejected: ${taskContext.title}`,
+        message: isApproved
+          ? `${admin.username} approved status update (${existing.proposedStatus}) for "${taskContext.title}" (${taskContext.clientName}).`
+          : `${admin.username} rejected status update for "${taskContext.title}" (${taskContext.clientName}).${adminRemarks ? ` Note: "${adminRemarks}"` : ""}`,
+      });
     }
 
     return NextResponse.json({ statusUpdate: updated });

@@ -368,12 +368,12 @@ export async function PATCH(request: NextRequest) {
         .update(monthlyContentPlans)
         .set({
           isAdminVerified: true,
+          status: "APPROVED",
+          approvedByUserId: admin.id,
+          approvedAt: now,
           adminVerifiedByUserId: admin.id,
           adminVerifiedAt: now,
-          reminderStage:
-            existing.status === "PENDING_APPROVAL"
-              ? "INITIAL_RELEASE"
-              : existing.reminderStage,
+          reminderStage: "NONE",
           updatedAt: now,
         })
         .where(eq(monthlyContentPlans.id, planId))

@@ -3,7 +3,11 @@ import { desc, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { calendarTasks, clients, finalOutApprovals } from "@/db/schema";
 import { addDaysYmd, resolveClientProductionPolicy } from "@/lib/content-rollout";
-import { syncDownstreamHandoffs } from "@/lib/auto-scheduler";
+import {
+  runMultiClientAutoScheduler,
+  syncDownstreamHandoffs,
+} from "@/lib/auto-scheduler";
+import { notifyStaffForReviewDecision } from "@/lib/notifications";
 import { AuthGuardError, requireActiveUser } from "@/lib/session-guard";
 
 export async function POST(
@@ -67,6 +71,11 @@ export async function POST(
       .select({
         id: calendarTasks.id,
         clientId: calendarTasks.clientId,
+        clientName: clients.name,
+        title: calendarTasks.title,
+        assignedUserId: calendarTasks.assignedUserId,
+        requiredRole: calendarTasks.requiredRole,
+        stageKey: calendarTasks.stageKey,
         finalOutStatus: calendarTasks.finalOutStatus,
         finalOutAssetUrl: calendarTasks.finalOutAssetUrl,
         followUpCount: calendarTasks.followUpCount,
@@ -244,35 +253,25 @@ export async function POST(
     }
 
     const isApproved = decision === "APPROVED";
-    const approvalDueAt = isApproved
-      ? new Date(now.getTime() + policy.approvalWindowHours * 3600_000)
-      : null;
-    const defaultDueYmd = addDaysYmd(
-      now.toISOString().slice(0, 10),
-      Math.max(1, Math.ceil(policy.approvalWindowHours / 24))
-    );
+    void policy;
+    void addDaysYmd;
 
     const [updatedTask] = await db
       .update(calendarTasks)
       .set({
-        finalOutStatus: isApproved
-          ? "PENDING_CLIENT_APPROVAL"
-          : "ADMIN_CHANGES_REQUESTED",
+        finalOutStatus: isApproved ? "APPROVED" : "ADMIN_CHANGES_REQUESTED",
         isAdminVerified: isApproved,
-        exceptionStatus: isApproved
-          ? "AWAITING_CLIENT"
-          : "AWAITING_INTERNAL_REVIEW",
+        exceptionStatus: isApproved ? null : "AWAITING_INTERNAL_REVIEW",
         delayAttribution: isApproved ? "NONE" : "INTERNAL_DELAY",
         isAtRisk: false,
-        reminderStage: isApproved ? "INITIAL_RELEASE" : "NONE",
-        executionStatus: isApproved ? "IN_REVIEW" : "PENDING",
-        calendarColorState: "PENDING",
-        approvedAt: null,
+        reminderStage: "NONE",
+        executionStatus: isApproved ? "COMPLETE" : "IN_PROGRESS",
+        calendarColorState: isApproved ? "COMPLETE" : "PENDING",
+        approvedAt: isApproved ? now : null,
+        approverRole: isApproved ? "ADMIN" : null,
         submittedForClientAt: isApproved ? now : null,
-        approvalDueAt,
-        approvalDueDate: isApproved
-          ? existing.approvalDueDate ?? defaultDueYmd
-          : existing.approvalDueDate,
+        approvalDueAt: null,
+        approvalDueDate: existing.approvalDueDate,
         noResponseAdvancedAt: null,
         activityLog: [
           ...priorLog,
@@ -280,7 +279,7 @@ export async function POST(
             at: now.toISOString(),
             actorUsername: admin.username,
             actorRole: "ADMIN",
-            action: isApproved ? "ADMIN_VERIFIED_FOR_CLIENT" : "ADMIN_REJECTED",
+            action: isApproved ? "ADMIN_FINAL_OUT_APPROVED" : "ADMIN_REJECTED",
             reason: remarks,
             delayAttribution: isApproved ? "NONE" : "INTERNAL_DELAY",
           },
@@ -304,10 +303,29 @@ export async function POST(
         remarks:
           remarks ??
           (isApproved
-            ? `Admin verified & released to Client Portal (${policy.approvalWindowHours}h approval window).`
+            ? "Admin approved Final Out (internal sign-off complete; ready for publishing)."
             : null),
       })
       .returning();
+
+    await notifyStaffForReviewDecision({
+      actorId: admin.id,
+      actorUsername: admin.username,
+      clientId: existing.clientId,
+      clientName: existing.clientName,
+      taskId,
+      taskTitle: existing.title,
+      assignedUserId: existing.assignedUserId,
+      requiredRole: existing.requiredRole,
+      stageKey: existing.stageKey,
+      type: isApproved ? "REVIEW_APPROVED" : "CHANGES_REQUESTED",
+      title: isApproved
+        ? `Approved: ${existing.title}`
+        : `Changes requested: ${existing.title}`,
+      message: isApproved
+        ? `${admin.username} approved "${existing.title}" (${existing.clientName}). Ready for rollout.${remarks ? ` Note: "${remarks}"` : ""}`
+        : `${admin.username} requested changes on "${existing.title}" (${existing.clientName}): "${remarks}"`,
+    });
 
     const handoffs = await syncDownstreamHandoffs({
       clientId: existing.clientId,
@@ -315,6 +333,17 @@ export async function POST(
       actorRole: admin.role,
       apply: true,
     });
+
+    if (isApproved) {
+      await runMultiClientAutoScheduler({
+        mode: "APPLY",
+        action: "AUTO_ASSIGN_PENDING",
+        clientIds: [existing.clientId],
+        actorId: admin.id,
+        actorUsername: admin.username,
+        actorRole: admin.role,
+      });
+    }
 
     return NextResponse.json({ task: updatedTask, approvalEvent, handoffs });
   } catch (error) {

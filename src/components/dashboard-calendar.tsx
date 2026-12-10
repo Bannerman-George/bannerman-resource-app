@@ -5,11 +5,13 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   buildCrossMonthCycleDates,
+  EMPLOYEE_ROLE_SCOPE_OPTIONS,
   formatContentCycleRange,
   formatShortDateLabel,
   getCalendarDisplayDateForTask,
   getEmployeeRoleScopeMeta,
   getExceptionStatusMeta,
+  getExecutionStatusMeta,
   getOperationalTrackMeta,
   getProductionCategoryLabel,
   getUtcDayOfWeek,
@@ -41,6 +43,8 @@ export interface DashboardCalendarTask {
   clientName: string;
   assignedUsername: string | null;
   title: string;
+  description?: string | null;
+  contentDetails?: string | null;
   weekNumber: number | null;
   platform: string | null;
   contentType: string | null;
@@ -142,6 +146,22 @@ export function DashboardCalendar({
   const [deletingTaskId, setDeletingTaskId] = useState<number | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [actionBusyId, setActionBusyId] = useState<number | null>(null);
+  const [calendarFeedback, setCalendarFeedback] = useState<{
+    type: "success" | "error";
+    text: string;
+  } | null>(null);
+  const [editingTaskId, setEditingTaskId] = useState<number | null>(null);
+  const [quickEditDraft, setQuickEditDraft] = useState<{
+    title: string;
+    description: string;
+    requiredRole: string;
+    isPieceWork: boolean;
+    productionDeadline: string;
+    executionDate: string;
+    approvalDueDate: string;
+    publishDate: string;
+  } | null>(null);
 
   const cycleClients = useMemo(
     () => clients.filter((c) => Boolean(c.startDate && c.endDate)),
@@ -257,6 +277,116 @@ export function DashboardCalendar({
       setDeleteError("Network error while deleting task.");
     } finally {
       setDeletingTaskId(null);
+    }
+  }
+
+  async function handleQuickTaskStatus(
+    taskId: number,
+    action: "START_TASK" | "SEND_FOR_REVIEW"
+  ) {
+    setActionBusyId(taskId);
+    setCalendarFeedback(null);
+    try {
+      const res = await fetch(`/api/tasks/${taskId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setCalendarFeedback({
+          type: "error",
+          text: data.error || "Failed to update task status.",
+        });
+        return;
+      }
+      await fetchLatestTasks();
+      setCalendarFeedback({
+        type: "success",
+        text:
+          action === "START_TASK"
+            ? "Task started (IN PROGRESS)."
+            : "Task sent for review (SENT FOR REVIEW).",
+      });
+      router.refresh();
+    } catch {
+      setCalendarFeedback({
+        type: "error",
+        text: "Network error updating task status.",
+      });
+    } finally {
+      setActionBusyId(null);
+    }
+  }
+
+  function openQuickEdit(task: DashboardCalendarTask) {
+    if (editingTaskId === task.id) {
+      setEditingTaskId(null);
+      setQuickEditDraft(null);
+      return;
+    }
+    setEditingTaskId(task.id);
+    setQuickEditDraft({
+      title: task.title,
+      description: task.description ?? "",
+      requiredRole: task.requiredRole ?? "",
+      isPieceWork: Boolean(task.isPieceWork),
+      productionDeadline: task.productionDeadline ?? "",
+      executionDate: task.executionDate ?? "",
+      approvalDueDate: task.approvalDueDate ?? "",
+      publishDate: task.publishDate ?? task.scheduleDate ?? "",
+    });
+  }
+
+  async function handleSaveQuickEdit(task: DashboardCalendarTask) {
+    if (!quickEditDraft) return;
+    setActionBusyId(task.id);
+    setCalendarFeedback(null);
+    try {
+      const payload = isAdmin
+        ? {
+            title: quickEditDraft.title.trim() || task.title,
+            description: quickEditDraft.description,
+            requiredRole: quickEditDraft.requiredRole || null,
+            isPieceWork: quickEditDraft.isPieceWork,
+            productionDeadline: quickEditDraft.productionDeadline || null,
+            executionDate: quickEditDraft.executionDate || null,
+            approvalDueDate: quickEditDraft.approvalDueDate || null,
+            publishDate: quickEditDraft.publishDate || null,
+            acknowledgeConflicts: true,
+          }
+        : {
+            description: quickEditDraft.description,
+          };
+
+      const res = await fetch(`/api/tasks/${task.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setCalendarFeedback({
+          type: "error",
+          text: data.error || "Failed to save task edit.",
+        });
+        return;
+      }
+      await fetchLatestTasks();
+      setEditingTaskId(null);
+      setQuickEditDraft(null);
+      setCalendarFeedback({
+        type: "success",
+        text: `Updated "${task.title}" (single-task edit).`,
+      });
+      router.refresh();
+    } catch {
+      setCalendarFeedback({
+        type: "error",
+        text: "Network error saving task edit.",
+      });
+    } finally {
+      setActionBusyId(null);
     }
   }
 
@@ -827,12 +957,26 @@ export function DashboardCalendar({
                 {deleteError}
               </div>
             )}
+            {calendarFeedback && (
+              <div
+                className={`rounded-lg border px-3 py-2 text-xs font-medium ${
+                  calendarFeedback.type === "success"
+                    ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                    : "border-rose-200 bg-rose-50 text-rose-700"
+                }`}
+              >
+                {calendarFeedback.text}
+              </div>
+            )}
             {selectedTasks.length === 0 ? (
               <p className="py-8 text-center text-xs text-[#64748B]">
                 No scheduled tasks on this date.
               </p>
             ) : (
-              selectedTasks.map((task) => (
+              selectedTasks.map((task) => {
+                const execMeta = getExecutionStatusMeta(task.executionStatus);
+                const isEditingHere = editingTaskId === task.id && quickEditDraft;
+                return (
                 <div
                   key={task.id}
                   className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-2xs"
@@ -842,17 +986,9 @@ export function DashboardCalendar({
                       {task.title}
                     </p>
                     <span
-                      className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
-                        task.executionStatus === "COMPLETE"
-                          ? "border-emerald-200 bg-emerald-50 text-emerald-700"
-                          : task.executionStatus === "IN_REVIEW"
-                            ? "border-[#4C499E]/25 bg-[#EEF2FF] text-[#4C499E]"
-                            : task.executionStatus === "PENDING"
-                              ? "border-amber-200 bg-amber-50 text-amber-800"
-                              : "border-slate-200 bg-slate-100 text-slate-600"
-                      }`}
+                      className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${execMeta.badgeStyle}`}
                     >
-                      {task.executionStatus.replaceAll("_", " ")}
+                      {execMeta.label}
                     </span>
                   </div>
 
@@ -868,6 +1004,12 @@ export function DashboardCalendar({
                   {task.assignedUsername && (
                     <p className="mt-1 text-[11px] font-medium text-[#64748B]">
                       Assignee: {task.assignedUsername}
+                    </p>
+                  )}
+
+                  {task.description && (
+                    <p className="mt-1 text-[11px] text-[#525B6E]">
+                      {task.description}
                     </p>
                   )}
 
@@ -954,41 +1096,236 @@ export function DashboardCalendar({
                     </div>
                   )}
 
-                  {isAdmin && (
-                    <div className="mt-2.5 flex items-center justify-end gap-1.5 border-t border-slate-100 pt-2">
-                      {confirmDeleteId === task.id ? (
-                        <>
-                          <button
-                            type="button"
-                            disabled={deletingTaskId === task.id}
-                            onClick={() => handleDeleteScheduledTask(task.id)}
-                            className="rounded-full bg-rose-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-rose-700 disabled:opacity-50"
-                          >
-                            {deletingTaskId === task.id ? "Deleting..." : "Confirm Delete"}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={deletingTaskId === task.id}
-                            onClick={() => setConfirmDeleteId(null)}
-                            className="rounded-full border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-[#525B6E] hover:bg-slate-100 disabled:opacity-50"
-                          >
-                            Cancel
-                          </button>
-                        </>
-                      ) : (
+                  {/* Quick Initiation, Review & Single-Task Edit */}
+                  <div className="mt-2.5 flex flex-wrap items-center justify-between gap-1.5 border-t border-slate-100 pt-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {execMeta.canonical === "HAVENT_INITIATED" && (
                         <button
                           type="button"
-                          disabled={deletingTaskId === task.id}
-                          onClick={() => setConfirmDeleteId(task.id)}
-                          className="rounded-full border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+                          disabled={actionBusyId === task.id}
+                          onClick={() =>
+                            handleQuickTaskStatus(task.id, "START_TASK")
+                          }
+                          className="rounded-full bg-[#4C499E] px-2.5 py-1 text-[11px] font-bold text-white hover:bg-[#3F3C87] disabled:opacity-50"
                         >
-                          Delete
+                          {actionBusyId === task.id ? "Starting..." : "Start Task"}
                         </button>
                       )}
+                      {execMeta.canonical === "IN_PROGRESS" && (
+                        <button
+                          type="button"
+                          disabled={actionBusyId === task.id}
+                          onClick={() =>
+                            handleQuickTaskStatus(task.id, "SEND_FOR_REVIEW")
+                          }
+                          className="rounded-full bg-indigo-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
+                        >
+                          {actionBusyId === task.id
+                            ? "Sending..."
+                            : "Send for Review"}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => openQuickEdit(task)}
+                        className="rounded-full border border-slate-200 bg-[#F8F9FC] px-2.5 py-1 text-[11px] font-semibold text-[#1E2433] hover:border-[#4C499E]"
+                      >
+                        {isEditingHere ? "Close Edit" : "Edit Task"}
+                      </button>
+                      <Link
+                        href={`/tasks?clientId=${task.clientId}&taskId=${task.id}`}
+                        className="rounded-full border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-[#4C499E] hover:border-[#4C499E]"
+                      >
+                        Details
+                      </Link>
+                    </div>
+
+                    {isAdmin && (
+                      <div className="flex items-center gap-1.5">
+                        {confirmDeleteId === task.id ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={deletingTaskId === task.id}
+                              onClick={() => handleDeleteScheduledTask(task.id)}
+                              className="rounded-full bg-rose-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-rose-700 disabled:opacity-50"
+                            >
+                              {deletingTaskId === task.id ? "Deleting..." : "Confirm Delete"}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={deletingTaskId === task.id}
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="rounded-full border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-[#525B6E] hover:bg-slate-100 disabled:opacity-50"
+                            >
+                              Cancel
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={deletingTaskId === task.id}
+                            onClick={() => setConfirmDeleteId(task.id)}
+                            className="rounded-full border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+                          >
+                            Delete
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {isEditingHere && (
+                    <div className="mt-2.5 space-y-2 rounded-lg border border-slate-200 bg-[#F8F9FC] p-2.5 text-[11px]">
+                      <p className="font-bold text-[#4C499E]">
+                        Single-Task Edit (does not alter other scheduled tasks)
+                      </p>
+                      {isAdmin && (
+                        <input
+                          type="text"
+                          value={quickEditDraft.title}
+                          onChange={(e) =>
+                            setQuickEditDraft({
+                              ...quickEditDraft,
+                              title: e.target.value,
+                            })
+                          }
+                          placeholder="Task title"
+                          className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs"
+                        />
+                      )}
+                      <textarea
+                        rows={2}
+                        value={quickEditDraft.description}
+                        onChange={(e) =>
+                          setQuickEditDraft({
+                            ...quickEditDraft,
+                            description: e.target.value,
+                          })
+                        }
+                        placeholder="Production notes / brief..."
+                        className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs"
+                      />
+                      {isAdmin && (
+                        <>
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <select
+                              aria-label="Required Role"
+                              value={quickEditDraft.requiredRole}
+                              onChange={(e) =>
+                                setQuickEditDraft({
+                                  ...quickEditDraft,
+                                  requiredRole: e.target.value,
+                                })
+                              }
+                              className="rounded border border-slate-300 bg-white px-2 py-1 text-xs"
+                            >
+                              <option value="">Auto Role</option>
+                              {EMPLOYEE_ROLE_SCOPE_OPTIONS.map((opt) => (
+                                <option key={opt.code} value={opt.code}>
+                                  {opt.shortLabel}
+                                </option>
+                              ))}
+                            </select>
+                            <label className="inline-flex items-center gap-1.5 px-1 text-[11px] font-semibold text-[#7A6600]">
+                              <input
+                                type="checkbox"
+                                checked={quickEditDraft.isPieceWork}
+                                onChange={(e) =>
+                                  setQuickEditDraft({
+                                    ...quickEditDraft,
+                                    isPieceWork: e.target.checked,
+                                  })
+                                }
+                              />
+                              Piece-Work
+                            </label>
+                          </div>
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <label className="block">
+                              <span className="text-[10px] text-[#64748B]">Prod Due</span>
+                              <input
+                                type="date"
+                                value={quickEditDraft.productionDeadline}
+                                onChange={(e) =>
+                                  setQuickEditDraft({
+                                    ...quickEditDraft,
+                                    productionDeadline: e.target.value,
+                                  })
+                                }
+                                className="w-full rounded border border-slate-300 bg-white px-1.5 py-0.5 text-xs"
+                              />
+                            </label>
+                            <label className="block">
+                              <span className="text-[10px] text-[#64748B]">Exec Date</span>
+                              <input
+                                type="date"
+                                value={quickEditDraft.executionDate}
+                                onChange={(e) =>
+                                  setQuickEditDraft({
+                                    ...quickEditDraft,
+                                    executionDate: e.target.value,
+                                  })
+                                }
+                                className="w-full rounded border border-slate-300 bg-white px-1.5 py-0.5 text-xs"
+                              />
+                            </label>
+                            <label className="block">
+                              <span className="text-[10px] text-[#64748B]">Approval Due</span>
+                              <input
+                                type="date"
+                                value={quickEditDraft.approvalDueDate}
+                                onChange={(e) =>
+                                  setQuickEditDraft({
+                                    ...quickEditDraft,
+                                    approvalDueDate: e.target.value,
+                                  })
+                                }
+                                className="w-full rounded border border-slate-300 bg-white px-1.5 py-0.5 text-xs"
+                              />
+                            </label>
+                            <label className="block">
+                              <span className="text-[10px] text-[#64748B]">Publish Date</span>
+                              <input
+                                type="date"
+                                value={quickEditDraft.publishDate}
+                                onChange={(e) =>
+                                  setQuickEditDraft({
+                                    ...quickEditDraft,
+                                    publishDate: e.target.value,
+                                  })
+                                }
+                                className="w-full rounded border border-slate-300 bg-white px-1.5 py-0.5 text-xs"
+                              />
+                            </label>
+                          </div>
+                        </>
+                      )}
+                      <div className="flex justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingTaskId(null);
+                            setQuickEditDraft(null);
+                          }}
+                          className="rounded-full border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-[#525B6E]"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={actionBusyId === task.id}
+                          onClick={() => handleSaveQuickEdit(task)}
+                          className="rounded-full bg-[#4C499E] px-3 py-1 text-[11px] font-bold text-white hover:bg-[#3F3C87] disabled:opacity-50"
+                        >
+                          {actionBusyId === task.id ? "Saving..." : "Save Edit"}
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>
-              ))
+                );
+              })
             )}
           </div>
         </div>
@@ -1016,6 +1353,7 @@ export function DashboardCalendar({
           overlayTasks.map((task) => {
             const trackMeta = getOperationalTrackMeta(task.operationalTrack);
             const exMeta = getExceptionStatusMeta(task.exceptionStatus);
+            const execMeta = getExecutionStatusMeta(task.executionStatus);
             return (
               <div
                 key={task.id}
@@ -1051,8 +1389,10 @@ export function DashboardCalendar({
                     : ""}
                 </p>
                 <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px] text-[#64748B]">
-                  <span className="rounded bg-white px-1.5 py-0.5 border border-slate-200">
-                    Exec: {task.executionStatus}
+                  <span
+                    className={`rounded-full border px-2 py-0.5 font-semibold ${execMeta.badgeStyle}`}
+                  >
+                    {execMeta.label}
                   </span>
                   {task.exceptionStatus && task.exceptionStatus !== "NONE" && exMeta && (
                     <span
@@ -1072,6 +1412,38 @@ export function DashboardCalendar({
                   <span>Exec: {task.executionDate ?? "—"}</span>
                   <span>Appr: {task.approvalDueDate ?? "—"}</span>
                   <span>Pub: {task.publishDate ?? task.scheduleDate}</span>
+                </div>
+                <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-slate-200/70 pt-2">
+                  {execMeta.canonical === "HAVENT_INITIATED" && (
+                    <button
+                      type="button"
+                      disabled={actionBusyId === task.id}
+                      onClick={() =>
+                        handleQuickTaskStatus(task.id, "START_TASK")
+                      }
+                      className="rounded-full bg-[#4C499E] px-2.5 py-0.5 text-[10px] font-bold text-white hover:bg-[#3F3C87] disabled:opacity-50"
+                    >
+                      Start Task
+                    </button>
+                  )}
+                  {execMeta.canonical === "IN_PROGRESS" && (
+                    <button
+                      type="button"
+                      disabled={actionBusyId === task.id}
+                      onClick={() =>
+                        handleQuickTaskStatus(task.id, "SEND_FOR_REVIEW")
+                      }
+                      className="rounded-full bg-indigo-600 px-2.5 py-0.5 text-[10px] font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
+                    >
+                      Send for Review
+                    </button>
+                  )}
+                  <Link
+                    href={`/tasks?clientId=${task.clientId}&taskId=${task.id}`}
+                    className="rounded-full border border-slate-200 bg-white px-2.5 py-0.5 text-[10px] font-semibold text-[#4C499E] hover:border-[#4C499E]"
+                  >
+                    Open Task →
+                  </Link>
                 </div>
               </div>
             );

@@ -13,6 +13,7 @@ import {
   getContentCycleWeekNumber,
   getEmployeeRoleScopeMeta,
   getExceptionStatusMeta,
+  getExecutionStatusMeta,
   getOperationalTrackMeta,
   getPreferredPieceWorkFridayDate,
   getProductionCategoryLabel,
@@ -74,6 +75,7 @@ export interface TaskRow {
   assignedUsername: string | null;
   title: string;
   description: string | null;
+  contentDetails?: string | null;
   weekNumber: number | null;
   platform: string | null;
   contentType: string | null;
@@ -128,7 +130,9 @@ export interface TaskRow {
     | "HAVENT_INITIATED";
   executionStatus:
     | "HAVENT_INITIATED"
+    | "IN_PROGRESS"
     | "PENDING"
+    | "SENT_FOR_REVIEW"
     | "IN_REVIEW"
     | "COMPLETE";
 }
@@ -173,13 +177,6 @@ interface TasksBoardProps {
   isAdmin: boolean;
 }
 
-const COLOR_BADGE: Record<TaskRow["calendarColorState"], string> = {
-  COMPLETE: "border-emerald-200 bg-emerald-50 text-emerald-700",
-  PENDING: "border-amber-200 bg-amber-50 text-amber-800",
-  DEADLINE_MISSED: "border-[#E06D53]/40 bg-[#E06D53]/10 text-[#B5472F]",
-  HAVENT_INITIATED: "border-slate-200 bg-slate-100 text-slate-600",
-};
-
 const FINAL_OUT_BADGE: Record<FinalOutStatus, { label: string; style: string }> = {
   NOT_READY: {
     label: "Not Submitted",
@@ -194,7 +191,7 @@ const FINAL_OUT_BADGE: Record<FinalOutStatus, { label: string; style: string }> 
     style: "border-[#E06D53]/40 bg-[#E06D53]/10 text-[#B5472F]",
   },
   PENDING_CLIENT_APPROVAL: {
-    label: "Admin Approved · Awaiting Client",
+    label: "Admin Verified · Internal Ready",
     style: "border-[#4C499E]/30 bg-[#EEF2FF] text-[#4C499E]",
   },
   CLIENT_CHANGES_REQUESTED: {
@@ -357,6 +354,15 @@ export function TasksBoard({
     Record<
       number,
       {
+        title: string;
+        description: string;
+        contentDetails: string;
+        assignedUserId: string;
+        platform: string;
+        contentType: string;
+        estimatedHours: string;
+        shootLocation: string;
+        equipmentRequired: string;
         productionDeadline: string;
         executionDate: string;
         approvalDueDate: string;
@@ -373,6 +379,27 @@ export function TasksBoard({
       }
     >
   >({});
+  const [selectedTaskIds, setSelectedTaskIds] = useState<number[]>([]);
+  const [bulkDeleteBusy, setBulkDeleteBusy] = useState(false);
+  const [bulkDeleteModal, setBulkDeleteModal] = useState<{
+    tasks: Array<{
+      id: number;
+      title: string;
+      clientId: number;
+      clientName: string;
+      scheduleDate: string;
+      executionStatus: string;
+      isPieceWork: boolean;
+    }>;
+    summary: {
+      taskCount: number;
+      approvalsCount: number;
+      statusUpdatesCount: number;
+      handoversCount: number;
+      unlinkedIssuesCount: number;
+      notificationsCount: number;
+    };
+  } | null>(null);
   const [taskPatchConflicts, setTaskPatchConflicts] = useState<
     Record<
       number,
@@ -391,7 +418,6 @@ export function TasksBoard({
   const [confirmDeleteTaskId, setConfirmDeleteTaskId] = useState<number | null>(
     null
   );
-  const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [feedback, setFeedback] = useState<{
     type: "success" | "error";
     text: string;
@@ -443,6 +469,71 @@ export function TasksBoard({
     selectedFilterClient,
   ]);
 
+  const tasksGroupedByClient = useMemo(() => {
+    const map = new Map<
+      number,
+      {
+        clientId: number;
+        clientName: string;
+        clientMeta: ClientOption | null;
+        tasks: TaskRow[];
+        notStartedCount: number;
+        inProgressCount: number;
+        reviewCount: number;
+        completeCount: number;
+      }
+    >();
+
+    for (const t of visibleTasks) {
+      let group = map.get(t.clientId);
+      if (!group) {
+        group = {
+          clientId: t.clientId,
+          clientName: t.clientName,
+          clientMeta: clientList.find((c) => c.id === t.clientId) ?? null,
+          tasks: [],
+          notStartedCount: 0,
+          inProgressCount: 0,
+          reviewCount: 0,
+          completeCount: 0,
+        };
+        map.set(t.clientId, group);
+      }
+      group.tasks.push(t);
+      const code = getExecutionStatusMeta(t.executionStatus).canonical;
+      if (code === "COMPLETE") group.completeCount += 1;
+      else if (code === "SENT_FOR_REVIEW") group.reviewCount += 1;
+      else if (code === "IN_PROGRESS") group.inProgressCount += 1;
+      else group.notStartedCount += 1;
+    }
+
+    return Array.from(map.values());
+  }, [visibleTasks, clientList]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const qClient = params.get("clientId");
+    const qTask = params.get("taskId");
+    const timer = window.setTimeout(() => {
+      if (qClient && clientList.some((c) => String(c.id) === qClient)) {
+        setClientFilter(qClient);
+      }
+      if (qTask) {
+        const parsedId = Number(qTask);
+        if (Number.isInteger(parsedId) && parsedId > 0) {
+          setExpandedTaskId(parsedId);
+          window.setTimeout(() => {
+            document
+              .getElementById(`task-card-${parsedId}`)
+              ?.scrollIntoView({ behavior: "smooth", block: "center" });
+          }, 120);
+        }
+      }
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [clientList]);
+
   const normalizeTasksResponse = useCallback(
     (rawTasks: TaskRow[]): TaskRow[] =>
       rawTasks.map((t) => ({
@@ -488,7 +579,6 @@ export function TasksBoard({
         if (tasksRes.ok) {
           const data = await tasksRes.json();
           if (active && Array.isArray(data.tasks)) {
-            setNowMs(Date.now());
             setTasks(normalizeTasksResponse(data.tasks));
           }
         }
@@ -790,12 +880,21 @@ export function TasksBoard({
   function getTaskDraft(t: TaskRow) {
     return (
       taskEditDraft[t.id] ?? {
+        title: t.title,
+        description: t.description ?? "",
+        contentDetails: t.contentDetails ?? "",
+        assignedUserId: t.assignedUserId ? String(t.assignedUserId) : "",
+        platform: t.platform ?? "",
+        contentType: t.contentType ?? "",
+        estimatedHours: t.estimatedHours ? String(t.estimatedHours) : "",
+        shootLocation: t.shootLocation ?? "",
+        equipmentRequired: t.equipmentRequired ?? "",
         productionDeadline: t.productionDeadline ?? "",
         executionDate: t.executionDate ?? "",
         approvalDueDate: t.approvalDueDate ?? "",
         publishDate: t.publishDate ?? "",
         approvalType: t.approvalType ?? "CLIENT_FINAL_OUT",
-        approverRole: t.approverRole ?? "CLIENT",
+        approverRole: t.approverRole ?? "ADMIN",
         exceptionStatus: t.exceptionStatus ?? "",
         delayAttribution: t.delayAttribution ?? "NONE",
         isAtRisk: Boolean(t.isAtRisk),
@@ -815,25 +914,47 @@ export function TasksBoard({
     setBusy(true);
     setFeedback(null);
     try {
+      const payload = isAdmin
+        ? {
+            title: draft.title.trim() || t.title,
+            description: draft.description,
+            contentDetails: draft.contentDetails,
+            assignedUserId: draft.assignedUserId
+              ? Number(draft.assignedUserId)
+              : null,
+            platform: draft.platform || null,
+            contentType: draft.contentType || null,
+            estimatedHours: draft.estimatedHours
+              ? Number(draft.estimatedHours)
+              : null,
+            shootLocation: draft.shootLocation || null,
+            equipmentRequired: draft.equipmentRequired || null,
+            productionDeadline: draft.productionDeadline || null,
+            executionDate: draft.executionDate || null,
+            approvalDueDate: draft.approvalDueDate || null,
+            publishDate: draft.publishDate || null,
+            approvalType: draft.approvalType || null,
+            approverRole: draft.approverRole || null,
+            exceptionStatus: draft.exceptionStatus || null,
+            delayAttribution: draft.delayAttribution,
+            isAtRisk: draft.isAtRisk,
+            isAdminVerified: draft.isAdminVerified,
+            isPieceWork: draft.isPieceWork,
+            requiredRole: draft.requiredRole || null,
+            rescheduleReason: draft.rescheduleReason.trim() || undefined,
+            acknowledgeConflicts,
+          }
+        : {
+            description: draft.description,
+            contentDetails: draft.contentDetails,
+            shootLocation: draft.shootLocation || null,
+            equipmentRequired: draft.equipmentRequired || null,
+          };
+
       const res = await fetch(`/api/tasks/${t.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          productionDeadline: draft.productionDeadline || null,
-          executionDate: draft.executionDate || null,
-          approvalDueDate: draft.approvalDueDate || null,
-          publishDate: draft.publishDate || null,
-          approvalType: draft.approvalType || null,
-          approverRole: draft.approverRole || null,
-          exceptionStatus: draft.exceptionStatus || null,
-          delayAttribution: draft.delayAttribution,
-          isAtRisk: draft.isAtRisk,
-          isAdminVerified: draft.isAdminVerified,
-          isPieceWork: draft.isPieceWork,
-          requiredRole: draft.requiredRole || null,
-          rescheduleReason: draft.rescheduleReason.trim() || undefined,
-          acknowledgeConflicts,
-        }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (res.status === 409 && data.requiresConfirmation && data.evaluation) {
@@ -849,7 +970,7 @@ export function TasksBoard({
       if (!res.ok) {
         setFeedback({
           type: "error",
-          text: data.error || "Failed to update task schedule.",
+          text: data.error || "Failed to update task.",
         });
         return;
       }
@@ -861,13 +982,153 @@ export function TasksBoard({
       await fetchLatestTasksAndClients();
       setFeedback({
         type: "success",
-        text: `Updated dates & exceptions for "${t.title}".`,
+        text: `Updated "${draft.title.trim() || t.title}" in place (single-task scope).`,
       });
       router.refresh();
     } catch {
-      setFeedback({ type: "error", text: "Network error saving task dates." });
+      setFeedback({ type: "error", text: "Network error saving task." });
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleTaskQuickAction(
+    task: TaskRow,
+    action: "START_TASK" | "SEND_FOR_REVIEW"
+  ) {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/tasks/${task.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action,
+          remarks: finalOutRemarkDraft[task.id]?.trim() || undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeedback({
+          type: "error",
+          text: data.error || "Failed to update task status.",
+        });
+        return;
+      }
+      setTasks((prev) =>
+        prev.map((row) =>
+          row.id === task.id
+            ? {
+                ...row,
+                executionStatus: data.task.executionStatus,
+                calendarColorState: data.task.calendarColorState,
+                finalOutStatus: data.task.finalOutStatus ?? row.finalOutStatus,
+              }
+            : row
+        )
+      );
+      setFeedback({
+        type: "success",
+        text:
+          action === "START_TASK"
+            ? `Started "${task.title}" (IN PROGRESS).`
+            : `Submitted "${task.title}" for review (SENT FOR REVIEW).`,
+      });
+      router.refresh();
+    } catch {
+      setFeedback({
+        type: "error",
+        text: "Network error updating task status.",
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function toggleTaskSelected(taskId: number) {
+    setSelectedTaskIds((prev) =>
+      prev.includes(taskId)
+        ? prev.filter((id) => id !== taskId)
+        : [...prev, taskId]
+    );
+  }
+
+  function toggleSelectTasksGroup(groupTasks: TaskRow[]) {
+    const groupIds = groupTasks.map((t) => t.id);
+    const allSelected =
+      groupIds.length > 0 && groupIds.every((id) => selectedTaskIds.includes(id));
+    setSelectedTaskIds((prev) => {
+      if (allSelected) {
+        return prev.filter((id) => !groupIds.includes(id));
+      }
+      return Array.from(new Set([...prev, ...groupIds]));
+    });
+  }
+
+  async function handlePreviewBulkDeleteTasks() {
+    if (!isAdmin || selectedTaskIds.length === 0) return;
+    setBulkDeleteBusy(true);
+    setFeedback(null);
+    try {
+      const res = await fetch("/api/tasks/bulk-delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ taskIds: selectedTaskIds, preview: true }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeedback({
+          type: "error",
+          text: data.error || "Failed to load task deletion preview.",
+        });
+        return;
+      }
+      setBulkDeleteModal(data);
+    } catch {
+      setFeedback({
+        type: "error",
+        text: "Network error loading task deletion preview.",
+      });
+    } finally {
+      setBulkDeleteBusy(false);
+    }
+  }
+
+  async function handleConfirmBulkDeleteTasks() {
+    if (!isAdmin || !bulkDeleteModal) return;
+    const targetIds = bulkDeleteModal.tasks.map((t) => t.id);
+    if (targetIds.length === 0) return;
+    setBulkDeleteBusy(true);
+    setFeedback(null);
+    try {
+      const res = await fetch("/api/tasks/bulk-delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ taskIds: targetIds, preview: false }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeedback({
+          type: "error",
+          text: data.error || "Failed to hard-delete selected tasks.",
+        });
+        return;
+      }
+      setTasks((prev) => prev.filter((t) => !targetIds.includes(t.id)));
+      setSelectedTaskIds((prev) => prev.filter((id) => !targetIds.includes(id)));
+      setBulkDeleteModal(null);
+      setFeedback({
+        type: "success",
+        text: `Hard-deleted ${data.deletedCount ?? targetIds.length} task(s).`,
+      });
+      router.refresh();
+    } catch {
+      setFeedback({
+        type: "error",
+        text: "Network error hard-deleting selected tasks.",
+      });
+    } finally {
+      setBulkDeleteBusy(false);
     }
   }
 
@@ -1918,46 +2179,169 @@ export function TasksBoard({
           </div>
         )}
 
+        {isAdmin && visibleTasks.length > 0 && (
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-[#F8F9FC] px-4 py-2.5">
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              <label className="inline-flex items-center gap-1.5 font-semibold text-[#1E2433]">
+                <input
+                  type="checkbox"
+                  checked={
+                    visibleTasks.length > 0 &&
+                    visibleTasks.every((t) => selectedTaskIds.includes(t.id))
+                  }
+                  onChange={() => toggleSelectTasksGroup(visibleTasks)}
+                  className="h-3.5 w-3.5 rounded border-slate-300 text-[#4C499E]"
+                />
+                Select all visible ({visibleTasks.length})
+              </label>
+              <span className="font-semibold text-[#525B6E]">
+                {selectedTaskIds.length} selected
+              </span>
+              {selectedTaskIds.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedTaskIds([])}
+                  className="font-semibold text-[#4C499E] hover:underline"
+                >
+                  Clear selection
+                </button>
+              )}
+            </div>
+            {selectedTaskIds.length > 0 && (
+              <button
+                type="button"
+                disabled={bulkDeleteBusy || busy}
+                onClick={handlePreviewBulkDeleteTasks}
+                className="rounded-full bg-rose-600 px-3.5 py-1.5 text-xs font-bold text-white transition hover:bg-rose-700 disabled:opacity-50"
+              >
+                {bulkDeleteBusy
+                  ? "Preparing Preview..."
+                  : `Delete Selected (${selectedTaskIds.length})`}
+              </button>
+            )}
+          </div>
+        )}
+
         {visibleTasks.length === 0 ? (
           <p className="text-sm text-[#64748B]">No tasks scheduled yet.</p>
         ) : (
-          <div className="space-y-3">
-            {visibleTasks.map((t) => {
-              const foStatus: FinalOutStatus = t.finalOutStatus ?? "NOT_READY";
-              const foMeta = FINAL_OUT_BADGE[foStatus];
-              const isExpanded = expandedTaskId === t.id;
-              const subItems = Array.isArray(t.subActivities)
-                ? t.subActivities
-                : [];
-              const history = t.finalOutHistory ?? [];
-              const trackMeta = getOperationalTrackMeta(t.operationalTrack);
-              const cadenceMeta = getCadenceSlotMeta(t.cadenceSlot);
-              const computedCycleWeek =
-                t.weekNumber ??
-                getContentCycleWeekNumber(
-                  t.publishDate || t.scheduleDate,
-                  t.clientStartDate
-                );
-              const taskPolicy =
-                t.clientPolicy ??
-                resolveClientProductionPolicy(t.clientPlanTier, null);
-              const clientRevs = t.clientRevisionCount ?? 0;
-              const overRevisionLimit =
-                clientRevs > taskPolicy.includedRevisionRounds;
-              const outOfScopeList = t.outOfScopeFlags ?? [];
-              const isWindowElapsed = Boolean(
-                t.approvalDueAt &&
-                  new Date(t.approvalDueAt).getTime() <= nowMs
-              );
-
+          <div className="space-y-6">
+            {tasksGroupedByClient.map((group) => {
+              const allGroupSelected =
+                group.tasks.length > 0 &&
+                group.tasks.every((t) => selectedTaskIds.includes(t.id));
               return (
-                <div
-                  key={t.id}
-                  className="rounded-2xl border border-slate-200 bg-[#F8F9FC]/60 p-4 transition hover:border-[#4C499E]/35"
+                <section
+                  key={group.clientId}
+                  data-client-section={group.clientId}
+                  className="space-y-3 rounded-2xl border border-[#4C499E]/20 bg-white p-4 shadow-2xs"
                 >
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/80 pb-3">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      {isAdmin && (
+                        <input
+                          type="checkbox"
+                          aria-label={`Select all tasks for ${group.clientName}`}
+                          checked={allGroupSelected}
+                          onChange={() => toggleSelectTasksGroup(group.tasks)}
+                          className="h-4 w-4 rounded border-slate-300 text-[#4C499E]"
+                        />
+                      )}
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="text-base font-bold text-[#1E2433]">
+                            {group.clientName}
+                          </h3>
+                          {group.clientMeta?.planTier && (
+                            <span className="rounded-full bg-[#EEF2FF] px-2.5 py-0.5 text-[10px] font-bold text-[#4C499E]">
+                              {group.clientMeta.planTier}
+                            </span>
+                          )}
+                          <span className="rounded-full border border-slate-200 bg-[#F8F9FC] px-2.5 py-0.5 text-[11px] font-semibold text-[#525B6E]">
+                            {group.tasks.length} task{group.tasks.length === 1 ? "" : "s"}
+                          </span>
+                        </div>
+                        {group.clientMeta && (
+                          <p className="mt-0.5 text-[11px] text-[#64748B]">
+                            Cycle:{" "}
+                            {formatContentCycleRange(
+                              group.clientMeta.startDate,
+                              group.clientMeta.endDate,
+                              group.clientMeta.timelineLabel
+                            )}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold">
+                      {group.inProgressCount > 0 && (
+                        <span className="rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-amber-800">
+                          {group.inProgressCount} In Progress
+                        </span>
+                      )}
+                      {group.reviewCount > 0 && (
+                        <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-indigo-700">
+                          {group.reviewCount} In Review
+                        </span>
+                      )}
+                      {group.completeCount > 0 && (
+                        <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-emerald-700">
+                          {group.completeCount} Done
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="space-y-3">
+                    {group.tasks.map((t) => {
+                      const foStatus: FinalOutStatus = t.finalOutStatus ?? "NOT_READY";
+                      const foMeta = FINAL_OUT_BADGE[foStatus];
+                      const execMeta = getExecutionStatusMeta(t.executionStatus);
+                      const isExpanded = expandedTaskId === t.id;
+                      const subItems = Array.isArray(t.subActivities)
+                        ? t.subActivities
+                        : [];
+                      const history = t.finalOutHistory ?? [];
+                      const trackMeta = getOperationalTrackMeta(t.operationalTrack);
+                      const cadenceMeta = getCadenceSlotMeta(t.cadenceSlot);
+                      const computedCycleWeek =
+                        t.weekNumber ??
+                        getContentCycleWeekNumber(
+                          t.publishDate || t.scheduleDate,
+                          t.clientStartDate
+                        );
+                      const taskPolicy =
+                        t.clientPolicy ??
+                        resolveClientProductionPolicy(t.clientPlanTier, null);
+                      const clientRevs = t.clientRevisionCount ?? 0;
+                      const overRevisionLimit =
+                        clientRevs > taskPolicy.includedRevisionRounds;
+                      const outOfScopeList = t.outOfScopeFlags ?? [];
+
+                      return (
+                        <div
+                          id={`task-card-${t.id}`}
+                          key={t.id}
+                          className={`rounded-2xl border p-4 transition ${
+                            selectedTaskIds.includes(t.id)
+                              ? "border-[#4C499E] bg-[#EEF2FF]/35"
+                              : "border-slate-200 bg-[#F8F9FC]/60 hover:border-[#4C499E]/35"
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div className="flex items-start gap-2.5">
+                              {isAdmin && (
+                                <input
+                                  type="checkbox"
+                                  aria-label={`Select task ${t.title}`}
+                                  checked={selectedTaskIds.includes(t.id)}
+                                  onChange={() => toggleTaskSelected(t.id)}
+                                  className="mt-1 h-4 w-4 rounded border-slate-300 text-[#4C499E]"
+                                />
+                              )}
+                              <div className="space-y-1">
+                                <div className="flex flex-wrap items-center gap-2">
                         <span className="rounded-full bg-[#EEF2FF] px-2.5 py-0.5 text-[11px] font-bold text-[#4C499E]">
                           {t.stageOrder ? `${t.stageOrder}. ` : ""}
                           {getStageLabel(t.stageKey)}
@@ -2099,20 +2483,43 @@ export function TasksBoard({
                         </p>
                       )}
                     </div>
+                    </div>
 
                     <div className="flex flex-wrap items-center gap-2">
                       <span
-                        className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold ${
-                          COLOR_BADGE[t.calendarColorState]
-                        }`}
+                        className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold ${execMeta.badgeStyle}`}
                       >
-                        {t.executionStatus.replaceAll("_", " ")}
+                        {execMeta.label}
                       </span>
                       <span
                         className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold ${foMeta.style}`}
                       >
                         {foMeta.label}
                       </span>
+                      {execMeta.canonical === "HAVENT_INITIATED" && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            handleTaskQuickAction(t, "START_TASK")
+                          }
+                          className="rounded-full bg-[#4C499E] px-3.5 py-1 text-xs font-bold text-white shadow-2xs transition hover:bg-[#3F3C87] disabled:opacity-50"
+                        >
+                          Start Task
+                        </button>
+                      )}
+                      {execMeta.canonical === "IN_PROGRESS" && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            handleTaskQuickAction(t, "SEND_FOR_REVIEW")
+                          }
+                          className="rounded-full bg-indigo-600 px-3.5 py-1 text-xs font-bold text-white shadow-2xs transition hover:bg-indigo-700 disabled:opacity-50"
+                        >
+                          Send for Review
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() =>
@@ -2120,7 +2527,7 @@ export function TasksBoard({
                         }
                         className="rounded-full border border-slate-200 bg-white px-3 py-1 text-xs font-semibold text-[#4C499E] hover:border-[#4C499E]"
                       >
-                        {isExpanded ? "Hide Details" : "Lifecycle & Final Out"}
+                        {isExpanded ? "Hide Details" : "Edit / Lifecycle & Final Out"}
                       </button>
                       {isAdmin &&
                         (confirmDeleteTaskId === t.id ? (
@@ -2208,9 +2615,9 @@ export function TasksBoard({
                               }}
                               className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-[#1E2433] outline-none focus:border-[#4C499E]"
                             >
-                              <option value="HAVENT_INITIATED">HAVENT_INITIATED</option>
-                              <option value="PENDING">PENDING</option>
-                              <option value="IN_REVIEW">IN_REVIEW</option>
+                              <option value="HAVENT_INITIATED">HAVENT INITIATED</option>
+                              <option value="IN_PROGRESS">IN PROGRESS</option>
+                              <option value="SENT_FOR_REVIEW">SENT FOR REVIEW</option>
                               <option value="COMPLETE">COMPLETE</option>
                             </select>
                           </div>
@@ -2295,26 +2702,12 @@ export function TasksBoard({
                           <div className="space-y-2 rounded-xl border border-[#4C499E]/20 bg-[#EEF2FF]/50 p-3.5">
                             <div className="flex flex-wrap items-center justify-between gap-1">
                               <p className="text-xs font-bold text-[#4C499E]">
-                                Admin Final Out Gate (Unlocks Client Approval)
+                                Admin Final Out Review (Internal Sign-Off)
                               </p>
                               <span className="text-[11px] font-semibold text-[#525B6E]">
                                 Revs: {clientRevs}/{taskPolicy.includedRevisionRounds}
                               </span>
                             </div>
-                            {foStatus === "PENDING_CLIENT_APPROVAL" && (
-                              <div className="rounded-lg border border-amber-200 bg-amber-50/80 px-2.5 py-1.5 text-[11px] text-amber-900">
-                                <span>
-                                  1-Day Window:{" "}
-                                  <strong>
-                                    {t.approvalDueAt
-                                      ? t.approvalDueAt.slice(0, 16).replace("T", " ")
-                                      : "24h active"}
-                                  </strong>
-                                  {isWindowElapsed ? " (Elapsed)" : ""}
-                                </span>{" "}
-                                · Follow-ups: <strong>{t.followUpCount ?? 0}</strong>
-                              </div>
-                            )}
                             <input
                               type="text"
                               value={adminReviewRemarkDraft[t.id] ?? ""}
@@ -2336,7 +2729,7 @@ export function TasksBoard({
                                 }
                                 className="rounded-full bg-[#4C499E] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#3F3C87] disabled:opacity-50"
                               >
-                                Approve for Client
+                                Approve Final Out
                               </button>
                               <button
                                 type="button"
@@ -2500,17 +2893,22 @@ export function TasksBoard({
                         )}
                       </div>
 
-                      {isAdmin && (
-                        <div className="space-y-3 rounded-xl border border-slate-200 bg-[#F8F9FC] p-3.5">
-                          {(() => {
-                            const draft = getTaskDraft(t);
-                            const patchWarn = taskPatchConflicts[t.id];
-                            return (
-                              <>
-                                <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="space-y-3 rounded-xl border border-slate-200 bg-[#F8F9FC] p-3.5">
+                        {(() => {
+                          const draft = getTaskDraft(t);
+                          const patchWarn = taskPatchConflicts[t.id];
+                          return (
+                            <>
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div>
                                   <p className="text-xs font-bold text-[#1E2433]">
-                                    4-Date Lifecycle, Piece-Work &amp; Exceptions
+                                    Single-Task Edit, Lifecycle Dates &amp; Exceptions
                                   </p>
+                                  <p className="text-[10px] text-[#64748B]">
+                                    Updates only this scheduled task in place without re-running the auto-scheduler.
+                                  </p>
+                                </div>
+                                {isAdmin && (
                                   <div className="flex flex-wrap items-center gap-3">
                                     <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#7A6600]">
                                       <input
@@ -2583,25 +2981,176 @@ export function TasksBoard({
                                         Prefer Fri
                                       </button>
                                     )}
-                                    <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#1E2433]">
-                                      <input
-                                        type="checkbox"
-                                        checked={draft.isAdminVerified}
-                                        onChange={(e) =>
-                                          setTaskEditDraft((prev) => ({
-                                            ...prev,
-                                            [t.id]: {
-                                              ...draft,
-                                              isAdminVerified: e.target.checked,
-                                            },
-                                          }))
-                                        }
-                                        className="rounded border-slate-300 text-[#4C499E]"
-                                      />
-                                      Admin Verified (Portal Release)
+                                  <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#1E2433]">
+                                    <input
+                                      type="checkbox"
+                                      checked={draft.isAdminVerified}
+                                      onChange={(e) =>
+                                        setTaskEditDraft((prev) => ({
+                                          ...prev,
+                                          [t.id]: {
+                                            ...draft,
+                                            isAdminVerified: e.target.checked,
+                                          },
+                                        }))
+                                      }
+                                      className="rounded border-slate-300 text-[#4C499E]"
+                                    />
+                                    Admin Verified (Portal Release)
+                                  </label>
+                                </div>
+                                )}
+                              </div>
+
+                              {isAdmin && (
+                                <div className="grid gap-2 sm:grid-cols-4">
+                                  <div className="sm:col-span-2">
+                                    <label className="block text-[10px] font-semibold text-[#525B6E]">
+                                      Task Title
                                     </label>
+                                    <input
+                                      type="text"
+                                      value={draft.title}
+                                      onChange={(e) =>
+                                        setTaskEditDraft((prev) => ({
+                                          ...prev,
+                                          [t.id]: {
+                                            ...draft,
+                                            title: e.target.value,
+                                          },
+                                        }))
+                                      }
+                                      className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="block text-[10px] font-semibold text-[#525B6E]">
+                                      Assignee
+                                    </label>
+                                    <select
+                                      aria-label="Edit Assignee"
+                                      value={draft.assignedUserId}
+                                      onChange={(e) =>
+                                        setTaskEditDraft((prev) => ({
+                                          ...prev,
+                                          [t.id]: {
+                                            ...draft,
+                                            assignedUserId: e.target.value,
+                                          },
+                                        }))
+                                      }
+                                      className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                                    >
+                                      <option value="">Unassigned (Role Pool)</option>
+                                      {activeUsers.map((u) => (
+                                        <option key={u.id} value={u.id}>
+                                          {u.username}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                  <div>
+                                    <label className="block text-[10px] font-semibold text-[#525B6E]">
+                                      Est. Hours
+                                    </label>
+                                    <input
+                                      type="number"
+                                      min={0.5}
+                                      step={0.5}
+                                      value={draft.estimatedHours}
+                                      onChange={(e) =>
+                                        setTaskEditDraft((prev) => ({
+                                          ...prev,
+                                          [t.id]: {
+                                            ...draft,
+                                            estimatedHours: e.target.value,
+                                          },
+                                        }))
+                                      }
+                                      placeholder="4"
+                                      className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                                    />
                                   </div>
                                 </div>
+                              )}
+
+                              <div className="grid gap-2 sm:grid-cols-2">
+                                <div>
+                                  <label className="block text-[10px] font-semibold text-[#525B6E]">
+                                    Task Notes / Brief
+                                  </label>
+                                  <textarea
+                                    rows={2}
+                                    value={draft.description}
+                                    onChange={(e) =>
+                                      setTaskEditDraft((prev) => ({
+                                        ...prev,
+                                        [t.id]: {
+                                          ...draft,
+                                          description: e.target.value,
+                                        },
+                                      }))
+                                    }
+                                    placeholder="Production notes or brief..."
+                                    className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="block text-[10px] font-semibold text-[#525B6E]">
+                                    Content Details / Shoot Logistics
+                                  </label>
+                                  <div className="mt-0.5 grid gap-1.5 sm:grid-cols-2">
+                                    <input
+                                      type="text"
+                                      value={draft.shootLocation}
+                                      onChange={(e) =>
+                                        setTaskEditDraft((prev) => ({
+                                          ...prev,
+                                          [t.id]: {
+                                            ...draft,
+                                            shootLocation: e.target.value,
+                                          },
+                                        }))
+                                      }
+                                      placeholder="Shoot location..."
+                                      className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                                    />
+                                    <input
+                                      type="text"
+                                      value={draft.equipmentRequired}
+                                      onChange={(e) =>
+                                        setTaskEditDraft((prev) => ({
+                                          ...prev,
+                                          [t.id]: {
+                                            ...draft,
+                                            equipmentRequired: e.target.value,
+                                          },
+                                        }))
+                                      }
+                                      placeholder="Equipment..."
+                                      className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                                    />
+                                    <input
+                                      type="text"
+                                      value={draft.contentDetails}
+                                      onChange={(e) =>
+                                        setTaskEditDraft((prev) => ({
+                                          ...prev,
+                                          [t.id]: {
+                                            ...draft,
+                                            contentDetails: e.target.value,
+                                          },
+                                        }))
+                                      }
+                                      placeholder="Script / visual direction..."
+                                      className="sm:col-span-2 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                                    />
+                                  </div>
+                                </div>
+                              </div>
+
+                              {isAdmin && (
+                                <>
                                 <div className="grid gap-2 sm:grid-cols-4">
                                   <div>
                                     <label className="block text-[10px] font-semibold text-[#525B6E]">
@@ -2762,6 +3311,8 @@ export function TasksBoard({
                                     className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs sm:col-span-2"
                                   />
                                 </div>
+                                </>
+                              )}
                                 {patchWarn && (
                                   <div className="rounded-lg border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-950 space-y-2">
                                     <ul className="list-disc pl-4">
@@ -2817,23 +3368,27 @@ export function TasksBoard({
                                   </div>
                                 )}
                                 <div className="flex flex-wrap items-center justify-between gap-2">
-                                  <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-rose-700">
-                                    <input
-                                      type="checkbox"
-                                      checked={draft.isAtRisk}
-                                      onChange={(e) =>
-                                        setTaskEditDraft((prev) => ({
-                                          ...prev,
-                                          [t.id]: {
-                                            ...draft,
-                                            isAtRisk: e.target.checked,
-                                          },
-                                        }))
-                                      }
-                                      className="rounded border-slate-300 text-rose-600"
-                                    />
-                                    Flag At Risk
-                                  </label>
+                                  {isAdmin ? (
+                                    <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-rose-700">
+                                      <input
+                                        type="checkbox"
+                                        checked={draft.isAtRisk}
+                                        onChange={(e) =>
+                                          setTaskEditDraft((prev) => ({
+                                            ...prev,
+                                            [t.id]: {
+                                              ...draft,
+                                              isAtRisk: e.target.checked,
+                                            },
+                                          }))
+                                        }
+                                        className="rounded border-slate-300 text-rose-600"
+                                      />
+                                      Flag At Risk
+                                    </label>
+                                  ) : (
+                                    <span />
+                                  )}
                                   <button
                                     type="button"
                                     disabled={busy}
@@ -2842,14 +3397,13 @@ export function TasksBoard({
                                     }
                                     className="rounded-full bg-[#4C499E] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#3F3C87] disabled:opacity-50"
                                   >
-                                    Save Dates &amp; Exceptions
+                                    {isAdmin ? "Save Single-Task Edits" : "Save Notes & Logistics"}
                                   </button>
                                 </div>
                               </>
                             );
                           })()}
                         </div>
-                      )}
 
                       {Array.isArray(t.activityLog) && t.activityLog.length > 0 && (
                         <div className="space-y-1.5">
@@ -2928,9 +3482,88 @@ export function TasksBoard({
                 </div>
               );
             })}
+                  </div>
+                </section>
+              );
+            })}
           </div>
         )}
       </div>
+
+      {isAdmin && bulkDeleteModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="bulk-delete-tasks-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
+        >
+          <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl space-y-4">
+            <div>
+              <p className="text-[11px] font-bold uppercase tracking-wider text-rose-600">
+                Permanent Hard Delete Confirmation
+              </p>
+              <h3
+                id="bulk-delete-tasks-title"
+                className="mt-0.5 text-lg font-bold text-[#1E2433]"
+              >
+                Hard-Delete {bulkDeleteModal.summary.taskCount} Selected Task
+                {bulkDeleteModal.summary.taskCount === 1 ? "" : "s"}?
+              </h3>
+              <p className="mt-1 text-xs text-[#525B6E]">
+                This action permanently deletes the tasks listed below and their linked records.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 rounded-xl border border-rose-200 bg-rose-50/70 p-3 text-xs text-rose-900">
+              <span>Approvals: <strong>{bulkDeleteModal.summary.approvalsCount}</strong></span>
+              <span>Status Updates: <strong>{bulkDeleteModal.summary.statusUpdatesCount}</strong></span>
+              <span>Handovers: <strong>{bulkDeleteModal.summary.handoversCount}</strong></span>
+              <span>Notifications: <strong>{bulkDeleteModal.summary.notificationsCount}</strong></span>
+            </div>
+
+            <div className="max-h-56 space-y-1.5 overflow-y-auto pr-1">
+              {bulkDeleteModal.tasks.map((item) => (
+                <div
+                  key={item.id}
+                  className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-[#F8F9FC] px-3 py-2 text-xs"
+                >
+                  <div className="min-w-0">
+                    <p className="truncate font-semibold text-[#1E2433]">
+                      {item.title}
+                    </p>
+                    <p className="text-[11px] text-[#64748B]">
+                      {item.clientName} · {item.scheduleDate}
+                      {item.isPieceWork ? " · Piece-Work" : ""}
+                    </p>
+                  </div>
+                  <span className="shrink-0 rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-semibold text-[#525B6E]">
+                    {item.executionStatus}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={bulkDeleteBusy}
+                onClick={() => setBulkDeleteModal(null)}
+                className="rounded-full border border-slate-200 bg-white px-4 py-1.5 text-xs font-semibold text-[#525B6E] hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={bulkDeleteBusy}
+                onClick={handleConfirmBulkDeleteTasks}
+                className="rounded-full bg-rose-600 px-4 py-1.5 text-xs font-bold text-white hover:bg-rose-700 disabled:opacity-50"
+              >
+                {bulkDeleteBusy ? "Deleting..." : "Confirm Permanent Delete"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
