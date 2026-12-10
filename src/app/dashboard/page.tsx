@@ -179,6 +179,7 @@ async function DashboardContent() {
       productionDeadline: calendarTasks.productionDeadline,
       executionDate: calendarTasks.executionDate,
       approvalDueDate: calendarTasks.approvalDueDate,
+      approvalType: calendarTasks.approvalType,
       publishDate: calendarTasks.publishDate,
       approvedAt: calendarTasks.approvedAt,
       exceptionStatus: calendarTasks.exceptionStatus,

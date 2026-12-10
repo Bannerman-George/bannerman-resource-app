@@ -11,13 +11,18 @@ import {
   addDaysYmd,
   buildStarterTasksForStages,
   DEFAULT_CONTENT_PREP_SUBACTIVITIES,
+  EMPLOYEE_ROLE_SCOPE_OPTIONS,
+  getCalendarDisplayDateForTask,
+  getContentCycleEndDate,
   getDependsOnStageKey,
   getNextMondayYmd,
   getRequiredRoleForTask,
+  isOperationalDate,
   normalizeEmployeeRoleScopes,
   parseYmdUtcMs,
   proposeNextValidOperationalDate,
   resolveClientProductionPolicy,
+  resolveStaggeredLifecycleDates,
   STANDARD_WORKFLOW_STAGES,
   type EmployeeRoleScope,
   type TaskAuditEntry,
@@ -419,6 +424,59 @@ export async function runMultiClientAutoScheduler(params: {
   let generatedTaskCount = 0;
 
   if (params.mode === "APPLY" && action === "GENERATE_CYCLES_AND_ASSIGN") {
+    const initialCtx = await loadSchedulerContext();
+    const roleDailyCapMap = new Map<EmployeeRoleScope, number>();
+    let videographerCount = 0;
+    for (const opt of EMPLOYEE_ROLE_SCOPE_OPTIONS) {
+      const holders = initialCtx.candidates.filter((u) =>
+        u.roleScopes.includes(opt.code)
+      );
+      if (opt.code === "VIDEOGRAPHER") {
+        videographerCount = holders.length;
+      }
+      const sumDailyCap = holders.reduce(
+        (acc, u) => acc + Math.max(4, Math.ceil(u.weeklyCapacityHours / 5)),
+        0
+      );
+      roleDailyCapMap.set(opt.code, holders.length > 0 ? sumDailyCap : 8);
+    }
+
+    const roleDayHoursMap = new Map<string, number>();
+    const dayShootCountMap = new Map<string, number>();
+    for (const existingTask of initialCtx.allTasks) {
+      if (existingTask.exceptionStatus === "CANCELLED") continue;
+      const rRole = getRequiredRoleForTask(existingTask);
+      const opDay = getCalendarDisplayDateForTask(
+        {
+          requiredRole: rRole,
+          stageKey: existingTask.stageKey,
+          operationalTrack: existingTask.operationalTrack,
+          contentType: existingTask.contentType,
+          cadenceSlot: existingTask.cadenceSlot,
+          approvalType: existingTask.approvalType,
+          approverRole: existingTask.approverRole,
+          title: existingTask.title,
+          productionCategory: existingTask.productionCategory,
+          isPieceWork: existingTask.isPieceWork,
+          productionDeadline: normalizeYmd(existingTask.productionDeadline),
+          executionDate: normalizeYmd(existingTask.executionDate),
+          approvalDueDate: normalizeYmd(existingTask.approvalDueDate),
+          publishDate: normalizeYmd(existingTask.publishDate),
+          scheduleDate: normalizeYmd(existingTask.scheduleDate),
+        },
+        "INTERNAL"
+      );
+      if (!opDay) continue;
+      const hrs = Math.max(0, existingTask.estimatedHours ?? 4);
+      roleDayHoursMap.set(
+        `${rRole}:${opDay}`,
+        (roleDayHoursMap.get(`${rRole}:${opDay}`) ?? 0) + hrs
+      );
+      if (isPhysicalShootTask(existingTask)) {
+        dayShootCountMap.set(opDay, (dayShootCountMap.get(opDay) ?? 0) + 1);
+      }
+    }
+
     const targetClients = await db
       .select()
       .from(clients)
@@ -426,7 +484,8 @@ export async function runMultiClientAutoScheduler(params: {
         params.clientIds && params.clientIds.length > 0
           ? inArray(clients.id, params.clientIds)
           : eq(clients.isArchived, false)
-      );
+      )
+      .orderBy(asc(clients.id));
 
     for (const c of targetClients) {
       if (c.isArchived || c.cycleStatus === "CLOSED") continue;
@@ -466,6 +525,13 @@ export async function runMultiClientAutoScheduler(params: {
         c.startDate
           ? String(c.startDate).slice(0, 10)
           : getNextMondayYmd(new Date().toISOString().slice(0, 10));
+      const cycleEnd = c.endDate
+        ? String(c.endDate).slice(0, 10)
+        : getContentCycleEndDate(cycleStart);
+      const opOpts = {
+        sundayExceptionAllowed: Boolean(c.sundayExceptionAllowed),
+        holidayDates: Array.isArray(c.holidayDates) ? c.holidayDates : [],
+      };
 
       const starterPayloads = buildStarterTasksForStages({
         clientId: c.id,
@@ -476,12 +542,124 @@ export async function runMultiClientAutoScheduler(params: {
         assignedUserId: null,
         createdBy: params.actorId,
         defaultContentPrepSubActivities: DEFAULT_CONTENT_PREP_SUBACTIVITIES,
-        sundayExceptionAllowed: Boolean(c.sundayExceptionAllowed),
-        holidayDates: Array.isArray(c.holidayDates) ? c.holidayDates : [],
+        sundayExceptionAllowed: opOpts.sundayExceptionAllowed,
+        holidayDates: opOpts.holidayDates,
       });
 
-      if (starterPayloads.length > 0) {
-        const cleanToInsert = starterPayloads.map((item) => {
+      // Stagger any generated task whose operational day exceeds per-role daily capacity
+      const staggeredPayloads = starterPayloads.map((item) => {
+        const hrs = Math.max(0, item.estimatedHours ?? 4);
+        const dailyCap = roleDailyCapMap.get(item.requiredRole) ?? 8;
+        const shootTask = isPhysicalShootTask(item);
+        const isPublishSlot =
+          item.requiredRole === "SOCIAL_MEDIA_MANAGER" ||
+          item.stageKey === "SCHEDULING" ||
+          item.cadenceSlot === "WEEK4_SAT_CLOSEOUT";
+        const baseAnchor = isPublishSlot
+          ? item.publishDate
+          : item.stageKey === "CONTENT_CONFIRMATION"
+            ? item.approvalDueDate
+            : item.executionDate;
+
+        let chosenShiftDays = 0;
+        const endWindowMs = parseYmdUtcMs(addDaysYmd(cycleEnd, 6));
+        const anchorMs = parseYmdUtcMs(baseAnchor);
+        const rawSpanDays =
+          endWindowMs !== null && anchorMs !== null
+            ? Math.round((endWindowMs - anchorMs) / 86_400_000)
+            : 14;
+        const maxSearchDays = Math.max(7, Math.min(26, rawSpanDays));
+
+        for (let shift = 0; shift <= maxSearchDays; shift++) {
+          const candidateYmd = addDaysYmd(baseAnchor, shift);
+          if (!isOperationalDate(candidateYmd, opOpts).operational) continue;
+          const usedHrs =
+            roleDayHoursMap.get(`${item.requiredRole}:${candidateYmd}`) ?? 0;
+          const shootsOnDay = dayShootCountMap.get(candidateYmd) ?? 0;
+          const shootConflict =
+            shootTask &&
+            shootsOnDay >= Math.max(1, videographerCount) &&
+            usedHrs > 0;
+          const capacityOk =
+            (usedHrs === 0 || usedHrs + hrs <= dailyCap) && !shootConflict;
+          if (capacityOk) {
+            chosenShiftDays = shift;
+            break;
+          }
+        }
+
+        const resolvedDates =
+          chosenShiftDays > 0
+            ? resolveStaggeredLifecycleDates({
+                productionDeadline: addDaysYmd(
+                  item.productionDeadline,
+                  chosenShiftDays
+                ),
+                executionDate: addDaysYmd(item.executionDate, chosenShiftDays),
+                approvalDueDate: addDaysYmd(
+                  item.approvalDueDate,
+                  chosenShiftDays
+                ),
+                publishDate: addDaysYmd(item.publishDate, chosenShiftDays),
+                sundayExceptionAllowed: opOpts.sundayExceptionAllowed,
+                holidayDates: opOpts.holidayDates,
+              })
+            : {
+                productionDeadline: item.productionDeadline,
+                executionDate: item.executionDate,
+                approvalDueDate: item.approvalDueDate,
+                publishDate: item.publishDate,
+              };
+
+        const finalDisplayDate = getCalendarDisplayDateForTask(
+          {
+            ...item,
+            productionDeadline: resolvedDates.productionDeadline,
+            executionDate: resolvedDates.executionDate,
+            approvalDueDate: resolvedDates.approvalDueDate,
+            publishDate: resolvedDates.publishDate,
+          },
+          "INTERNAL"
+        );
+
+        roleDayHoursMap.set(
+          `${item.requiredRole}:${finalDisplayDate}`,
+          (roleDayHoursMap.get(`${item.requiredRole}:${finalDisplayDate}`) ?? 0) +
+            hrs
+        );
+        if (shootTask) {
+          dayShootCountMap.set(
+            finalDisplayDate,
+            (dayShootCountMap.get(finalDisplayDate) ?? 0) + 1
+          );
+        }
+
+        const nextLog =
+          chosenShiftDays > 0
+            ? [
+                ...item.activityLog,
+                {
+                  at: new Date().toISOString(),
+                  actorUsername: params.actorUsername,
+                  actorRole: params.actorRole,
+                  action: "CYCLE_STAGGERED_CAPACITY",
+                  newDates: resolvedDates,
+                  reason: `Staggered by ${chosenShiftDays} day(s) to respect ${item.requiredRole} daily capacity (${dailyCap}h/day) on operational Mon–Sat dates.`,
+                  delayAttribution: "NONE" as const,
+                },
+              ]
+            : item.activityLog;
+
+        return {
+          ...item,
+          ...resolvedDates,
+          scheduleDate: finalDisplayDate || item.scheduleDate,
+          activityLog: nextLog,
+        };
+      });
+
+      if (staggeredPayloads.length > 0) {
+        const cleanToInsert = staggeredPayloads.map((item) => {
           const { dependsOnStageKey: _dep, ...dbRow } = item;
           void _dep;
           return dbRow;
@@ -512,9 +690,10 @@ export async function runMultiClientAutoScheduler(params: {
       ? new Set(params.clientIds)
       : null;
 
-  // Build baseline workload, shoot dates, location bookings, and continuity maps from ALL active tasks across clients
+  // Build baseline workload, daily hours, shoot dates, location bookings, and continuity maps from ALL active tasks across clients
   const userWeekHours = new Map<string, number>();
   const userWeekTaskCount = new Map<string, number>();
+  const userDayHours = new Map<string, number>(); // `${userId}:${ymd}`
   const userShootDates = new Set<string>(); // `${userId}:${ymd}`
   const locationBookings = new Map<string, { taskId: number; clientId: number; title: string }>(); // `${ymd}:${loc}`
   const clientUserAssignedTaskSet = new Set<string>(); // `${clientId}:${userId}`
@@ -525,11 +704,35 @@ export async function runMultiClientAutoScheduler(params: {
     const wk = getAnchorWeekStart(t);
     weekStartsSeen.add(wk);
     const hrs = Math.max(0, t.estimatedHours ?? 4);
+    const actionYmd = getCalendarDisplayDateForTask(
+      {
+        requiredRole: t.requiredRole,
+        stageKey: t.stageKey,
+        operationalTrack: t.operationalTrack,
+        contentType: t.contentType,
+        cadenceSlot: t.cadenceSlot,
+        approvalType: t.approvalType,
+        approverRole: t.approverRole,
+        title: t.title,
+        productionCategory: t.productionCategory,
+        isPieceWork: t.isPieceWork,
+        productionDeadline: normalizeYmd(t.productionDeadline),
+        executionDate: normalizeYmd(t.executionDate),
+        approvalDueDate: normalizeYmd(t.approvalDueDate),
+        publishDate: normalizeYmd(t.publishDate),
+        scheduleDate: normalizeYmd(t.scheduleDate),
+      },
+      "INTERNAL"
+    );
     if (t.assignedUserId) {
       clientUserAssignedTaskSet.add(`${t.clientId}:${t.assignedUserId}`);
       const key = `${t.assignedUserId}:${wk}`;
       userWeekHours.set(key, (userWeekHours.get(key) ?? 0) + hrs);
       userWeekTaskCount.set(key, (userWeekTaskCount.get(key) ?? 0) + 1);
+      if (actionYmd) {
+        const dayKey = `${t.assignedUserId}:${actionYmd}`;
+        userDayHours.set(dayKey, (userDayHours.get(dayKey) ?? 0) + hrs);
+      }
       if (isPhysicalShootTask(t) && t.executionDate) {
         userShootDates.add(
           `${t.assignedUserId}:${String(t.executionDate).slice(0, 10)}`
@@ -767,6 +970,26 @@ export async function runMultiClientAutoScheduler(params: {
 
     const checkDates = [execYmd, prodYmd].filter((d): d is string => Boolean(d));
     const taskIsShoot = isPhysicalShootTask(task);
+    const taskActionYmd = getCalendarDisplayDateForTask(
+      {
+        requiredRole,
+        stageKey: task.stageKey,
+        operationalTrack: task.operationalTrack,
+        contentType: task.contentType,
+        cadenceSlot: task.cadenceSlot,
+        approvalType: task.approvalType,
+        approverRole: task.approverRole,
+        title: task.title,
+        productionCategory: task.productionCategory,
+        isPieceWork: task.isPieceWork,
+        productionDeadline: prodYmd,
+        executionDate: execYmd,
+        approvalDueDate: appYmd,
+        publishDate: pubYmd,
+        scheduleDate: normalizeYmd(task.scheduleDate),
+      },
+      "INTERNAL"
+    );
 
     for (const u of roleMatches) {
       const unavailHit = checkDates.find((d) => u.unavailableDates.has(d));
@@ -794,10 +1017,15 @@ export async function runMultiClientAutoScheduler(params: {
 
       const utilBefore = currentHours / u.weeklyCapacityHours;
       const utilAfter = (currentHours + taskHours) / u.weeklyCapacityHours;
+      const dailyCap = Math.max(4, Math.ceil(u.weeklyCapacityHours / 5));
+      const dayHrs = taskActionYmd
+        ? (userDayHours.get(`${u.id}:${taskActionYmd}`) ?? 0)
+        : 0;
+      const dayRatio = (dayHrs + taskHours) / dailyCap;
       const continuity =
         clientAssignmentSet.has(`${task.clientId}:${u.id}`) ||
         clientUserAssignedTaskSet.has(`${task.clientId}:${u.id}`);
-      const score = utilAfter - (continuity ? 0.05 : 0);
+      const score = utilAfter + dayRatio * 0.2 - (continuity ? 0.05 : 0);
 
       scoredCandidates.push({
         user: u,
@@ -880,10 +1108,14 @@ export async function runMultiClientAutoScheduler(params: {
       );
     }
 
-    // Reserve capacity & shoot slot in memory for subsequent tasks in this batch
+    // Reserve weekly & daily capacity & shoot slot in memory for subsequent tasks in this batch
     const weekKey = `${chosen.user.id}:${weekStart}`;
     userWeekHours.set(weekKey, chosen.weekHours + taskHours);
     userWeekTaskCount.set(weekKey, (userWeekTaskCount.get(weekKey) ?? 0) + 1);
+    if (taskActionYmd) {
+      const dayKey = `${chosen.user.id}:${taskActionYmd}`;
+      userDayHours.set(dayKey, (userDayHours.get(dayKey) ?? 0) + taskHours);
+    }
     clientUserAssignedTaskSet.add(`${task.clientId}:${chosen.user.id}`);
     if (taskIsShoot && execYmd) {
       userShootDates.add(`${chosen.user.id}:${execYmd}`);

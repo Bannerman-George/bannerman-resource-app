@@ -7,6 +7,7 @@ import {
   buildCrossMonthCycleDates,
   formatContentCycleRange,
   formatShortDateLabel,
+  getCalendarDisplayDateForTask,
   getEmployeeRoleScopeMeta,
   getExceptionStatusMeta,
   getOperationalTrackMeta,
@@ -55,6 +56,7 @@ export interface DashboardCalendarTask {
   productionDeadline?: string | null;
   executionDate?: string | null;
   approvalDueDate?: string | null;
+  approvalType?: string | null;
   publishDate?: string | null;
   approvedAt?: string | null;
   exceptionStatus?: string | null;
@@ -93,9 +95,14 @@ function normalizeTaskDate(raw: unknown): string {
 
 function resolveInitialFocusDate(tasks: DashboardCalendarTask[]): Date {
   const todayKey = getTodayKey();
-  const match = tasks.find((t) => t.scheduleDate >= todayKey) ?? tasks[0];
-  if (match?.scheduleDate) {
-    const [y, m, d] = match.scheduleDate.split("-").map(Number);
+  const displayDates = tasks.map((t) => ({
+    task: t,
+    date: getCalendarDisplayDateForTask(t, "INTERNAL"),
+  }));
+  const match =
+    displayDates.find((item) => item.date >= todayKey) ?? displayDates[0];
+  if (match?.date) {
+    const [y, m, d] = match.date.split("-").map(Number);
     if (y && m && d) {
       return new Date(y, m - 1, d);
     }
@@ -260,11 +267,7 @@ export function DashboardCalendar({
         ? liveTasks.filter((t) => t.clientId === effectiveCycleClient.id)
         : liveTasks;
     for (const task of filteredForCycle) {
-      const key = (
-        task.isPieceWork
-          ? task.executionDate || task.publishDate || task.scheduleDate
-          : task.publishDate || task.scheduleDate
-      )?.slice(0, 10);
+      const key = getCalendarDisplayDateForTask(task, "INTERNAL").slice(0, 10);
       if (!key) continue;
       const list = map.get(key) ?? [];
       list.push(task);

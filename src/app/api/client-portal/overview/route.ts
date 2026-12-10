@@ -13,6 +13,7 @@ import {
   formatContentCycleRange,
   formatDateYmd,
   getApprovalAnchorDateForTargetMonth,
+  getCalendarDisplayDateForTask,
   getContentCycleWeekNumber,
   getDaysInMonth,
   getLastDayOfMonthYmd,
@@ -58,7 +59,26 @@ function mapTaskToPortalItem(
   planId: number,
   cycleStartDate: string | null
 ) {
-  const scheduledDate = normalizeDateYmd(t.publishDate ?? t.scheduleDate);
+  const scheduledDate = getCalendarDisplayDateForTask(
+    {
+      requiredRole: t.requiredRole,
+      stageKey: t.stageKey,
+      operationalTrack: t.operationalTrack,
+      contentType: t.contentType,
+      cadenceSlot: t.cadenceSlot,
+      approvalType: t.approvalType,
+      approverRole: t.approverRole,
+      title: t.title,
+      productionCategory: t.productionCategory,
+      isPieceWork: t.isPieceWork,
+      productionDeadline: normalizeOptionalYmd(t.productionDeadline),
+      executionDate: normalizeOptionalYmd(t.executionDate),
+      approvalDueDate: normalizeOptionalYmd(t.approvalDueDate),
+      publishDate: normalizeOptionalYmd(t.publishDate),
+      scheduleDate: normalizeDateYmd(t.scheduleDate),
+    },
+    "CLIENT"
+  );
   return {
     id: 1_000_000 + t.id,
     taskId: t.id,

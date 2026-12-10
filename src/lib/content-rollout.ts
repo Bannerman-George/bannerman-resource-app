@@ -1492,6 +1492,117 @@ export function getPreferredPieceWorkFridayDate(
 }
 
 /**
+ * Resolves the primary operational calendar display date for a task:
+ * - "INTERNAL" (Staff & Admin calendars):
+ *     - Publishing / rollout items (SOCIAL_MEDIA_MANAGER / SCHEDULING / closeout) -> publishDate
+ *     - Approval checkpoints (CONTENT_CONFIRMATION) -> approvalDueDate
+ *     - Strategy, content prep, design, filming, pre-prod, Final Out & editing roles -> executionDate (or productionDeadline)
+ * - "CLIENT" (End Client portal calendar):
+ *     - Client approval checkpoints -> approvalDueDate (when present)
+ *     - Client-visible deliverables -> publishDate
+ */
+export function getCalendarDisplayDateForTask(
+  task: {
+    requiredRole?: string | null;
+    stageKey?: string | null;
+    operationalTrack?: string | null;
+    contentType?: string | null;
+    cadenceSlot?: string | null;
+    approvalType?: string | null;
+    approverRole?: string | null;
+    title?: string | null;
+    productionCategory?: string | null;
+    isPieceWork?: boolean | null;
+    productionDeadline?: string | null;
+    executionDate?: string | null;
+    approvalDueDate?: string | null;
+    publishDate?: string | null;
+    scheduleDate?: string | null;
+  },
+  audience: "INTERNAL" | "CLIENT" = "INTERNAL"
+): string {
+  const norm = (val: string | null | undefined) =>
+    val ? String(val).slice(0, 10) : null;
+
+  const prod = norm(task.productionDeadline);
+  const exec = norm(task.executionDate);
+  const appr = norm(task.approvalDueDate);
+  const pub = norm(task.publishDate);
+  const sched = norm(task.scheduleDate);
+
+  const isApprovalCheckpoint =
+    task.stageKey === "CONTENT_CONFIRMATION" ||
+    task.approvalType === "WAVE_1_PLAN" ||
+    task.approvalType === "WAVE_2_PLAN" ||
+    task.approvalType === "CYCLE_HANDOVER";
+
+  if (audience === "CLIENT") {
+    if (isApprovalCheckpoint && appr) {
+      return appr;
+    }
+    return pub || appr || exec || sched || "";
+  }
+
+  const effectiveRole = getRequiredRoleForTask(task);
+  if (task.stageKey === "CONTENT_CONFIRMATION") {
+    return appr || exec || pub || sched || "";
+  }
+  if (
+    effectiveRole === "SOCIAL_MEDIA_MANAGER" ||
+    task.stageKey === "SCHEDULING" ||
+    task.cadenceSlot === "SAT_DELIVERY_REPORT_EOD" ||
+    task.cadenceSlot === "WEEK4_SAT_CLOSEOUT"
+  ) {
+    return pub || appr || exec || sched || "";
+  }
+
+  return exec || prod || pub || sched || "";
+}
+
+/**
+ * Ensures all 4 lifecycle dates (`productionDeadline`, `executionDate`, `approvalDueDate`, `publishDate`)
+ * land on valid Mon–Sat non-holiday operational days and stay strictly distinct in sequence.
+ */
+export function resolveStaggeredLifecycleDates(params: {
+  productionDeadline: string;
+  executionDate: string;
+  approvalDueDate: string;
+  publishDate: string;
+  sundayExceptionAllowed?: boolean;
+  holidayDates?: readonly string[] | null;
+}): {
+  productionDeadline: string;
+  executionDate: string;
+  approvalDueDate: string;
+  publishDate: string;
+} {
+  const opOpts = {
+    sundayExceptionAllowed: Boolean(params.sundayExceptionAllowed),
+    holidayDates: params.holidayDates ?? null,
+  };
+  const opOnOrAfter = (candidateYmd: string, minExclusiveYmd?: string): string => {
+    const clean = candidateYmd.slice(0, 10);
+    const floor =
+      minExclusiveYmd && clean <= minExclusiveYmd
+        ? addDaysYmd(minExclusiveYmd, 1)
+        : clean;
+    return proposeNextValidOperationalDate(floor, opOpts).suggestedDate;
+  };
+
+  const productionDeadline = opOnOrAfter(params.productionDeadline);
+  const executionDate = opOnOrAfter(params.executionDate, productionDeadline);
+  const approvalDueDate = opOnOrAfter(params.approvalDueDate, executionDate);
+  const publishDate = opOnOrAfter(params.publishDate, approvalDueDate);
+
+  return {
+    productionDeadline,
+    executionDate,
+    approvalDueDate,
+    publishDate,
+  };
+}
+
+/**
  * Finds the YYYY-MM-DD date for targetWeekday (0=Sun..6=Sat) within a given Content Month week (1-based)
  * starting at `baseStartYmd`.
  */
@@ -1551,6 +1662,9 @@ const STAGE_SOP_DEFAULTS: Record<
     isPieceWork: boolean;
     weekday: number;
     weekOffset: number;
+    prodOffsetDays: number;
+    approvalOffsetDays: number;
+    publishOffsetDays: number;
     estimatedHours: number;
     approvalType: string;
     approverRole: string;
@@ -1562,8 +1676,11 @@ const STAGE_SOP_DEFAULTS: Record<
     productionCategory: "MONTHLY_SHOOT",
     waveType: "WAVE_1",
     isPieceWork: false,
-    weekday: 2, // Tue
+    weekday: 2, // Tue Wk 1
     weekOffset: 1,
+    prodOffsetDays: -1, // Mon Wk 1
+    approvalOffsetDays: 2, // Thu Wk 1
+    publishOffsetDays: 3, // Fri Wk 1
     estimatedHours: 3,
     approvalType: "WAVE_1_PLAN",
     approverRole: "ADMIN_THEN_CLIENT",
@@ -1574,8 +1691,11 @@ const STAGE_SOP_DEFAULTS: Record<
     productionCategory: "MONTHLY_SHOOT",
     waveType: "WAVE_1",
     isPieceWork: false,
-    weekday: 2, // Tue Wk N -> Fri Wk N approval due
+    weekday: 2, // Tue Wk 1
     weekOffset: 1,
+    prodOffsetDays: -1, // Mon Wk 1
+    approvalOffsetDays: 3, // Fri Wk 1
+    publishOffsetDays: 6, // Mon Wk 2
     estimatedHours: 6,
     approvalType: "WAVE_1_PLAN",
     approverRole: "ADMIN_THEN_CLIENT",
@@ -1586,8 +1706,11 @@ const STAGE_SOP_DEFAULTS: Record<
     productionCategory: "MONTHLY_SHOOT",
     waveType: "WAVE_1",
     isPieceWork: false,
-    weekday: 5, // Fri Wk N
+    weekday: 4, // Thu Wk 1
     weekOffset: 1,
+    prodOffsetDays: -1, // Wed Wk 1
+    approvalOffsetDays: 1, // Fri Wk 1
+    publishOffsetDays: 2, // Sat Wk 1
     estimatedHours: 2,
     approvalType: "WAVE_1_PLAN",
     approverRole: "CLIENT",
@@ -1598,8 +1721,11 @@ const STAGE_SOP_DEFAULTS: Record<
     productionCategory: "MONTHLY_SHOOT",
     waveType: "WAVE_2",
     isPieceWork: false,
-    weekday: 4, // Thu Wk N -> Tue Wk N+1 approval due
+    weekday: 4, // Thu Wk 1
     weekOffset: 1,
+    prodOffsetDays: -1, // Wed Wk 1
+    approvalOffsetDays: 5, // Tue Wk 2
+    publishOffsetDays: 7, // Thu Wk 2
     estimatedHours: 5,
     approvalType: "WAVE_2_PLAN",
     approverRole: "ADMIN_THEN_CLIENT",
@@ -1612,6 +1738,9 @@ const STAGE_SOP_DEFAULTS: Record<
     isPieceWork: false,
     weekday: 1, // Mon Wk 2
     weekOffset: 2,
+    prodOffsetDays: -2, // Sat Wk 1
+    approvalOffsetDays: 2, // Wed Wk 2
+    publishOffsetDays: 5, // Sat Wk 2
     estimatedHours: 8,
     approvalType: "FINAL_OUT",
     approverRole: "ADMIN_THEN_CLIENT",
@@ -1622,8 +1751,11 @@ const STAGE_SOP_DEFAULTS: Record<
     productionCategory: "MONTHLY_SHOOT",
     waveType: "MILESTONE",
     isPieceWork: false,
-    weekday: 4, // Thu Wk 2
+    weekday: 3, // Wed Wk 2
     weekOffset: 2,
+    prodOffsetDays: -1, // Tue Wk 2
+    approvalOffsetDays: 2, // Fri Wk 2
+    publishOffsetDays: 6, // Tue Wk 3
     estimatedHours: 6,
     approvalType: "FINAL_OUT",
     approverRole: "ADMIN_THEN_CLIENT",
@@ -1634,8 +1766,11 @@ const STAGE_SOP_DEFAULTS: Record<
     productionCategory: "MONTHLY_SHOOT",
     waveType: "MILESTONE",
     isPieceWork: false,
-    weekday: 4, // Thu Wk 2
+    weekday: 5, // Fri Wk 2
     weekOffset: 2,
+    prodOffsetDays: -1, // Thu Wk 2
+    approvalOffsetDays: 3, // Mon Wk 3
+    publishOffsetDays: 5, // Wed Wk 3
     estimatedHours: 3,
     approvalType: "FINAL_OUT",
     approverRole: "ADMIN_THEN_CLIENT",
@@ -1648,6 +1783,9 @@ const STAGE_SOP_DEFAULTS: Record<
     isPieceWork: false,
     weekday: 6, // Sat Wk 2
     weekOffset: 2,
+    prodOffsetDays: -1, // Fri Wk 2
+    approvalOffsetDays: 3, // Tue Wk 3
+    publishOffsetDays: 5, // Thu Wk 3
     estimatedHours: 2,
     approvalType: "FINAL_OUT",
     approverRole: "ADMIN_THEN_CLIENT",
@@ -1693,6 +1831,7 @@ export function buildStarterTasksForStages(params: {
     title: string;
     description: string;
     weekNumber: number;
+    contentType: string | null;
     stageKey: string;
     stageOrder: number;
     operationalTrack: OperationalTrackKey | null;
@@ -1726,34 +1865,64 @@ export function buildStarterTasksForStages(params: {
   }> = stages.map((stage) => {
     const sop = STAGE_SOP_DEFAULTS[stage.stageKey];
     const weekNumber = sop?.weekOffset ?? 1;
-    const rawPrepOrExec = sop
+    const rawExec = sop
       ? getRecommendedWeeklyScheduleDate(cleanStart, sop.weekday, weekNumber)
+      : addDaysYmd(cleanStart, 1);
+    const rawProd = sop
+      ? addDaysYmd(rawExec, sop.prodOffsetDays)
       : cleanStart;
-    const execDate = safeOpDate(rawPrepOrExec);
-    const prodDeadline = safeOpDate(
-      stage.stageKey === "SHOOT"
-        ? addDaysYmd(execDate, -2)
-        : stage.stageKey === "FINAL_OUT" || stage.stageKey === "EDIT"
-          ? getRecommendedWeeklyScheduleDate(cleanStart, 3, weekNumber)
-          : execDate
-    );
     // Distinct rolling approval due dates:
     // Wave 1 (Tue Wk N) -> Fri Wk N; Wave 2 (Thu Wk N) -> Tue Wk N+1
     const rawApprovalDue =
-      sop?.waveType === "WAVE_1"
+      sop?.waveType === "WAVE_1" && stage.stageKey !== "PROFILE_OPTIMIZATION"
         ? milestones.waves[0].wave1ApprovalDueDate
         : sop?.waveType === "WAVE_2"
           ? milestones.waves[0].wave2ApprovalDueDate
-          : safeOpDate(addDaysYmd(execDate, 1));
-    const approvalDueDate = safeOpDate(rawApprovalDue);
-    const pubDate = safeOpDate(
-      getRecommendedWeeklyScheduleDate(cleanStart, 6, weekNumber + (sop?.waveType === "WAVE_1" || sop?.waveType === "WAVE_2" ? 1 : 0))
-    );
+          : addDaysYmd(rawExec, sop?.approvalOffsetDays ?? 1);
+    const rawPub = addDaysYmd(rawExec, sop?.publishOffsetDays ?? 3);
+
+    const {
+      productionDeadline: prodDeadline,
+      executionDate: execDate,
+      approvalDueDate,
+      publishDate: pubDate,
+    } = resolveStaggeredLifecycleDates({
+      productionDeadline: rawProd,
+      executionDate: rawExec,
+      approvalDueDate: rawApprovalDue,
+      publishDate: rawPub,
+      sundayExceptionAllowed,
+      holidayDates,
+    });
+
     const prodCategory: ProductionCategory =
       planTier === "GROWTH" &&
       (stage.stageKey === "SHOOT" || stage.stageKey === "EDIT")
         ? "GROWTH_SHOOT"
         : sop?.productionCategory ?? "MONTHLY_SHOOT";
+
+    const requiredRole = getRequiredRoleForTask({
+      stageKey: stage.stageKey,
+      operationalTrack: sop?.track ?? null,
+      cadenceSlot: sop?.cadenceSlot ?? null,
+      approverRole: sop?.approverRole ?? null,
+      title: `${stage.label} — ${clientName}`,
+      productionCategory: prodCategory,
+      isPieceWork: sop?.isPieceWork ?? false,
+    });
+    const scheduleDate = getCalendarDisplayDateForTask(
+      {
+        requiredRole,
+        stageKey: stage.stageKey,
+        cadenceSlot: sop?.cadenceSlot ?? null,
+        approvalType: sop?.approvalType ?? "FINAL_OUT",
+        productionDeadline: prodDeadline,
+        executionDate: execDate,
+        approvalDueDate,
+        publishDate: pubDate,
+      },
+      "INTERNAL"
+    );
 
     return {
       clientId,
@@ -1761,19 +1930,12 @@ export function buildStarterTasksForStages(params: {
       title: `${stage.label} — ${clientName}`,
       description: `${tierLabel} stage ${stage.sortOrder} (2027 Rolling SOP)`,
       weekNumber,
+      contentType: null,
       stageKey: stage.stageKey,
       stageOrder: stage.sortOrder,
       operationalTrack: sop?.track ?? null,
       cadenceSlot: sop?.cadenceSlot ?? null,
-      requiredRole: getRequiredRoleForTask({
-        stageKey: stage.stageKey,
-        operationalTrack: sop?.track ?? null,
-        cadenceSlot: sop?.cadenceSlot ?? null,
-        approverRole: sop?.approverRole ?? null,
-        title: `${stage.label} — ${clientName}`,
-        productionCategory: prodCategory,
-        isPieceWork: sop?.isPieceWork ?? false,
-      }),
+      requiredRole,
       dependsOnStageKey: getDependsOnStageKey(stage.stageKey),
       productionCategory: prodCategory,
       waveType: sop?.waveType ?? "MILESTONE",
@@ -1787,7 +1949,7 @@ export function buildStarterTasksForStages(params: {
         stage.stageKey === "CONTENT_PREPARATION"
           ? defaultContentPrepSubActivities.map((a) => ({ ...a }))
           : null,
-      scheduleDate: pubDate,
+      scheduleDate,
       productionDeadline: prodDeadline,
       executionDate: execDate,
       approvalDueDate,
@@ -1822,13 +1984,17 @@ export function buildStarterTasksForStages(params: {
     };
   });
 
-  // Add rolling Friday Piece-Work & Week 3/Week 4 milestones for GROWTH or standard 8-stage cycles
+  // Add rolling Friday Piece-Work shoot for GROWTH or standard 8-stage cycles
   if (planTier === "GROWTH" || stages.some((s) => s.stageKey === "SHOOT")) {
     const w1 = milestones.waves[0];
-    const friShoot = safeOpDate(w1.pieceWorkShootDate);
-    const thuPrep = safeOpDate(w1.wave2PrepDate);
-    const tueApproval = safeOpDate(w1.wave2ApprovalDueDate);
-    const satPublish = safeOpDate(addDaysYmd(friShoot, 1));
+    const pwDates = resolveStaggeredLifecycleDates({
+      productionDeadline: w1.wave2PrepDate, // Thu Wk 1
+      executionDate: w1.pieceWorkShootDate, // Fri Wk 1
+      approvalDueDate: w1.wave2ApprovalDueDate, // Tue Wk 2
+      publishDate: addDaysYmd(w1.wave2ApprovalDueDate, 1), // Wed Wk 2
+      sundayExceptionAllowed,
+      holidayDates,
+    });
     tasks.push({
       clientId,
       assignedUserId,
@@ -1836,6 +2002,7 @@ export function buildStarterTasksForStages(params: {
       description:
         "Thu Week 1 pre-production + Friday piece-work shoot; Week 2 rollout & Tue Week 2 approval window.",
       weekNumber: 1,
+      contentType: "Reel",
       stageKey: "SHOOT",
       stageOrder: 5,
       operationalTrack: "EDITING_PRODUCTION",
@@ -1849,13 +2016,13 @@ export function buildStarterTasksForStages(params: {
       equipmentRequired: "Camera + Microphone",
       isPieceWork: true,
       subActivities: null,
-      scheduleDate: satPublish,
-      productionDeadline: thuPrep,
-      executionDate: friShoot,
-      approvalDueDate: tueApproval,
+      scheduleDate: pwDates.executionDate,
+      productionDeadline: pwDates.productionDeadline,
+      executionDate: pwDates.executionDate,
+      approvalDueDate: pwDates.approvalDueDate,
       approvalType: "PIECE_WORK_PREPROD",
       approverRole: "ADMIN_THEN_CLIENT",
-      publishDate: satPublish,
+      publishDate: pwDates.publishDate,
       finalOutStatus: "NOT_READY" as const,
       isClientVisible: false,
       isAdminVerified: false,
@@ -1869,13 +2036,191 @@ export function buildStarterTasksForStages(params: {
     });
   }
 
+  // Add staggered Weeks 2–4 Posters & Reel deliverables when standard stages are configured
+  if (stages.length >= 4 && planTier !== "CUSTOM") {
+    const deliverableBlueprints: Array<{
+      title: string;
+      description: string;
+      weekNumber: number;
+      contentType: string;
+      stageKey: string;
+      stageOrder: number;
+      track: OperationalTrackKey;
+      requiredRole: EmployeeRoleScope;
+      waveType: WaveType;
+      estimatedHours: number;
+      prodOffset: number;
+      execOffset: number;
+      apprOffset: number;
+      pubOffset: number;
+    }> = [
+      {
+        title: `Week 2 Poster Design #1 — ${clientName}`,
+        description: "Week 2 visual poster deliverable (Designer L1).",
+        weekNumber: 2,
+        contentType: "Poster",
+        stageKey: "CONTENT_PREPARATION",
+        stageOrder: 2,
+        track: "BASIC_DESIGNING",
+        requiredRole: "DESIGNER_L1",
+        waveType: "WAVE_1",
+        estimatedHours: 4,
+        prodOffset: 2, // Wed Wk 1
+        execOffset: 4, // Fri Wk 1
+        apprOffset: 7, // Mon Wk 2
+        pubOffset: 9, // Wed Wk 2
+      },
+      {
+        title: `Week 3 Creative Poster #2 — ${clientName}`,
+        description: "Week 3 campaign poster deliverable (Designer L1).",
+        weekNumber: 3,
+        contentType: "Poster",
+        stageKey: "CONTENT_PREPARATION",
+        stageOrder: 2,
+        track: "BASIC_DESIGNING",
+        requiredRole: "DESIGNER_L1",
+        waveType: "WAVE_2",
+        estimatedHours: 4,
+        prodOffset: 10, // Thu Wk 2
+        execOffset: 12, // Sat Wk 2
+        apprOffset: 15, // Tue Wk 3
+        pubOffset: 17, // Thu Wk 3
+      },
+      {
+        title: `Week 3 Reel Edit & Rollout — ${clientName}`,
+        description: "Week 3 primary reel edit, verification & publishing slot.",
+        weekNumber: 3,
+        contentType: "Reel",
+        stageKey: "EDIT",
+        stageOrder: 6,
+        track: "EDITING_PRODUCTION",
+        requiredRole: "VIDEO_EDITOR",
+        waveType: "MILESTONE",
+        estimatedHours: 5,
+        prodOffset: 14, // Mon Wk 3
+        execOffset: 16, // Wed Wk 3
+        apprOffset: 18, // Fri Wk 3
+        pubOffset: 19, // Sat Wk 3
+      },
+      {
+        title: `Week 4 Campaign Key Visual — ${clientName}`,
+        description: "Week 4 senior campaign visual asset (Designer L2).",
+        weekNumber: 4,
+        contentType: "Senior Campaign Key Visual",
+        stageKey: "CONTENT_PREPARATION",
+        stageOrder: 2,
+        track: "BASIC_DESIGNING",
+        requiredRole: "DESIGNER_L2",
+        waveType: "MILESTONE",
+        estimatedHours: 4,
+        prodOffset: 15, // Tue Wk 3
+        execOffset: 17, // Thu Wk 3
+        apprOffset: 21, // Mon Wk 4
+        pubOffset: 23, // Wed Wk 4
+      },
+      {
+        title: `Week 4 Reel Edit & Rollout — ${clientName}`,
+        description: "Week 4 closing reel edit & rollout deliverable.",
+        weekNumber: 4,
+        contentType: "Reel",
+        stageKey: "EDIT",
+        stageOrder: 6,
+        track: "EDITING_PRODUCTION",
+        requiredRole: "VIDEO_EDITOR",
+        waveType: "MILESTONE",
+        estimatedHours: 5,
+        prodOffset: 19, // Sat Wk 3
+        execOffset: 21, // Mon Wk 4
+        apprOffset: 23, // Wed Wk 4
+        pubOffset: 25, // Fri Wk 4
+      },
+    ];
+
+    for (const bp of deliverableBlueprints) {
+      const dates = resolveStaggeredLifecycleDates({
+        productionDeadline: addDaysYmd(cleanStart, bp.prodOffset),
+        executionDate: addDaysYmd(cleanStart, bp.execOffset),
+        approvalDueDate: addDaysYmd(cleanStart, bp.apprOffset),
+        publishDate: addDaysYmd(cleanStart, bp.pubOffset),
+        sundayExceptionAllowed,
+        holidayDates,
+      });
+      tasks.push({
+        clientId,
+        assignedUserId,
+        title: bp.title,
+        description: bp.description,
+        weekNumber: bp.weekNumber,
+        contentType: bp.contentType,
+        stageKey: bp.stageKey,
+        stageOrder: bp.stageOrder,
+        operationalTrack: bp.track,
+        cadenceSlot: null,
+        requiredRole: bp.requiredRole,
+        dependsOnStageKey: getDependsOnStageKey(bp.stageKey),
+        productionCategory: planTier === "GROWTH" ? "GROWTH_SHOOT" : "MONTHLY_SHOOT",
+        waveType: bp.waveType,
+        estimatedHours: bp.estimatedHours,
+        shootLocation: null,
+        equipmentRequired: null,
+        isPieceWork: false,
+        subActivities: null,
+        scheduleDate: dates.executionDate,
+        productionDeadline: dates.productionDeadline,
+        executionDate: dates.executionDate,
+        approvalDueDate: dates.approvalDueDate,
+        approvalType: "CLIENT_FINAL_OUT",
+        approverRole: "ADMIN_THEN_CLIENT",
+        publishDate: dates.publishDate,
+        finalOutStatus: "NOT_READY" as const,
+        isClientVisible: false,
+        isAdminVerified: false,
+        exceptionStatus: null,
+        delayAttribution: "NONE" as const,
+        versionNumber: 1,
+        calendarColorState: "HAVENT_INITIATED" as const,
+        executionStatus: "HAVENT_INITIATED" as const,
+        activityLog: [],
+        createdBy,
+      });
+    }
+  }
+
   if (stages.length > 0) {
-    const w3Sat = safeOpDate(milestones.week3SatStrategyDate);
-    const w4Tue = safeOpDate(milestones.week4TueNextWave1Prep);
-    const w4Fri = safeOpDate(milestones.week4FriNextWave1ApprovalDue);
-    const w4Thu = safeOpDate(milestones.week4ThuNextWave2Prep);
-    const nextW1Tue = safeOpDate(milestones.nextCycleWeek1TueWave2ApprovalDue);
-    const w4Sat = safeOpDate(milestones.week4SatCloseoutDate);
+    const w3Dates = resolveStaggeredLifecycleDates({
+      productionDeadline: addDaysYmd(cleanStart, 17), // Thu Wk 3
+      executionDate: addDaysYmd(cleanStart, 18), // Fri Wk 3
+      approvalDueDate: milestones.week3SatStrategyDate, // Sat Wk 3
+      publishDate: addDaysYmd(cleanStart, 21), // Mon Wk 4
+      sundayExceptionAllowed,
+      holidayDates,
+    });
+    const w4Wave1Dates = resolveStaggeredLifecycleDates({
+      productionDeadline: addDaysYmd(cleanStart, 21), // Mon Wk 4
+      executionDate: milestones.week4TueNextWave1Prep, // Tue Wk 4
+      approvalDueDate: milestones.week4FriNextWave1ApprovalDue, // Fri Wk 4
+      publishDate: milestones.week4SatCloseoutDate, // Sat Wk 4
+      sundayExceptionAllowed,
+      holidayDates,
+    });
+    const w4Wave2Dates = resolveStaggeredLifecycleDates({
+      productionDeadline: addDaysYmd(cleanStart, 23), // Wed Wk 4
+      executionDate: milestones.week4ThuNextWave2Prep, // Thu Wk 4
+      approvalDueDate: milestones.nextCycleWeek1TueWave2ApprovalDue, // Next Wk1 Tue
+      publishDate: addDaysYmd(milestones.nextCycleWeek1TueWave2ApprovalDue, 2), // Next Wk1 Thu
+      sundayExceptionAllowed,
+      holidayDates,
+    });
+    const w4CloseDates = resolveStaggeredLifecycleDates({
+      productionDeadline: addDaysYmd(cleanStart, 23), // Wed Wk 4
+      executionDate: addDaysYmd(cleanStart, 24), // Thu Wk 4
+      approvalDueDate: addDaysYmd(cleanStart, 25), // Fri Wk 4
+      publishDate: milestones.week4SatCloseoutDate, // Sat Wk 4
+      sundayExceptionAllowed,
+      holidayDates,
+    });
+    const _unusedSafeOp = safeOpDate;
+    void _unusedSafeOp;
 
     tasks.push(
       {
@@ -1885,6 +2230,7 @@ export function buildStarterTasksForStages(params: {
         description:
           "Preliminary performance analysis & next-cycle strategic direction.",
         weekNumber: 3,
+        contentType: null,
         stageKey: "CONTENT_CONFIRMATION",
         stageOrder: 3,
         operationalTrack: "PERFORMANCE_ANALYSIS",
@@ -1898,13 +2244,13 @@ export function buildStarterTasksForStages(params: {
         equipmentRequired: null,
         isPieceWork: false,
         subActivities: null,
-        scheduleDate: w3Sat,
-        productionDeadline: addDaysYmd(w3Sat, -1),
-        executionDate: w3Sat,
-        approvalDueDate: w4Tue,
+        scheduleDate: w3Dates.executionDate,
+        productionDeadline: w3Dates.productionDeadline,
+        executionDate: w3Dates.executionDate,
+        approvalDueDate: w3Dates.approvalDueDate,
         approvalType: "CYCLE_HANDOVER",
         approverRole: "ADMIN_THEN_CLIENT",
-        publishDate: w3Sat,
+        publishDate: w3Dates.publishDate,
         finalOutStatus: "NOT_READY" as const,
         isClientVisible: true,
         isAdminVerified: false,
@@ -1923,6 +2269,7 @@ export function buildStarterTasksForStages(params: {
         description:
           "Prepare Wave 1 (concepts, hooks, scripts, poster briefs) for Next Cycle Week 1; client approval due Week 4 Friday.",
         weekNumber: 4,
+        contentType: null,
         stageKey: "CONTENT_PREPARATION",
         stageOrder: 2,
         operationalTrack: "CONTENT_STRATEGY",
@@ -1936,13 +2283,13 @@ export function buildStarterTasksForStages(params: {
         equipmentRequired: null,
         isPieceWork: false,
         subActivities: null,
-        scheduleDate: w4Fri,
-        productionDeadline: w4Tue,
-        executionDate: w4Tue,
-        approvalDueDate: w4Fri,
+        scheduleDate: w4Wave1Dates.executionDate,
+        productionDeadline: w4Wave1Dates.productionDeadline,
+        executionDate: w4Wave1Dates.executionDate,
+        approvalDueDate: w4Wave1Dates.approvalDueDate,
         approvalType: "WAVE_1_PLAN",
         approverRole: "ADMIN_THEN_CLIENT",
-        publishDate: w4Fri,
+        publishDate: w4Wave1Dates.publishDate,
         finalOutStatus: "NOT_READY" as const,
         isClientVisible: true,
         isAdminVerified: false,
@@ -1961,6 +2308,7 @@ export function buildStarterTasksForStages(params: {
         description:
           "Prepare Wave 2 for Next Cycle Week 1 + pre-production; client approval due Tuesday of Next Cycle Week 1.",
         weekNumber: 4,
+        contentType: null,
         stageKey: "PRE_PRODUCTION",
         stageOrder: 4,
         operationalTrack: "CONTENT_STRATEGY",
@@ -1974,13 +2322,13 @@ export function buildStarterTasksForStages(params: {
         equipmentRequired: null,
         isPieceWork: false,
         subActivities: null,
-        scheduleDate: nextW1Tue,
-        productionDeadline: w4Thu,
-        executionDate: w4Thu,
-        approvalDueDate: nextW1Tue,
+        scheduleDate: w4Wave2Dates.executionDate,
+        productionDeadline: w4Wave2Dates.productionDeadline,
+        executionDate: w4Wave2Dates.executionDate,
+        approvalDueDate: w4Wave2Dates.approvalDueDate,
         approvalType: "WAVE_2_PLAN",
         approverRole: "ADMIN_THEN_CLIENT",
-        publishDate: nextW1Tue,
+        publishDate: w4Wave2Dates.publishDate,
         finalOutStatus: "NOT_READY" as const,
         isClientVisible: true,
         isAdminVerified: false,
@@ -1999,6 +2347,7 @@ export function buildStarterTasksForStages(params: {
         description:
           "Cycle closeout check, performance report delivery, and outstanding work accounting.",
         weekNumber: 4,
+        contentType: null,
         stageKey: "SCHEDULING",
         stageOrder: 8,
         operationalTrack: "PERFORMANCE_ANALYSIS",
@@ -2012,13 +2361,13 @@ export function buildStarterTasksForStages(params: {
         equipmentRequired: null,
         isPieceWork: false,
         subActivities: null,
-        scheduleDate: w4Sat,
-        productionDeadline: addDaysYmd(w4Sat, -1),
-        executionDate: w4Sat,
-        approvalDueDate: w4Sat,
+        scheduleDate: w4CloseDates.publishDate,
+        productionDeadline: w4CloseDates.productionDeadline,
+        executionDate: w4CloseDates.executionDate,
+        approvalDueDate: w4CloseDates.approvalDueDate,
         approvalType: "CYCLE_HANDOVER",
         approverRole: "ADMIN",
-        publishDate: w4Sat,
+        publishDate: w4CloseDates.publishDate,
         finalOutStatus: "NOT_READY" as const,
         isClientVisible: false,
         isAdminVerified: false,
