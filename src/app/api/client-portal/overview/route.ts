@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse, connection } from "next/server";
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, or } from "drizzle-orm";
 import { db } from "@/db";
 import {
   calendarTasks,
@@ -100,7 +100,10 @@ function mapTaskToPortalItem(
     channel: t.platform ?? "Schedule",
     contentFormat: t.contentType ?? "Deliverable",
     briefOrCaption: t.description ?? t.contentDetails ?? null,
-    assetUrl: t.finalOutAssetUrl ?? null,
+    assetUrl:
+      t.finalOutStatus === "ADMIN_CHANGES_REQUESTED"
+        ? null
+        : (t.finalOutAssetUrl ?? null),
     stageKey: t.stageKey ?? null,
     stageLabel: t.stageKey ? getStageLabel(t.stageKey) : null,
     operationalTrack: t.operationalTrack ?? null,
@@ -209,8 +212,10 @@ export async function GET(req: NextRequest) {
           .where(
             and(
               eq(calendarTasks.clientId, tenant.clientId),
-              eq(calendarTasks.isClientVisible, true),
-              eq(calendarTasks.isPieceWork, false)
+              or(
+                eq(calendarTasks.isPieceWork, false),
+                isNull(calendarTasks.isPieceWork)
+              )
             )
           )
           .orderBy(asc(calendarTasks.scheduleDate), asc(calendarTasks.id)),
@@ -230,16 +235,21 @@ export async function GET(req: NextRequest) {
     const verifiedCurrentMonthItems = currentMonthItems.filter((item) =>
       verifiedPlanIds.has(item.planId)
     );
-    // Strict rule: Client Portal only displays non-piece-work deliverables verified by Admin.
-    // Piece-work items (isPieceWork === true or productionCategory === "PIECE_WORK") are NEVER exposed.
-    const clientTasks = allClientTasks.filter(
-      (t) =>
-        !t.isPieceWork &&
-        t.productionCategory !== "PIECE_WORK" &&
-        (t.isAdminVerified ||
-          t.finalOutStatus === "PENDING_CLIENT_APPROVAL" ||
-          t.finalOutStatus === "APPROVED")
-    );
+    // Strict rule: Client Portal never exposes piece-work items (isPieceWork === true or productionCategory === "PIECE_WORK").
+    // Non-piece-work starter, cycle, and client-visible tasks populate Stage 1–8 progress and the Content Rollout calendar.
+    const clientTasks = allClientTasks.filter((t) => {
+      if (t.isPieceWork || t.productionCategory === "PIECE_WORK") {
+        return false;
+      }
+      if (t.isClientVisible === true || t.isClientVisible === null || t.isClientVisible === undefined) {
+        return true;
+      }
+      return Boolean(
+        t.stageKey &&
+          Array.isArray(t.activityLog) &&
+          t.activityLog.some((entry) => entry.action === "CYCLE_GENERATED")
+      );
+    });
 
     const effectiveStages =
       configuredStages.length > 0

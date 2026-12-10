@@ -22,8 +22,17 @@ async function ClientPortalContent() {
   }
 
   const now = new Date();
-  const initialYear = now.getUTCFullYear();
-  const initialMonth = now.getUTCMonth() + 1;
+  const todayYmd = now.toISOString().slice(0, 10);
+  const useCycleStartMonth =
+    Boolean(tenant.startDate) &&
+    (todayYmd < tenant.startDate! ||
+      Boolean(tenant.endDate && todayYmd > tenant.endDate));
+  const initialYear = useCycleStartMonth
+    ? Number(tenant.startDate!.slice(0, 4))
+    : now.getUTCFullYear();
+  const initialMonth = useCycleStartMonth
+    ? Number(tenant.startDate!.slice(5, 7))
+    : now.getUTCMonth() + 1;
 
   return (
     <ClientPortalDashboard
