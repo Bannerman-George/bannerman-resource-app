@@ -81,6 +81,8 @@ async function DashboardContent() {
           timelineLabel: clients.timelineLabel,
           startDate: clients.startDate,
           endDate: clients.endDate,
+          contentCycleStartDate: clients.contentCycleStartDate,
+          contentCycleEndDate: clients.contentCycleEndDate,
           clientGroup: clients.clientGroup,
           sundayExceptionAllowed: clients.sundayExceptionAllowed,
           holidayDates: clients.holidayDates,
@@ -105,6 +107,12 @@ async function DashboardContent() {
     timelineLabel: c.timelineLabel,
     startDate: c.startDate ? String(c.startDate).slice(0, 10) : null,
     endDate: c.endDate ? String(c.endDate).slice(0, 10) : null,
+    contentCycleStartDate: c.contentCycleStartDate
+      ? String(c.contentCycleStartDate).slice(0, 10)
+      : null,
+    contentCycleEndDate: c.contentCycleEndDate
+      ? String(c.contentCycleEndDate).slice(0, 10)
+      : null,
     clientGroup: c.clientGroup,
     sundayExceptionAllowed: Boolean(c.sundayExceptionAllowed),
     holidayDates: Array.isArray(c.holidayDates) ? c.holidayDates : [],
@@ -170,6 +178,7 @@ async function DashboardContent() {
       platform: calendarTasks.platform,
       contentType: calendarTasks.contentType,
       stageKey: calendarTasks.stageKey,
+      cycleType: calendarTasks.cycleType,
       operationalTrack: calendarTasks.operationalTrack,
       cadenceSlot: calendarTasks.cadenceSlot,
       productionCategory: calendarTasks.productionCategory,
@@ -209,6 +218,7 @@ async function DashboardContent() {
   const calendarTasksForView: DashboardCalendarTask[] = scopedCalendarTasks.map(
     (t) => ({
       ...t,
+      cycleType: t.cycleType ?? "PRODUCTION_SCHEDULING_CYCLE",
       requiredRole: getRequiredRoleForTask(t),
       scheduleDate:
         typeof t.scheduleDate === "string"

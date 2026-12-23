@@ -12,6 +12,7 @@ import {
   DEFAULT_CONTENT_PREP_SUBACTIVITIES,
   formatContentCycleRange,
   getContentCycleEndDate,
+  getContentPrepCycleWindow,
   getNextMondayYmd,
   isMondayYmd,
   resolveClientProductionPolicy,
@@ -22,6 +23,7 @@ import {
 import { AuthGuardError, requireActiveUser } from "@/lib/session-guard";
 import {
   runMultiClientAutoScheduler,
+  syncDownstreamHandoffs,
   wireClientStageDependencies,
 } from "@/lib/auto-scheduler";
 
@@ -136,6 +138,16 @@ export async function PATCH(
       if (nextStart && body.endDate === undefined) {
         updates.endDate = getContentCycleEndDate(nextStart);
       }
+      const prepWin = nextStart
+        ? getContentPrepCycleWindow(nextStart, {
+            sundayExceptionAllowed: body.sundayExceptionAllowed === true,
+            holidayDates: Array.isArray(body.holidayDates)
+              ? body.holidayDates
+              : null,
+          })
+        : null;
+      updates.contentCycleStartDate = prepWin?.startDate ?? null;
+      updates.contentCycleEndDate = prepWin?.endDate ?? null;
     }
 
     if (body.endDate === null || typeof body.endDate === "string") {
@@ -319,8 +331,14 @@ export async function PATCH(
         );
       }
       const nextEnd = getContentCycleEndDate(nextStart);
+      const nextPrepWin = getContentPrepCycleWindow(nextStart, {
+        sundayExceptionAllowed: body.sundayExceptionAllowed === true,
+        holidayDates: Array.isArray(body.holidayDates) ? body.holidayDates : null,
+      });
       updates.startDate = nextStart;
       updates.endDate = nextEnd;
+      updates.contentCycleStartDate = nextPrepWin?.startDate ?? null;
+      updates.contentCycleEndDate = nextPrepWin?.endDate ?? null;
       updates.timelineLabel =
         typeof body.timelineLabel === "string" && body.timelineLabel.trim()
           ? body.timelineLabel.trim()
@@ -337,6 +355,15 @@ export async function PATCH(
 
     if (!updated) {
       return NextResponse.json({ error: "Client not found." }, { status: 404 });
+    }
+
+    if (body.syncContentCycle === true) {
+      await syncDownstreamHandoffs({
+        clientId,
+        actorUsername: admin.username,
+        actorRole: admin.role,
+        apply: true,
+      });
     }
 
     if (

@@ -6,6 +6,7 @@ import {
   formatContentCycleRange,
   formatShortDateLabel,
   getClientGroupMeta,
+  getContentPrepCycleWindow,
   getEmployeeRoleScopeMeta,
   getWeek3HandoverWindow,
   OPERATIONAL_TRACKS,
@@ -959,10 +960,10 @@ export function OperationsPanel({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <p className="text-[11px] font-bold uppercase tracking-wider text-[#4C499E]">
-              Content Month SOP · Piece Work &amp; Week 3 Handovers
+              Two-Phase SOP · Content Cycle (T-1 Wk) &amp; Production &amp; Scheduling Cycle
             </p>
             <h2 className="mt-0.5 text-base font-bold text-[#1E2433]">
-              Active Client Cycles &amp; Weekly Production Cadence
+              Active Production &amp; Scheduling Cycles &amp; Weekly Cadence
             </h2>
           </div>
           <button
@@ -1011,7 +1012,7 @@ export function OperationsPanel({
                       </div>
                     </div>
                     <p className="mt-1 text-[11px] text-[#525B6E]">
-                      Cycle:{" "}
+                      Production &amp; Scheduling Cycle:{" "}
                       <strong className="text-[#1E2433]">
                         {formatContentCycleRange(
                           c.startDate,
@@ -1020,6 +1021,17 @@ export function OperationsPanel({
                         )}
                       </strong>
                     </p>
+                    {(() => {
+                      const prep = c.startDate
+                        ? getContentPrepCycleWindow(c.startDate)
+                        : null;
+                      return prep ? (
+                        <p className="mt-0.5 text-[11px] text-[#4C499E]">
+                          Content Cycle (T-1 Wk · Writer Only):{" "}
+                          <strong>{prep.label}</strong>
+                        </p>
+                      ) : null;
+                    })()}
                     {w3 && (
                       <p className="mt-0.5 text-[11px] font-semibold text-[#4C499E]">
                         Week 3 Handover: {formatShortDateLabel(w3.startDate)} –{" "}

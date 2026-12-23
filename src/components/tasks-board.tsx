@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   addDaysYmd,
+  CYCLE_TYPE_OPTIONS,
   DELAY_ATTRIBUTION_OPTIONS,
   EMPLOYEE_ROLE_SCOPE_OPTIONS,
   EXCEPTION_STATUS_OPTIONS,
@@ -11,6 +12,8 @@ import {
   formatShortDateLabel,
   getCadenceSlotMeta,
   getContentCycleWeekNumber,
+  getContentPrepCycleWindow,
+  getCycleTypeMeta,
   getEmployeeRoleScopeMeta,
   getExceptionStatusMeta,
   getExecutionStatusMeta,
@@ -21,6 +24,7 @@ import {
   getRolloutDateForWeek,
   getStageLabel,
   getWeek3HandoverWindow,
+  normalizeCycleType,
   normalizeEmployeeRoleScopes,
   OPERATIONAL_TRACKS,
   OUT_OF_SCOPE_OPTIONS,
@@ -30,6 +34,7 @@ import {
   STANDARD_WORKFLOW_STAGES,
   type ClientPlanTier,
   type ClientProductionPolicy,
+  type CycleType,
   type DelayAttribution,
   type EmployeeRoleScope,
   type OutOfScopeFlag,
@@ -81,6 +86,7 @@ export interface TaskRow {
   contentType: string | null;
   stageKey?: string | null;
   stageOrder?: number | null;
+  cycleType?: CycleType | string | null;
   operationalTrack?: string | null;
   cadenceSlot?: string | null;
   requiredRole?: EmployeeRoleScope | null;
@@ -148,6 +154,8 @@ interface ClientOption {
   productionPolicy?: ClientProductionPolicy | null;
   startDate?: string | null;
   endDate?: string | null;
+  contentCycleStartDate?: string | null;
+  contentCycleEndDate?: string | null;
   sundayExceptionAllowed?: boolean;
   holidayDates?: string[] | null;
 }
@@ -229,6 +237,9 @@ export function TasksBoard({
   const [prevClientsProp, setPrevClientsProp] = useState(clients);
   const [clientFilter, setClientFilter] = useState<string>("ALL");
   const [trackFilter, setTrackFilter] = useState<string>("ALL");
+  const [cycleTypeFilter, setCycleTypeFilter] = useState<
+    "ALL" | "CONTENT_CYCLE" | "PRODUCTION_SCHEDULING_CYCLE"
+  >("ALL");
   const [pieceWorkFilter, setPieceWorkFilter] = useState<
     "ALL" | "PIECE_WORK" | "PERMANENT"
   >("ALL");
@@ -439,6 +450,12 @@ export function TasksBoard({
       if (trackFilter !== "ALL" && t.operationalTrack !== trackFilter) {
         return false;
       }
+      if (
+        cycleTypeFilter !== "ALL" &&
+        normalizeCycleType(t.cycleType) !== cycleTypeFilter
+      ) {
+        return false;
+      }
       if (pieceWorkFilter === "PIECE_WORK" && !t.isPieceWork) {
         return false;
       }
@@ -464,6 +481,7 @@ export function TasksBoard({
     tasks,
     clientFilter,
     trackFilter,
+    cycleTypeFilter,
     pieceWorkFilter,
     filterByActiveCycle,
     selectedFilterClient,
@@ -2105,6 +2123,26 @@ export function TasksBoard({
               {refreshing ? "Refreshing..." : "Refresh"}
             </button>
             <select
+              aria-label="Filter by cycle phase"
+              value={cycleTypeFilter}
+              onChange={(e) =>
+                setCycleTypeFilter(
+                  e.target.value as
+                    | "ALL"
+                    | "CONTENT_CYCLE"
+                    | "PRODUCTION_SCHEDULING_CYCLE"
+                )
+              }
+              className="rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-[#1E2433] outline-none transition focus:border-[#4C499E]"
+            >
+              <option value="ALL">All Cycles (Content + Prod)</option>
+              {CYCLE_TYPE_OPTIONS.map((opt) => (
+                <option key={opt.code} value={opt.code}>
+                  {opt.label} Only
+                </option>
+              ))}
+            </select>
+            <select
               aria-label="Filter by role track"
               value={trackFilter}
               onChange={(e) => setTrackFilter(e.target.value)}
@@ -2149,20 +2187,41 @@ export function TasksBoard({
 
         {selectedFilterClient && (
           <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#4C499E]/20 bg-[#EEF2FF]/60 px-4 py-2.5 text-xs">
-            <div className="text-[#1E2433]">
-              <strong className="text-[#4C499E]">
-                {selectedFilterClient.name} Content Month:
-              </strong>{" "}
-              {formatContentCycleRange(
-                selectedFilterClient.startDate,
-                selectedFilterClient.endDate,
-                selectedFilterClient.timelineLabel
-              )}
+            <div className="text-[#1E2433] space-y-0.5">
+              <div>
+                <strong className="text-[#4C499E]">
+                  {selectedFilterClient.name} Production &amp; Scheduling Cycle:
+                </strong>{" "}
+                {formatContentCycleRange(
+                  selectedFilterClient.startDate,
+                  selectedFilterClient.endDate,
+                  selectedFilterClient.timelineLabel
+                )}
+                {(() => {
+                  const w3 = getWeek3HandoverWindow(selectedFilterClient.startDate);
+                  return w3
+                    ? ` · Week 3 Handover: ${formatShortDateLabel(w3.startDate)} – ${formatShortDateLabel(w3.endDate)}`
+                    : "";
+                })()}
+              </div>
               {(() => {
-                const w3 = getWeek3HandoverWindow(selectedFilterClient.startDate);
-                return w3
-                  ? ` · Week 3 Report & Plan Handover: ${formatShortDateLabel(w3.startDate)} – ${formatShortDateLabel(w3.endDate)}`
-                  : "";
+                const prep = getContentPrepCycleWindow(selectedFilterClient.startDate, {
+                  sundayExceptionAllowed: selectedFilterClient.sundayExceptionAllowed,
+                  holidayDates: selectedFilterClient.holidayDates,
+                });
+                const label =
+                  selectedFilterClient.contentCycleStartDate &&
+                  selectedFilterClient.contentCycleEndDate
+                    ? formatContentCycleRange(
+                        selectedFilterClient.contentCycleStartDate,
+                        selectedFilterClient.contentCycleEndDate
+                      )
+                    : prep?.label;
+                return label ? (
+                  <div className="text-[11px] font-semibold text-violet-800">
+                    Content Cycle (T-1 Wk · Content Writer Only): {label}
+                  </div>
+                ) : null;
               })()}
             </div>
             {selectedFilterClient.startDate && selectedFilterClient.endDate && (
@@ -2262,14 +2321,39 @@ export function TasksBoard({
                           </span>
                         </div>
                         {group.clientMeta && (
-                          <p className="mt-0.5 text-[11px] text-[#64748B]">
-                            Cycle:{" "}
-                            {formatContentCycleRange(
-                              group.clientMeta.startDate,
-                              group.clientMeta.endDate,
-                              group.clientMeta.timelineLabel
-                            )}
-                          </p>
+                          <div className="mt-0.5 flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-[#64748B]">
+                            <span>
+                              Prod &amp; Sched Cycle:{" "}
+                              {formatContentCycleRange(
+                                group.clientMeta.startDate,
+                                group.clientMeta.endDate,
+                                group.clientMeta.timelineLabel
+                              )}
+                            </span>
+                            {(() => {
+                              const prep = getContentPrepCycleWindow(
+                                group.clientMeta.startDate,
+                                {
+                                  sundayExceptionAllowed:
+                                    group.clientMeta.sundayExceptionAllowed,
+                                  holidayDates: group.clientMeta.holidayDates,
+                                }
+                              );
+                              const prepLabel =
+                                group.clientMeta.contentCycleStartDate &&
+                                group.clientMeta.contentCycleEndDate
+                                  ? formatContentCycleRange(
+                                      group.clientMeta.contentCycleStartDate,
+                                      group.clientMeta.contentCycleEndDate
+                                    )
+                                  : prep?.label;
+                              return prepLabel ? (
+                                <span className="font-semibold text-violet-700">
+                                  Content Cycle (T-1): {prepLabel}
+                                </span>
+                              ) : null;
+                            })()}
+                          </div>
                         )}
                       </div>
                     </div>
@@ -2346,13 +2430,29 @@ export function TasksBoard({
                           {t.stageOrder ? `${t.stageOrder}. ` : ""}
                           {getStageLabel(t.stageKey)}
                         </span>
+                        {(() => {
+                          const cMeta = getCycleTypeMeta(t.cycleType);
+                          return (
+                            <span
+                              className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${cMeta.badgeStyle}`}
+                            >
+                              {cMeta.shortLabel}
+                            </span>
+                          );
+                        })()}
                         <span className="text-xs font-semibold text-[#525B6E]">
                           {t.clientName}
                         </span>
-                        {computedCycleWeek && (
-                          <span className="rounded-full bg-[#F2B705]/20 px-2 py-0.5 text-[10px] font-bold text-[#9A6B00]">
-                            Cycle Wk {computedCycleWeek}
+                        {normalizeCycleType(t.cycleType) === "CONTENT_CYCLE" ? (
+                          <span className="rounded-full bg-violet-100 px-2 py-0.5 text-[10px] font-bold text-violet-800">
+                            T-1 Wk Prep
                           </span>
+                        ) : (
+                          computedCycleWeek && (
+                            <span className="rounded-full bg-[#F2B705]/20 px-2 py-0.5 text-[10px] font-bold text-[#9A6B00]">
+                              Prod Wk {computedCycleWeek}
+                            </span>
+                          )
                         )}
                         {trackMeta && (
                           <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-semibold text-[#525B6E]">

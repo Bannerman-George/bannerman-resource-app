@@ -14,7 +14,53 @@ export type OperationalTrackKey =
   | "BASIC_DESIGNING"
   | "PERFORMANCE_ANALYSIS";
 
+export type CycleType = "CONTENT_CYCLE" | "PRODUCTION_SCHEDULING_CYCLE";
+
+export const CYCLE_TYPE_OPTIONS: ReadonlyArray<{
+  code: CycleType;
+  label: string;
+  shortLabel: string;
+  description: string;
+  badgeStyle: string;
+}> = [
+  {
+    code: "CONTENT_CYCLE",
+    label: "Content Cycle",
+    shortLabel: "Content Cycle (T-1 Wk)",
+    description:
+      "T-1 week (Mon–Sat) prior to Production & Scheduling Cycle · Content Writer prep, approval windows & production handover.",
+    badgeStyle:
+      "border-violet-300 bg-violet-50 text-violet-800 dark:border-violet-700 dark:bg-violet-950/50 dark:text-violet-300",
+  },
+  {
+    code: "PRODUCTION_SCHEDULING_CYCLE",
+    label: "Production & Scheduling Cycle",
+    shortLabel: "Production & Scheduling",
+    description:
+      "28-day Mon–Sat operational execution, shoots, edits, Final Out & publishing rollout.",
+    badgeStyle:
+      "border-[#4C499E]/30 bg-[#EEF2FF] text-[#4C499E] dark:border-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300",
+  },
+];
+
+export function normalizeCycleType(raw: string | null | undefined): CycleType {
+  return raw?.trim().toUpperCase() === "CONTENT_CYCLE"
+    ? "CONTENT_CYCLE"
+    : "PRODUCTION_SCHEDULING_CYCLE";
+}
+
+export function getCycleTypeMeta(raw: string | null | undefined) {
+  const code = normalizeCycleType(raw);
+  return (
+    CYCLE_TYPE_OPTIONS.find((opt) => opt.code === code) ?? CYCLE_TYPE_OPTIONS[1]
+  );
+}
+
 export type CadenceSlotKey =
+  | "CONTENT_CYCLE_PREP"
+  | "CONTENT_CYCLE_REVIEW_WINDOW"
+  | "CONTENT_CYCLE_FINAL_APPROVAL"
+  | "CONTENT_CYCLE_HANDOVER"
   | "MON_TUE_PERMANENT_SHOOT"
   | "WED_PLAN_INITIATION"
   | "THU_PIECE_WORK_PREP"
@@ -315,6 +361,7 @@ export function normalizeEmployeeRoleScopes(
 
 export function getRequiredRoleForTask(input: {
   requiredRole?: string | null;
+  cycleType?: string | null;
   stageKey?: string | null;
   operationalTrack?: string | null;
   contentType?: string | null;
@@ -324,6 +371,13 @@ export function getRequiredRoleForTask(input: {
   productionCategory?: string | null;
   isPieceWork?: boolean | null;
 }): EmployeeRoleScope {
+  if (
+    input.cycleType === "CONTENT_CYCLE" ||
+    input.cadenceSlot?.startsWith("CONTENT_CYCLE_")
+  ) {
+    return "CONTENT_WRITER";
+  }
+
   if (input.requiredRole) {
     const clean = input.requiredRole.trim().toUpperCase() as EmployeeRoleScope;
     if (VALID_EMPLOYEE_ROLE_SCOPES.has(clean)) {
@@ -1473,6 +1527,44 @@ export function getContentCycleEndDate(mondayStartYmd: string): string {
   return addDaysYmd(mondayStartYmd.slice(0, 10), 26);
 }
 
+/**
+ * Computes the dedicated T-1 week Content Cycle (Mon–Sat, 6 operational days)
+ * immediately preceding the client's Production & Scheduling Cycle start Monday,
+ * skipping Sundays (unless `sundayExceptionAllowed`) and respecting configured holidays.
+ */
+export function getContentPrepCycleWindow(
+  productionStartYmd: string | null | undefined,
+  opts?: {
+    sundayExceptionAllowed?: boolean;
+    holidayDates?: readonly string[] | null;
+  }
+): {
+  startDate: string;
+  endDate: string;
+  operationalDays: string[];
+  label: string;
+} | null {
+  if (!productionStartYmd) return null;
+  const prodStart = productionStartYmd.slice(0, 10);
+  if (parseYmdUtcMs(prodStart) === null) return null;
+
+  const nominalMon = addDaysYmd(prodStart, -7);
+  const nominalSat = addDaysYmd(prodStart, -2);
+  const allSpanDays = buildCrossMonthCycleDates(nominalMon, nominalSat);
+  const operationalDays = allSpanDays.filter(
+    (ymd) => isOperationalDate(ymd, opts).operational
+  );
+
+  const startDate = operationalDays[0] ?? nominalMon;
+  const endDate = operationalDays[operationalDays.length - 1] ?? nominalSat;
+  return {
+    startDate,
+    endDate,
+    operationalDays,
+    label: formatContentCycleRange(startDate, endDate),
+  };
+}
+
 export function isOperationalDate(
   ymd: string,
   opts?: {
@@ -1558,6 +1650,7 @@ export function getPreferredPieceWorkFridayDate(
  */
 export function getCalendarDisplayDateForTask(
   task: {
+    cycleType?: string | null;
     requiredRole?: string | null;
     stageKey?: string | null;
     operationalTrack?: string | null;
@@ -1596,6 +1689,13 @@ export function getCalendarDisplayDateForTask(
       return appr;
     }
     return pub || appr || exec || sched || "";
+  }
+
+  if (
+    task.cycleType === "CONTENT_CYCLE" ||
+    task.cadenceSlot?.startsWith("CONTENT_CYCLE_")
+  ) {
+    return exec || prod || appr || pub || sched || "";
   }
 
   const effectiveRole = getRequiredRoleForTask(task);
@@ -1889,6 +1989,7 @@ export function buildStarterTasksForStages(params: {
     contentType: string | null;
     stageKey: string;
     stageOrder: number;
+    cycleType: CycleType;
     operationalTrack: OperationalTrackKey | null;
     cadenceSlot: CadenceSlotKey | null;
     requiredRole: EmployeeRoleScope;
@@ -1988,6 +2089,7 @@ export function buildStarterTasksForStages(params: {
       contentType: null,
       stageKey: stage.stageKey,
       stageOrder: stage.sortOrder,
+      cycleType: "PRODUCTION_SCHEDULING_CYCLE" as const,
       operationalTrack: sop?.track ?? null,
       cadenceSlot: sop?.cadenceSlot ?? null,
       requiredRole,
@@ -2060,6 +2162,7 @@ export function buildStarterTasksForStages(params: {
       contentType: "Reel",
       stageKey: "SHOOT",
       stageOrder: 5,
+      cycleType: "PRODUCTION_SCHEDULING_CYCLE" as const,
       operationalTrack: "EDITING_PRODUCTION",
       cadenceSlot: "FRI_PIECE_WORK_SHOOT",
       requiredRole: "VIDEOGRAPHER",
@@ -2209,6 +2312,7 @@ export function buildStarterTasksForStages(params: {
         contentType: bp.contentType,
         stageKey: bp.stageKey,
         stageOrder: bp.stageOrder,
+        cycleType: "PRODUCTION_SCHEDULING_CYCLE" as const,
         operationalTrack: bp.track,
         cadenceSlot: null,
         requiredRole: bp.requiredRole,
@@ -2288,6 +2392,7 @@ export function buildStarterTasksForStages(params: {
         contentType: null,
         stageKey: "CONTENT_CONFIRMATION",
         stageOrder: 3,
+        cycleType: "PRODUCTION_SCHEDULING_CYCLE" as const,
         operationalTrack: "PERFORMANCE_ANALYSIS",
         cadenceSlot: "WEEK3_SAT_STRATEGY",
         requiredRole: "MARKETING_STRATEGIST",
@@ -2327,6 +2432,7 @@ export function buildStarterTasksForStages(params: {
         contentType: null,
         stageKey: "CONTENT_PREPARATION",
         stageOrder: 2,
+        cycleType: "PRODUCTION_SCHEDULING_CYCLE" as const,
         operationalTrack: "CONTENT_STRATEGY",
         cadenceSlot: "WEEK4_NEXT_CYCLE_WAVE1",
         requiredRole: "BRAND_STRATEGIST",
@@ -2366,6 +2472,7 @@ export function buildStarterTasksForStages(params: {
         contentType: null,
         stageKey: "PRE_PRODUCTION",
         stageOrder: 4,
+        cycleType: "PRODUCTION_SCHEDULING_CYCLE" as const,
         operationalTrack: "CONTENT_STRATEGY",
         cadenceSlot: "WEEK4_NEXT_CYCLE_WAVE2",
         requiredRole: "CONTENT_WRITER",
@@ -2405,6 +2512,7 @@ export function buildStarterTasksForStages(params: {
         contentType: null,
         stageKey: "SCHEDULING",
         stageOrder: 8,
+        cycleType: "PRODUCTION_SCHEDULING_CYCLE" as const,
         operationalTrack: "PERFORMANCE_ANALYSIS",
         cadenceSlot: "WEEK4_SAT_CLOSEOUT",
         requiredRole: "SOCIAL_MEDIA_MANAGER",
@@ -2437,5 +2545,242 @@ export function buildStarterTasksForStages(params: {
     );
   }
 
+  if (stages.length > 0) {
+    const contentCycleItems = buildContentCycleTasks({
+      clientId,
+      clientName,
+      productionStartDate: cleanStart,
+      assignedUserId,
+      createdBy,
+      sundayExceptionAllowed,
+      holidayDates,
+    });
+    tasks.push(...contentCycleItems);
+  }
+
   return tasks;
+}
+
+/**
+ * Computes the 4 sequential Content-Writer-only milestones for the T-1 week
+ * Content Cycle immediately preceding `productionStartDate`.
+ */
+export function buildContentCycleTasks(params: {
+  clientId: number;
+  clientName: string;
+  productionStartDate: string;
+  assignedUserId: number | null;
+  createdBy: number;
+  sundayExceptionAllowed?: boolean;
+  holidayDates?: readonly string[] | null;
+}) {
+  const {
+    clientId,
+    clientName,
+    productionStartDate,
+    assignedUserId,
+    createdBy,
+    sundayExceptionAllowed = false,
+    holidayDates = null,
+  } = params;
+
+  const cleanProdStart = productionStartDate.slice(0, 10);
+  const opOpts = { sundayExceptionAllowed, holidayDates };
+  const prepWindow = getContentPrepCycleWindow(cleanProdStart, opOpts);
+  const mon = addDaysYmd(cleanProdStart, -7);
+  const opDay = (candidate: string) =>
+    proposeNextValidOperationalDate(candidate, opOpts).suggestedDate;
+
+  const prepProd = opDay(mon); // T-1 Mon
+  const prepExec = opDay(addDaysYmd(mon, 1)); // T-1 Tue
+  const prepAppr = opDay(addDaysYmd(mon, 2)); // T-1 Wed
+  const prepPub = prepAppr;
+
+  const revProd = prepAppr; // T-1 Wed
+  const revExec = opDay(addDaysYmd(mon, 3)); // T-1 Thu
+  const revAppr = opDay(addDaysYmd(mon, 4)); // T-1 Fri
+  const revPub = revAppr;
+
+  const finalProd = revExec; // T-1 Thu
+  const finalExec = revAppr; // T-1 Fri EOD
+  const finalAppr = opDay(addDaysYmd(mon, 5)); // T-1 Sat AM
+  const finalPub = finalAppr;
+
+  const handProd = finalExec; // T-1 Fri
+  const handExec = prepWindow?.endDate ?? finalAppr; // T-1 Sat
+  const handAppr = handExec;
+  const handPub = opDay(cleanProdStart); // Prod Wk 1 Mon handover anchor
+
+  const createdTimestamp = new Date().toISOString();
+  const baseAudit: TaskAuditEntry = {
+    at: createdTimestamp,
+    actorUsername: "system",
+    actorRole: "ADMIN",
+    action: "CYCLE_GENERATED",
+    reason: `Generated T-1 week Content Cycle (${prepWindow?.label ?? `${mon} – ${handExec}`}) ahead of Production & Scheduling Cycle (${cleanProdStart}).`,
+    delayAttribution: "NONE",
+  };
+
+  return [
+    {
+      clientId,
+      assignedUserId,
+      title: `Content Preparation — ${clientName}`,
+      description:
+        "Content Cycle (T-1 Wk Mon–Wed): Draft monthly content plan, reel scripts, captions, hooks, and creative briefs.",
+      weekNumber: 0,
+      contentType: "Content Plan",
+      stageKey: "CONTENT_PREPARATION",
+      stageOrder: 1,
+      cycleType: "CONTENT_CYCLE" as const,
+      operationalTrack: "CONTENT_STRATEGY" as const,
+      cadenceSlot: "CONTENT_CYCLE_PREP" as const,
+      requiredRole: "CONTENT_WRITER" as const,
+      dependsOnStageKey: null,
+      productionCategory: "MONTHLY_SHOOT" as const,
+      waveType: "MONTHLY_PLAN" as const,
+      estimatedHours: 6,
+      shootLocation: null,
+      equipmentRequired: null,
+      isPieceWork: false,
+      subActivities: null,
+      scheduleDate: prepExec,
+      productionDeadline: prepProd,
+      executionDate: prepExec,
+      approvalDueDate: prepAppr,
+      approvalType: "CONTENT_CYCLE_PREP",
+      approverRole: "ADMIN",
+      publishDate: prepPub,
+      finalOutStatus: "NOT_READY" as const,
+      isClientVisible: false,
+      isAdminVerified: false,
+      exceptionStatus: null,
+      delayAttribution: "NONE" as const,
+      versionNumber: 1,
+      calendarColorState: "HAVENT_INITIATED" as const,
+      executionStatus: "HAVENT_INITIATED" as const,
+      activityLog: [baseAudit],
+      createdBy,
+    },
+    {
+      clientId,
+      assignedUserId,
+      title: `Internal & Client Approval Window — ${clientName}`,
+      description:
+        "Content Cycle (T-1 Wk Thu–Fri): Non-blocking internal review and client feedback window on drafted content plan.",
+      weekNumber: 0,
+      contentType: "Approval Window",
+      stageKey: "CONTENT_CONFIRMATION",
+      stageOrder: 2,
+      cycleType: "CONTENT_CYCLE" as const,
+      operationalTrack: "CONTENT_STRATEGY" as const,
+      cadenceSlot: "CONTENT_CYCLE_REVIEW_WINDOW" as const,
+      requiredRole: "CONTENT_WRITER" as const,
+      dependsOnStageKey: null,
+      productionCategory: "MONTHLY_SHOOT" as const,
+      waveType: "MONTHLY_PLAN" as const,
+      estimatedHours: 2,
+      shootLocation: null,
+      equipmentRequired: null,
+      isPieceWork: false,
+      subActivities: null,
+      scheduleDate: revExec,
+      productionDeadline: revProd,
+      executionDate: revExec,
+      approvalDueDate: revAppr,
+      approvalType: "CONTENT_CYCLE_REVIEW",
+      approverRole: "ADMIN",
+      publishDate: revPub,
+      finalOutStatus: "NOT_READY" as const,
+      isClientVisible: false,
+      isAdminVerified: false,
+      exceptionStatus: null,
+      delayAttribution: "NONE" as const,
+      versionNumber: 1,
+      calendarColorState: "HAVENT_INITIATED" as const,
+      executionStatus: "HAVENT_INITIATED" as const,
+      activityLog: [baseAudit],
+      createdBy,
+    },
+    {
+      clientId,
+      assignedUserId,
+      title: `Final Approval Date — ${clientName}`,
+      description:
+        "Content Cycle (T-1 Wk Fri EOD / Sat AM): Internal Admin/lead final sign-off locking the Content Cycle plan.",
+      weekNumber: 0,
+      contentType: "Final Sign-Off",
+      stageKey: "CONTENT_CONFIRMATION",
+      stageOrder: 3,
+      cycleType: "CONTENT_CYCLE" as const,
+      operationalTrack: "CONTENT_STRATEGY" as const,
+      cadenceSlot: "CONTENT_CYCLE_FINAL_APPROVAL" as const,
+      requiredRole: "CONTENT_WRITER" as const,
+      dependsOnStageKey: null,
+      productionCategory: "MONTHLY_SHOOT" as const,
+      waveType: "MONTHLY_PLAN" as const,
+      estimatedHours: 2,
+      shootLocation: null,
+      equipmentRequired: null,
+      isPieceWork: false,
+      subActivities: null,
+      scheduleDate: finalExec,
+      productionDeadline: finalProd,
+      executionDate: finalExec,
+      approvalDueDate: finalAppr,
+      approvalType: "CONTENT_CYCLE_FINAL",
+      approverRole: "ADMIN",
+      publishDate: finalPub,
+      finalOutStatus: "NOT_READY" as const,
+      isClientVisible: false,
+      isAdminVerified: false,
+      exceptionStatus: null,
+      delayAttribution: "NONE" as const,
+      versionNumber: 1,
+      calendarColorState: "HAVENT_INITIATED" as const,
+      executionStatus: "HAVENT_INITIATED" as const,
+      activityLog: [baseAudit],
+      createdBy,
+    },
+    {
+      clientId,
+      assignedUserId,
+      title: `Handover to Pre-Production & Production Team — ${clientName}`,
+      description:
+        "Content Cycle (T-1 Wk Sat): Finalized scripts, briefs, and creative direction handover into Stage 4 Pre-production & Production & Scheduling Cycle Week 1 Monday.",
+      weekNumber: 0,
+      contentType: "Production Handover",
+      stageKey: "PRE_PRODUCTION",
+      stageOrder: 4,
+      cycleType: "CONTENT_CYCLE" as const,
+      operationalTrack: "CONTENT_STRATEGY" as const,
+      cadenceSlot: "CONTENT_CYCLE_HANDOVER" as const,
+      requiredRole: "CONTENT_WRITER" as const,
+      dependsOnStageKey: null,
+      productionCategory: "MONTHLY_SHOOT" as const,
+      waveType: "MILESTONE" as const,
+      estimatedHours: 2,
+      shootLocation: null,
+      equipmentRequired: null,
+      isPieceWork: false,
+      subActivities: null,
+      scheduleDate: handExec,
+      productionDeadline: handProd,
+      executionDate: handExec,
+      approvalDueDate: handAppr,
+      approvalType: "CYCLE_HANDOVER",
+      approverRole: "ADMIN",
+      publishDate: handPub,
+      finalOutStatus: "NOT_READY" as const,
+      isClientVisible: false,
+      isAdminVerified: false,
+      exceptionStatus: null,
+      delayAttribution: "NONE" as const,
+      versionNumber: 1,
+      calendarColorState: "HAVENT_INITIATED" as const,
+      executionStatus: "HAVENT_INITIATED" as const,
+      activityLog: [baseAudit],
+      createdBy,
+    },
+  ];
 }

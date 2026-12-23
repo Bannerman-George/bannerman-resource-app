@@ -81,6 +81,8 @@ async function TasksContent() {
           productionPolicy: clients.productionPolicy,
           startDate: clients.startDate,
           endDate: clients.endDate,
+          contentCycleStartDate: clients.contentCycleStartDate,
+          contentCycleEndDate: clients.contentCycleEndDate,
           sundayExceptionAllowed: clients.sundayExceptionAllowed,
           holidayDates: clients.holidayDates,
           cycleStatus: clients.cycleStatus,
@@ -101,6 +103,8 @@ async function TasksContent() {
             operationalFocus: clients.operationalFocus,
             startDate: clients.startDate,
             endDate: clients.endDate,
+            contentCycleStartDate: clients.contentCycleStartDate,
+            contentCycleEndDate: clients.contentCycleEndDate,
             sundayExceptionAllowed: clients.sundayExceptionAllowed,
             holidayDates: clients.holidayDates,
             cycleStatus: clients.cycleStatus,
@@ -118,6 +122,8 @@ async function TasksContent() {
     ...c,
     startDate: normalizeOptDate(c.startDate),
     endDate: normalizeOptDate(c.endDate),
+    contentCycleStartDate: normalizeOptDate(c.contentCycleStartDate),
+    contentCycleEndDate: normalizeOptDate(c.contentCycleEndDate),
   }));
 
   const visibleClientIds = clientRows.map((c) => c.id);
@@ -167,6 +173,7 @@ async function TasksContent() {
       contentType: calendarTasks.contentType,
       stageKey: calendarTasks.stageKey,
       stageOrder: calendarTasks.stageOrder,
+      cycleType: calendarTasks.cycleType,
       operationalTrack: calendarTasks.operationalTrack,
       cadenceSlot: calendarTasks.cadenceSlot,
       requiredRole: calendarTasks.requiredRole,

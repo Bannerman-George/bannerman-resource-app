@@ -4,11 +4,14 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
+  addDaysYmd,
   buildCrossMonthCycleDates,
   EMPLOYEE_ROLE_SCOPE_OPTIONS,
   formatContentCycleRange,
   formatShortDateLabel,
   getCalendarDisplayDateForTask,
+  getContentPrepCycleWindow,
+  getCycleTypeMeta,
   getEmployeeRoleScopeMeta,
   getExceptionStatusMeta,
   getExecutionStatusMeta,
@@ -31,6 +34,8 @@ export interface DashboardCalendarClient {
   timelineLabel: string;
   startDate: string | null;
   endDate: string | null;
+  contentCycleStartDate?: string | null;
+  contentCycleEndDate?: string | null;
   clientGroup?: string | null;
   sundayExceptionAllowed?: boolean;
   holidayDates?: string[];
@@ -49,6 +54,7 @@ export interface DashboardCalendarTask {
   platform: string | null;
   contentType: string | null;
   stageKey?: string | null;
+  cycleType?: string | null;
   operationalTrack?: string | null;
   cadenceSlot?: string | null;
   productionCategory?: string | null;
@@ -458,6 +464,42 @@ export function DashboardCalendar({
     return weeks;
   }, [viewMode, effectiveCycleClient, tasksByDate]);
 
+  const prepCycleBand = useMemo(() => {
+    if (viewMode !== "cycle" || !effectiveCycleClient?.startDate) {
+      return null;
+    }
+    const prep = getContentPrepCycleWindow(effectiveCycleClient.startDate, {
+      sundayExceptionAllowed: Boolean(effectiveCycleClient.sundayExceptionAllowed),
+      holidayDates: effectiveCycleClient.holidayDates ?? [],
+    });
+    if (!prep) return null;
+    const rawDays = buildCrossMonthCycleDates(
+      prep.startDate,
+      addDaysYmd(effectiveCycleClient.startDate, -1)
+    );
+    const holidays = effectiveCycleClient.holidayDates ?? [];
+    return {
+      ...prep,
+      days: rawDays.map((dateKey) => {
+        const isHoliday = holidays.includes(dateKey);
+        const opCheck = isOperationalDate(dateKey, {
+          sundayExceptionAllowed: Boolean(
+            effectiveCycleClient.sundayExceptionAllowed
+          ),
+          holidayDates: holidays,
+        });
+        return {
+          dateKey,
+          shortLabel: formatShortDateLabel(dateKey),
+          weekday: getWeekdayNameUtc(dateKey),
+          isNonOperational: !opCheck.operational,
+          isHoliday,
+          dayTasks: tasksByDate.get(dateKey) ?? [],
+        };
+      }),
+    };
+  }, [viewMode, effectiveCycleClient, tasksByDate]);
+
   const week3Window = useMemo(
     () =>
       effectiveCycleClient?.startDate
@@ -592,7 +634,7 @@ export function DashboardCalendar({
                     : "text-[#525B6E] hover:text-[#4C499E]"
                 }`}
               >
-                Content Cycle
+                Production &amp; Scheduling Cycle
               </button>
             </div>
           )}
@@ -675,14 +717,14 @@ export function DashboardCalendar({
       </div>
 
       <div className="mt-5 grid gap-6 lg:grid-cols-3">
-        {/* Calendar View: Month Grid OR Cross-Month Content Cycle */}
+        {/* Calendar View: Month Grid OR Production & Scheduling Cycle (+ T-1 Wk Content Cycle) */}
         <div className="lg:col-span-2">
           {viewMode === "cycle" && effectiveCycleClient ? (
             <div className="space-y-3">
               {week3Window && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#D8BE18]/50 bg-[#D8BE18]/10 px-3.5 py-2 text-xs text-[#7A6600]">
                   <span>
-                    <strong>Cross-Month Content Month:</strong>{" "}
+                    <strong>Production &amp; Scheduling Cycle:</strong>{" "}
                     {formatShortDateLabel(effectiveCycleClient.startDate)} –{" "}
                     {formatShortDateLabel(effectiveCycleClient.endDate)}
                   </span>
@@ -691,6 +733,76 @@ export function DashboardCalendar({
                     {formatShortDateLabel(week3Window.startDate)} –{" "}
                     {formatShortDateLabel(week3Window.endDate)}
                   </span>
+                </div>
+              )}
+
+              {prepCycleBand && (
+                <div className="rounded-xl border border-violet-300 bg-violet-50/60 p-3">
+                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-bold uppercase tracking-wider text-violet-800">
+                      Content Cycle (T-1 Week · Content Writer Only)
+                    </span>
+                    <span className="text-[11px] font-semibold text-violet-700">
+                      {prepCycleBand.label}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 md:grid-cols-7">
+                    {prepCycleBand.days.map((dayCell) => {
+                      const isSelected = dayCell.dateKey === selectedDateKey;
+                      return (
+                        <button
+                          key={dayCell.dateKey}
+                          type="button"
+                          {...overlay.getCellInteractionProps(dayCell.dateKey, () =>
+                            setSelectedDateKey(dayCell.dateKey)
+                          )}
+                          className={`flex min-h-[78px] flex-col justify-between rounded-xl border p-2 text-left transition ${
+                            isSelected
+                              ? "border-violet-600 bg-violet-100/80 shadow-xs"
+                              : dayCell.isNonOperational
+                                ? "border-dashed border-slate-300 bg-slate-100/80 text-slate-500"
+                                : "border-violet-200 bg-white hover:border-violet-400"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <div>
+                              <span className="block text-[10px] font-semibold uppercase text-[#64748B]">
+                                {dayCell.weekday}
+                              </span>
+                              <span className="text-xs font-bold text-[#1E2433]">
+                                {dayCell.shortLabel}
+                              </span>
+                            </div>
+                            {dayCell.dayTasks.length > 0 && (
+                              <span className="rounded-full bg-violet-200 px-1.5 py-0.5 text-[10px] font-bold text-violet-900">
+                                {dayCell.dayTasks.length}
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-1 space-y-0.5 overflow-hidden">
+                            {dayCell.dayTasks.slice(0, 2).map((task) => (
+                              <div
+                                key={task.id}
+                                className="truncate rounded-md bg-violet-50 px-1 py-0.5 text-[10px] font-medium text-violet-800"
+                              >
+                                {task.title}
+                              </div>
+                            ))}
+                            {dayCell.dayTasks.length > 2 && (
+                              <div className="text-[10px] font-semibold text-violet-700">
+                                +{dayCell.dayTasks.length - 2} more
+                              </div>
+                            )}
+                            {dayCell.isNonOperational && dayCell.dayTasks.length === 0 && (
+                              <span className="block text-[9px] font-semibold text-slate-500">
+                                {dayCell.isHoliday ? "Holiday" : "Sun Non-Op"}
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
 
@@ -705,7 +817,7 @@ export function DashboardCalendar({
                 >
                   <div className="mb-2 flex items-center justify-between gap-2">
                     <span className="text-xs font-bold uppercase tracking-wider text-[#4C499E]">
-                      Content Week {wk.weekNumber}
+                      Prod &amp; Sched Week {wk.weekNumber}
                       {wk.weekNumber === 3 && (
                         <span className="ml-2 rounded-full bg-[#FACC15] px-2 py-0.5 text-[10px] font-bold text-[#1E293B]">
                           Week 3: Monthly Report &amp; Plan Handover
@@ -786,7 +898,7 @@ export function DashboardCalendar({
                                       : "bg-[#F8F9FC] text-[#525B6E]"
                                 }`}
                               >
-                                {task.isPieceWork ? "[PW] " : ""}
+                                {task.cycleType === "CONTENT_CYCLE" ? "[CC] " : task.isPieceWork ? "[PW] " : ""}
                                 {task.title} · {task.clientName}
                               </div>
                             ))}
@@ -1037,7 +1149,8 @@ export function DashboardCalendar({
                     </div>
                   )}
 
-                  {(task.stageKey ||
+                  {(task.cycleType ||
+                    task.stageKey ||
                     task.operationalTrack ||
                     task.productionCategory ||
                     task.exceptionStatus ||
@@ -1046,6 +1159,16 @@ export function DashboardCalendar({
                     (task.versionNumber ?? 1) > 1 ||
                     (task.finalOutStatus && task.finalOutStatus !== "NOT_READY")) && (
                     <div className="mt-2 flex flex-wrap gap-1.5">
+                      {(() => {
+                        const cMeta = getCycleTypeMeta(task.cycleType);
+                        return (
+                          <span
+                            className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${cMeta.badgeStyle}`}
+                          >
+                            {cMeta.shortLabel}
+                          </span>
+                        );
+                      })()}
                       {task.productionCategory && (
                         <span className="rounded-full bg-[#EEF2FF] px-2 py-0.5 text-[10px] font-bold text-[#4C499E]">
                           {getProductionCategoryLabel(task.productionCategory)}
@@ -1362,6 +1485,16 @@ export function DashboardCalendar({
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <p className="font-bold text-[#1E2433]">{task.title}</p>
                   <div className="flex flex-wrap items-center gap-1">
+                    {(() => {
+                      const cMeta = getCycleTypeMeta(task.cycleType);
+                      return (
+                        <span
+                          className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${cMeta.badgeStyle}`}
+                        >
+                          {cMeta.shortLabel}
+                        </span>
+                      );
+                    })()}
                     {task.isPieceWork && (
                       <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-800">
                         Piece-Work

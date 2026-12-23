@@ -14,6 +14,7 @@ import {
   formatContentCycleRange,
   getClientGroupMeta,
   getContentCycleEndDate,
+  getContentPrepCycleWindow,
   getDefaultClientGroupForTier,
   getNextMondayYmd,
   isMondayYmd,
@@ -300,6 +301,16 @@ export async function POST(request: NextRequest) {
         cycleStatus: "ACTIVE",
         startDate,
         endDate,
+        contentCycleStartDate:
+          getContentPrepCycleWindow(startDate, {
+            sundayExceptionAllowed,
+            holidayDates,
+          })?.startDate ?? null,
+        contentCycleEndDate:
+          getContentPrepCycleWindow(startDate, {
+            sundayExceptionAllowed,
+            holidayDates,
+          })?.endDate ?? null,
         notes,
         isArchived: false,
       })

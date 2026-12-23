@@ -101,6 +101,7 @@ async function OperationsContent() {
       finalOutStatus: calendarTasks.finalOutStatus,
       finalOutAssetUrl: calendarTasks.finalOutAssetUrl,
       stageKey: calendarTasks.stageKey,
+      cycleType: calendarTasks.cycleType,
       assignedUserId: calendarTasks.assignedUserId,
       requiredRole: calendarTasks.requiredRole,
       prerequisiteTaskId: calendarTasks.prerequisiteTaskId,
@@ -124,6 +125,7 @@ async function OperationsContent() {
   const taskOptions = rawTaskOptions.map((t) => ({
     ...t,
     requiredRole: getRequiredRoleForTask({
+      cycleType: t.cycleType,
       requiredRole: t.requiredRole,
       stageKey: t.stageKey,
     }),

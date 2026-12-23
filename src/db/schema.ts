@@ -165,6 +165,8 @@ export const clients = pgTable("clients", {
   closeoutSummary: jsonb("closeout_summary").$type<CycleCloseoutSummary | null>(),
   startDate: date("start_date"),
   endDate: date("end_date"),
+  contentCycleStartDate: date("content_cycle_start_date"),
+  contentCycleEndDate: date("content_cycle_end_date"),
   notes: text("notes"),
   isArchived: boolean("is_archived").notNull().default(false),
   createdAt: timestamp("created_at", { withTimezone: true })
@@ -387,6 +389,9 @@ export const calendarTasks = pgTable(
     contentDetails: text("content_details"),
     stageKey: text("stage_key"),
     stageOrder: integer("stage_order"),
+    cycleType: text("cycle_type")
+      .notNull()
+      .default("PRODUCTION_SCHEDULING_CYCLE"),
     operationalTrack: text("operational_track"),
     cadenceSlot: text("cadence_slot"),
     requiredRole: text("required_role"),
@@ -451,6 +456,7 @@ export const calendarTasks = pgTable(
   },
   (table) => [
     index("calendar_tasks_client_stage_idx").on(table.clientId, table.stageKey),
+    index("calendar_tasks_client_cycle_idx").on(table.clientId, table.cycleType),
   ]
 );
 

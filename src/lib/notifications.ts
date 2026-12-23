@@ -142,3 +142,83 @@ export async function notifyStaffForReviewDecision(params: {
     }))
   );
 }
+
+const HANDOVER_DOWNSTREAM_ROLES = new Set([
+  "PRODUCTION_MANAGER",
+  "BRAND_STRATEGIST",
+  "MARKETING_STRATEGIST",
+]);
+
+/**
+ * Alerts active Admins and downstream production roles (PRODUCTION_MANAGER, BRAND_STRATEGIST,
+ * MARKETING_STRATEGIST) scoped to `clientId` when a Content Cycle handover checkpoint is submitted or completed.
+ */
+export async function notifyDownstreamProductionHandover(params: {
+  actorId: number;
+  actorUsername: string;
+  clientId: number;
+  clientName?: string | null;
+  taskId: number;
+  taskTitle: string;
+  eventKind: "SUBMITTED" | "COMPLETED";
+  remarks?: string | null;
+}): Promise<void> {
+  const [adminRows, assignedClientUsers] = await Promise.all([
+    db
+      .select({ id: users.id })
+      .from(users)
+      .where(and(eq(users.accountStatus, "ACTIVE"), eq(users.role, "ADMIN"))),
+    db
+      .select({
+        id: users.id,
+        role: users.role,
+        accountStatus: users.accountStatus,
+        roleScopes: users.roleScopes,
+        staffTrack: users.staffTrack,
+      })
+      .from(clientAssignments)
+      .innerJoin(users, eq(clientAssignments.userId, users.id))
+      .where(
+        and(
+          eq(clientAssignments.clientId, params.clientId),
+          eq(users.accountStatus, "ACTIVE"),
+          ne(users.role, "CLIENT")
+        )
+      ),
+  ]);
+
+  const recipientIds = new Set<number>();
+  for (const a of adminRows) {
+    recipientIds.add(a.id);
+  }
+  for (const u of assignedClientUsers) {
+    const scopes = normalizeEmployeeRoleScopes(u.roleScopes, u.staffTrack);
+    if (scopes.some((s) => HANDOVER_DOWNSTREAM_ROLES.has(s))) {
+      recipientIds.add(u.id);
+    }
+  }
+
+  if (recipientIds.size === 0) return;
+
+  const clientLabel = params.clientName?.trim() || `Client #${params.clientId}`;
+  const noteSuffix = params.remarks?.trim() ? ` — "${params.remarks.trim()}"` : "";
+  const isDone = params.eventKind === "COMPLETED";
+
+  await db.insert(notifications).values(
+    Array.from(recipientIds).map((recipientUserId) => ({
+      recipientUserId,
+      actorUserId: params.actorId,
+      clientId: params.clientId,
+      taskId: params.taskId,
+      type: (isDone ? "REVIEW_APPROVED" : "SENT_FOR_REVIEW") as NotificationType,
+      title: isDone
+        ? `Content Cycle Handover Ready: ${clientLabel}`
+        : `Handover Review Requested: ${clientLabel}`,
+      message: isDone
+        ? `${params.actorUsername} completed "${params.taskTitle}" (${clientLabel}). Creative direction is locked for Pre-Production & Production Team.${noteSuffix}`
+        : `${params.actorUsername} submitted "${params.taskTitle}" (${clientLabel}) for Pre-Production handover review.${noteSuffix}`,
+      linkHref: `/tasks?clientId=${params.clientId}&taskId=${params.taskId}`,
+      isRead: false,
+    }))
+  );
+}

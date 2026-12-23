@@ -7,7 +7,10 @@ import {
   runMultiClientAutoScheduler,
   syncDownstreamHandoffs,
 } from "@/lib/auto-scheduler";
-import { notifyStaffForReviewDecision } from "@/lib/notifications";
+import {
+  notifyDownstreamProductionHandover,
+  notifyStaffForReviewDecision,
+} from "@/lib/notifications";
 import { AuthGuardError, requireActiveUser } from "@/lib/session-guard";
 
 export async function POST(
@@ -76,6 +79,8 @@ export async function POST(
         assignedUserId: calendarTasks.assignedUserId,
         requiredRole: calendarTasks.requiredRole,
         stageKey: calendarTasks.stageKey,
+        cycleType: calendarTasks.cycleType,
+        cadenceSlot: calendarTasks.cadenceSlot,
         finalOutStatus: calendarTasks.finalOutStatus,
         finalOutAssetUrl: calendarTasks.finalOutAssetUrl,
         followUpCount: calendarTasks.followUpCount,
@@ -326,6 +331,24 @@ export async function POST(
         ? `${admin.username} approved "${existing.title}" (${existing.clientName}). Ready for rollout.${remarks ? ` Note: "${remarks}"` : ""}`
         : `${admin.username} requested changes on "${existing.title}" (${existing.clientName}): "${remarks}"`,
     });
+
+    if (
+      isApproved &&
+      (existing.cadenceSlot === "CONTENT_CYCLE_HANDOVER" ||
+        (existing.cycleType === "CONTENT_CYCLE" &&
+          existing.stageKey === "PRE_PRODUCTION"))
+    ) {
+      await notifyDownstreamProductionHandover({
+        actorId: admin.id,
+        actorUsername: admin.username,
+        clientId: existing.clientId,
+        clientName: existing.clientName,
+        taskId,
+        taskTitle: existing.title,
+        eventKind: "COMPLETED",
+        remarks,
+      });
+    }
 
     const handoffs = await syncDownstreamHandoffs({
       clientId: existing.clientId,

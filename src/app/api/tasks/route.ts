@@ -14,6 +14,7 @@ import {
   getPreferredPieceWorkFridayDate,
   getRequiredRoleForTask,
   isValidOrLegacyRoleScope,
+  normalizeCycleType,
   OUT_OF_SCOPE_OPTIONS,
   resolveClientProductionPolicy,
   STANDARD_WORKFLOW_STAGES,
@@ -44,6 +45,7 @@ export async function GET(request: NextRequest) {
     const startDateFilter = request.nextUrl.searchParams.get("startDate")?.trim() || null;
     const endDateFilter = request.nextUrl.searchParams.get("endDate")?.trim() || null;
     const trackFilter = request.nextUrl.searchParams.get("operationalTrack")?.trim() || null;
+    const cycleTypeFilter = request.nextUrl.searchParams.get("cycleType")?.trim() || null;
     const pieceWorkParam = request.nextUrl.searchParams.get("isPieceWork");
     const calendarScopeMode = request.nextUrl.searchParams.get("scope") === "calendar";
 
@@ -79,6 +81,9 @@ export async function GET(request: NextRequest) {
     if (trackFilter) {
       conditions.push(eq(calendarTasks.operationalTrack, trackFilter.toUpperCase()));
     }
+    if (cycleTypeFilter) {
+      conditions.push(eq(calendarTasks.cycleType, normalizeCycleType(cycleTypeFilter)));
+    }
     if (pieceWorkParam === "true") {
       conditions.push(eq(calendarTasks.isPieceWork, true));
     } else if (pieceWorkParam === "false") {
@@ -110,6 +115,7 @@ export async function GET(request: NextRequest) {
         contentDetails: calendarTasks.contentDetails,
         stageKey: calendarTasks.stageKey,
         stageOrder: calendarTasks.stageOrder,
+        cycleType: calendarTasks.cycleType,
         operationalTrack: calendarTasks.operationalTrack,
         cadenceSlot: calendarTasks.cadenceSlot,
         requiredRole: calendarTasks.requiredRole,
@@ -500,7 +506,11 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    const cycleType = normalizeCycleType(
+      typeof body.cycleType === "string" ? body.cycleType : null
+    );
     const requiredRole = getRequiredRoleForTask({
+      cycleType,
       requiredRole:
         typeof body.requiredRole === "string" ? body.requiredRole : null,
       stageKey,
@@ -608,6 +618,7 @@ export async function POST(request: NextRequest) {
         stageKey,
         stageOrder:
           stageOrder !== null && Number.isInteger(stageOrder) ? stageOrder : null,
+        cycleType,
         operationalTrack,
         cadenceSlot,
         requiredRole,

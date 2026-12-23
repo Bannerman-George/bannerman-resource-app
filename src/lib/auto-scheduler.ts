@@ -9,11 +9,13 @@ import {
 } from "@/db/schema";
 import {
   addDaysYmd,
+  buildContentCycleTasks,
   buildStarterTasksForStages,
   DEFAULT_CONTENT_PREP_SUBACTIVITIES,
   EMPLOYEE_ROLE_SCOPE_OPTIONS,
   getCalendarDisplayDateForTask,
   getContentCycleEndDate,
+  getContentPrepCycleWindow,
   getDependsOnStageKey,
   getNextMondayYmd,
   getRequiredRoleForTask,
@@ -76,7 +78,12 @@ export interface DownstreamHandoffEvent {
   clientId: number;
   clientName: string;
   title: string;
-  action: "UNBLOCKED" | "BLOCKED" | "REBLOCKED_REVISION" | "READY_ASSIGNED";
+  action:
+    | "UNBLOCKED"
+    | "BLOCKED"
+    | "REBLOCKED_REVISION"
+    | "READY_ASSIGNED"
+    | "CYCLE_ALIGNED";
   detail: string;
 }
 
@@ -211,6 +218,7 @@ export async function wireClientStageDependencies(
     .select({
       id: calendarTasks.id,
       stageKey: calendarTasks.stageKey,
+      cycleType: calendarTasks.cycleType,
       prerequisiteTaskId: calendarTasks.prerequisiteTaskId,
       weekNumber: calendarTasks.weekNumber,
       cadenceSlot: calendarTasks.cadenceSlot,
@@ -219,9 +227,39 @@ export async function wireClientStageDependencies(
     .where(eq(calendarTasks.clientId, clientId))
     .orderBy(asc(calendarTasks.weekNumber), asc(calendarTasks.id));
 
+  const latestBySlot = new Map<string, number>();
+  for (const t of clientTasks) {
+    if (
+      t.cycleType === "CONTENT_CYCLE" &&
+      t.cadenceSlot &&
+      !latestBySlot.has(t.cadenceSlot)
+    ) {
+      latestBySlot.set(t.cadenceSlot, t.id);
+    }
+  }
+
+  const contentCyclePrereqBySlot: Record<string, string> = {
+    CONTENT_CYCLE_REVIEW_WINDOW: "CONTENT_CYCLE_PREP",
+    CONTENT_CYCLE_FINAL_APPROVAL: "CONTENT_CYCLE_REVIEW_WINDOW",
+    CONTENT_CYCLE_HANDOVER: "CONTENT_CYCLE_FINAL_APPROVAL",
+  };
+
+  for (const t of clientTasks) {
+    if (t.cycleType !== "CONTENT_CYCLE" || t.prerequisiteTaskId) continue;
+    const depSlot = t.cadenceSlot ? contentCyclePrereqBySlot[t.cadenceSlot] : undefined;
+    const prereqId = depSlot ? latestBySlot.get(depSlot) : undefined;
+    if (prereqId && prereqId !== t.id) {
+      await txOrDb
+        .update(calendarTasks)
+        .set({ prerequisiteTaskId: prereqId })
+        .where(eq(calendarTasks.id, t.id));
+    }
+  }
+
   const latestByStage = new Map<string, number>();
   for (const t of clientTasks) {
     if (
+      t.cycleType !== "CONTENT_CYCLE" &&
       t.stageKey &&
       !t.cadenceSlot?.startsWith("WEEK4_NEXT_CYCLE") &&
       !latestByStage.has(t.stageKey)
@@ -230,9 +268,21 @@ export async function wireClientStageDependencies(
     }
   }
 
+  const contentHandoverId = latestBySlot.get("CONTENT_CYCLE_HANDOVER");
+
   for (const t of clientTasks) {
-    if (t.prerequisiteTaskId) continue;
+    if (t.cycleType === "CONTENT_CYCLE" || t.prerequisiteTaskId) continue;
     if (t.cadenceSlot?.startsWith("WEEK4_NEXT_CYCLE")) continue;
+
+    // Link Production Cycle Stage 4 (PRE_PRODUCTION) into the Content Cycle Handover checkpoint
+    if (t.stageKey === "PRE_PRODUCTION" && contentHandoverId && contentHandoverId !== t.id) {
+      await txOrDb
+        .update(calendarTasks)
+        .set({ prerequisiteTaskId: contentHandoverId })
+        .where(eq(calendarTasks.id, t.id));
+      continue;
+    }
+
     const depStage = getDependsOnStageKey(t.stageKey);
     if (!depStage) continue;
     const prereqId = latestByStage.get(depStage);
@@ -280,14 +330,17 @@ export async function syncDownstreamHandoffs(params: {
       task.stageKey === "SCHEDULING" || prereq.stageKey === "FINAL_OUT";
 
     const prereqRevisionOrBlocked =
+      prereq.cycleType !== "CONTENT_CYCLE" &&
       prereq.finalOutStatus === "ADMIN_CHANGES_REQUESTED";
 
     const prereqSatisfied = requiresInternalApprovalGate
       ? prereq.isAdminVerified === true &&
         prereq.finalOutStatus === "APPROVED" &&
         prereq.approvedAt !== null
-      : prereq.executionStatus === "COMPLETE" ||
-        (prereq.isAdminVerified === true && prereq.finalOutStatus === "APPROVED");
+      : prereq.cycleType === "CONTENT_CYCLE"
+        ? prereq.executionStatus === "COMPLETE" || prereq.finalOutStatus === "APPROVED"
+        : prereq.executionStatus === "COMPLETE" ||
+          (prereq.isAdminVerified === true && prereq.finalOutStatus === "APPROVED");
 
     const priorLog = Array.isArray(task.activityLog) ? task.activityLog : [];
 
@@ -400,6 +453,124 @@ export async function syncDownstreamHandoffs(params: {
     }
   }
 
+  // Re-align non-completed T-1 week Content Cycle tasks when a client's Production & Scheduling start date shifts
+  for (const client of clientRows) {
+    if (client.isArchived || client.cycleStatus === "CLOSED" || !client.startDate) {
+      continue;
+    }
+    const prodStartYmd = String(client.startDate).slice(0, 10);
+    const prepWindow = getContentPrepCycleWindow(prodStartYmd, {
+      sundayExceptionAllowed: Boolean(client.sundayExceptionAllowed),
+      holidayDates: Array.isArray(client.holidayDates) ? client.holidayDates : [],
+    });
+    if (!prepWindow) continue;
+
+    if (
+      params.apply &&
+      (normalizeYmd(client.contentCycleStartDate) !== prepWindow.startDate ||
+        normalizeYmd(client.contentCycleEndDate) !== prepWindow.endDate)
+    ) {
+      await db
+        .update(clients)
+        .set({
+          contentCycleStartDate: prepWindow.startDate,
+          contentCycleEndDate: prepWindow.endDate,
+          updatedAt: new Date(),
+        })
+        .where(eq(clients.id, client.id));
+    }
+
+    const expectedMilestones = buildContentCycleTasks({
+      clientId: client.id,
+      clientName: client.name,
+      productionStartDate: prodStartYmd,
+      assignedUserId: null,
+      createdBy: 0,
+      sundayExceptionAllowed: Boolean(client.sundayExceptionAllowed),
+      holidayDates: Array.isArray(client.holidayDates) ? client.holidayDates : [],
+    });
+    const expectedBySlot = new Map(
+      expectedMilestones.map((m) => [m.cadenceSlot, m])
+    );
+
+    const contentTasks = allTasks.filter(
+      (t) =>
+        t.clientId === client.id &&
+        t.cycleType === "CONTENT_CYCLE" &&
+        t.executionStatus !== "COMPLETE" &&
+        t.exceptionStatus !== "CANCELLED"
+    );
+
+    for (const task of contentTasks) {
+      const target = task.cadenceSlot
+        ? expectedBySlot.get(task.cadenceSlot as typeof expectedMilestones[number]["cadenceSlot"])
+        : undefined;
+      if (!target) continue;
+
+      const curProd = normalizeYmd(task.productionDeadline);
+      const curExec = normalizeYmd(task.executionDate);
+      const curAppr = normalizeYmd(task.approvalDueDate);
+      const curPub = normalizeYmd(task.publishDate);
+      const curSched = normalizeYmd(task.scheduleDate);
+
+      if (
+        curProd === target.productionDeadline &&
+        curExec === target.executionDate &&
+        curAppr === target.approvalDueDate &&
+        curPub === target.publishDate &&
+        curSched === target.scheduleDate
+      ) {
+        continue;
+      }
+
+      const alignDetail = `Aligned T-1 week Content Cycle (${prepWindow.label}) to Production & Scheduling start (${prodStartYmd}).`;
+      events.push({
+        taskId: task.id,
+        clientId: client.id,
+        clientName: client.name,
+        title: task.title,
+        action: "CYCLE_ALIGNED",
+        detail: alignDetail,
+      });
+
+      if (params.apply) {
+        const priorLog = Array.isArray(task.activityLog) ? task.activityLog : [];
+        const auditEntry: TaskAuditEntry = {
+          at: nowIso,
+          actorUsername: params.actorUsername,
+          actorRole: params.actorRole,
+          action: "CONTENT_CYCLE_ALIGNED",
+          previousDates: {
+            productionDeadline: curProd,
+            executionDate: curExec,
+            approvalDueDate: curAppr,
+            publishDate: curPub,
+          },
+          newDates: {
+            productionDeadline: target.productionDeadline,
+            executionDate: target.executionDate,
+            approvalDueDate: target.approvalDueDate,
+            publishDate: target.publishDate,
+          },
+          reason: alignDetail,
+          delayAttribution: "NONE",
+        };
+        await db
+          .update(calendarTasks)
+          .set({
+            scheduleDate: target.scheduleDate,
+            productionDeadline: target.productionDeadline,
+            executionDate: target.executionDate,
+            approvalDueDate: target.approvalDueDate,
+            publishDate: target.publishDate,
+            activityLog: [...priorLog, auditEntry],
+            updatedAt: new Date(),
+          })
+          .where(eq(calendarTasks.id, task.id));
+      }
+    }
+  }
+
   return events;
 }
 
@@ -443,6 +614,7 @@ export async function runMultiClientAutoScheduler(params: {
       const rRole = getRequiredRoleForTask(existingTask);
       const opDay = getCalendarDisplayDateForTask(
         {
+          cycleType: existingTask.cycleType,
           requiredRole: rRole,
           stageKey: existingTask.stageKey,
           operationalTrack: existingTask.operationalTrack,
@@ -541,8 +713,18 @@ export async function runMultiClientAutoScheduler(params: {
         holidayDates: opOpts.holidayDates,
       });
 
-      // Stagger any generated task whose operational day exceeds per-role daily capacity
+      // Stagger any generated Production & Scheduling task whose operational day exceeds per-role daily capacity.
+      // Content Cycle (T-1 week) milestones stay pinned inside T-1 Mon–Sat ahead of Production Week 1.
       const staggeredPayloads = starterPayloads.map((item) => {
+        if (item.cycleType === "CONTENT_CYCLE") {
+          const contentDay = getCalendarDisplayDateForTask(item, "INTERNAL");
+          const hrs = Math.max(0, item.estimatedHours ?? 2);
+          roleDayHoursMap.set(
+            `${item.requiredRole}:${contentDay}`,
+            (roleDayHoursMap.get(`${item.requiredRole}:${contentDay}`) ?? 0) + hrs
+          );
+          return item;
+        }
         const hrs = Math.max(0, item.estimatedHours ?? 4);
         const dailyCap = roleDailyCapMap.get(item.requiredRole) ?? 8;
         const shootTask = isPhysicalShootTask(item);
@@ -967,6 +1149,7 @@ export async function runMultiClientAutoScheduler(params: {
     const taskIsShoot = isPhysicalShootTask(task);
     const taskActionYmd = getCalendarDisplayDateForTask(
       {
+        cycleType: task.cycleType,
         requiredRole,
         stageKey: task.stageKey,
         operationalTrack: task.operationalTrack,

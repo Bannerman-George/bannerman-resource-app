@@ -7,6 +7,7 @@ import {
   getCalendarDisplayDateForTask,
   getRequiredRoleForTask,
   isValidOrLegacyRoleScope,
+  normalizeCycleType,
   OUT_OF_SCOPE_OPTIONS,
   parseYmdUtcMs,
   resolveClientProductionPolicy,
@@ -19,6 +20,7 @@ import { syncDownstreamHandoffs } from "@/lib/auto-scheduler";
 import { canAccessTaskRecord, getInternalScope } from "@/lib/internal-scope";
 import {
   notifyAdminsForTaskReview,
+  notifyDownstreamProductionHandover,
   notifyStaffForReviewDecision,
 } from "@/lib/notifications";
 import { evaluateTaskSchedulingConflicts } from "@/lib/scheduling-conflicts";
@@ -214,6 +216,10 @@ export async function PATCH(
         typeof body.waveType === "string" && body.waveType.trim()
           ? body.waveType.trim().toUpperCase()
           : null;
+    }
+
+    if (typeof body.cycleType === "string" && body.cycleType.trim()) {
+      updates.cycleType = normalizeCycleType(body.cycleType);
     }
 
     if (body.requiredRole === null || body.requiredRole === "") {
@@ -632,6 +638,8 @@ export async function PATCH(
       updates.estimatedHours !== undefined;
 
     const nextRequiredRole = getRequiredRoleForTask({
+      cycleType:
+        updates.cycleType !== undefined ? updates.cycleType : existing.cycleType,
       requiredRole:
         updates.requiredRole !== undefined
           ? updates.requiredRole
@@ -712,6 +720,8 @@ export async function PATCH(
       updates.scheduleDate =
         getCalendarDisplayDateForTask(
           {
+            cycleType:
+              updates.cycleType !== undefined ? updates.cycleType : existing.cycleType,
             requiredRole: nextRequiredRole,
             stageKey: updates.stageKey !== undefined ? updates.stageKey : existing.stageKey,
             operationalTrack:
@@ -826,21 +836,40 @@ export async function PATCH(
     }
 
     // Trigger review notifications on SENT_FOR_REVIEW or Admin status review transitions
+    const isContentCycleHandover =
+      updated.cadenceSlot === "CONTENT_CYCLE_HANDOVER" ||
+      (updated.cycleType === "CONTENT_CYCLE" &&
+        updated.stageKey === "PRE_PRODUCTION");
+
     if (
       statusChanged &&
       (updated.executionStatus === "SENT_FOR_REVIEW" ||
         updated.executionStatus === "IN_REVIEW")
     ) {
-      await notifyAdminsForTaskReview({
-        actorId: actor.id,
-        actorUsername: actor.username,
-        clientId: updated.clientId,
-        clientName: existingRecord.clientName,
-        taskId: updated.id,
-        taskTitle: updated.title,
-        remarks:
-          typeof body.remarks === "string" ? body.remarks.trim() : null,
-      });
+      if (isContentCycleHandover) {
+        await notifyDownstreamProductionHandover({
+          actorId: actor.id,
+          actorUsername: actor.username,
+          clientId: updated.clientId,
+          clientName: existingRecord.clientName,
+          taskId: updated.id,
+          taskTitle: updated.title,
+          eventKind: "SUBMITTED",
+          remarks:
+            typeof body.remarks === "string" ? body.remarks.trim() : null,
+        });
+      } else {
+        await notifyAdminsForTaskReview({
+          actorId: actor.id,
+          actorUsername: actor.username,
+          clientId: updated.clientId,
+          clientName: existingRecord.clientName,
+          taskId: updated.id,
+          taskTitle: updated.title,
+          remarks:
+            typeof body.remarks === "string" ? body.remarks.trim() : null,
+        });
+      }
     } else if (
       isAdmin &&
       statusChanged &&
@@ -865,6 +894,19 @@ export async function PATCH(
           : `Status updated: ${updated.title}`,
         message: `${actor.username} updated "${updated.title}" (${existingRecord.clientName}) to ${updated.executionStatus}.`,
       });
+      if (isComplete && isContentCycleHandover) {
+        await notifyDownstreamProductionHandover({
+          actorId: actor.id,
+          actorUsername: actor.username,
+          clientId: updated.clientId,
+          clientName: existingRecord.clientName,
+          taskId: updated.id,
+          taskTitle: updated.title,
+          eventKind: "COMPLETED",
+          remarks:
+            typeof body.remarks === "string" ? body.remarks.trim() : null,
+        });
+      }
     }
 
     const handoffs =

@@ -61,6 +61,7 @@ function mapTaskToPortalItem(
 ) {
   const scheduledDate = getCalendarDisplayDateForTask(
     {
+      cycleType: t.cycleType,
       requiredRole: t.requiredRole,
       stageKey: t.stageKey,
       operationalTrack: t.operationalTrack,
@@ -106,6 +107,7 @@ function mapTaskToPortalItem(
         : (t.finalOutAssetUrl ?? null),
     stageKey: t.stageKey ?? null,
     stageLabel: t.stageKey ? getStageLabel(t.stageKey) : null,
+    cycleType: t.cycleType ?? "PRODUCTION_SCHEDULING_CYCLE",
     operationalTrack: t.operationalTrack ?? null,
     productionCategory: t.productionCategory ?? null,
     waveType: t.waveType ?? null,
@@ -152,6 +154,7 @@ function mapContentItemToPortalItem(
     source: "CONTENT_ITEM" as const,
     stageKey: null as string | null,
     stageLabel: null as string | null,
+    cycleType: "PRODUCTION_SCHEDULING_CYCLE" as const,
     finalOutStatus: null as string | null,
     productionDeadline: null as string | null,
     executionDate: null as string | null,
@@ -235,10 +238,14 @@ export async function GET(req: NextRequest) {
     const verifiedCurrentMonthItems = currentMonthItems.filter((item) =>
       verifiedPlanIds.has(item.planId)
     );
-    // Strict rule: Client Portal never exposes piece-work items (isPieceWork === true or productionCategory === "PIECE_WORK").
-    // Non-piece-work starter, cycle, and client-visible tasks populate Stage 1–8 progress and the Content Rollout calendar.
+    // Strict rule: Client Portal never exposes piece-work items (isPieceWork === true or productionCategory === "PIECE_WORK")
+    // or internal T-1 week Content Cycle milestones (CONTENT_CYCLE — Content Writer only).
+    // Non-piece-work Production & Scheduling Cycle deliverables populate Stage 1–8 progress and the Rollout calendar.
     const clientTasks = allClientTasks.filter((t) => {
       if (t.isPieceWork || t.productionCategory === "PIECE_WORK") {
+        return false;
+      }
+      if (t.cycleType === "CONTENT_CYCLE" || t.cadenceSlot?.startsWith("CONTENT_CYCLE_")) {
         return false;
       }
       if (t.isClientVisible === true || t.isClientVisible === null || t.isClientVisible === undefined) {
@@ -361,9 +368,14 @@ export async function GET(req: NextRequest) {
         : a.scheduledDate.localeCompare(b.scheduledDate)
     );
 
-    // High-level production progress by stage + deliverables strictly Admin-approved for Client sign-off
+    // High-level production progress by stage across Production & Scheduling Cycle deliverables
+    const productionStageTasks = clientTasks.filter(
+      (t) => t.cycleType !== "CONTENT_CYCLE"
+    );
     const stageProgress = effectiveStages.map((stage) => {
-      const stageTasks = clientTasks.filter((t) => t.stageKey === stage.stageKey);
+      const stageTasks = productionStageTasks.filter(
+        (t) => t.stageKey === stage.stageKey
+      );
       const completedCount = stageTasks.filter(
         (t) => t.executionStatus === "COMPLETE" || t.finalOutStatus === "APPROVED"
       ).length;
@@ -451,8 +463,8 @@ export async function GET(req: NextRequest) {
       };
     });
 
-    const totalTasks = clientTasks.length;
-    const completedTasks = clientTasks.filter(
+    const totalTasks = productionStageTasks.length;
+    const completedTasks = productionStageTasks.filter(
       (t) => t.executionStatus === "COMPLETE" || t.finalOutStatus === "APPROVED"
     ).length;
 

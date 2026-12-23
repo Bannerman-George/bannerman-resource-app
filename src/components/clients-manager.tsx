@@ -9,6 +9,7 @@ import {
   formatShortDateLabel,
   getClientGroupMeta,
   getContentCycleEndDate,
+  getContentPrepCycleWindow,
   getDefaultClientGroupForTier,
   getDefaultProductionPolicy,
   getEmployeeRoleScopeMeta,
@@ -39,6 +40,8 @@ export interface ClientItem {
   productionPolicy?: ClientProductionPolicy | null;
   startDate: string | null;
   endDate: string | null;
+  contentCycleStartDate?: string | null;
+  contentCycleEndDate?: string | null;
   sundayExceptionAllowed?: boolean;
   sundayExceptionNote?: string | null;
   holidayDates?: string[];
@@ -848,6 +851,7 @@ export function ClientsManager({
           sundayExceptionNote: editSundayExceptionNote.trim() || null,
           holidayDates: parseHolidayCsv(editHolidayDatesInput),
           productionPolicy: editPolicy,
+          syncContentCycle: Boolean(editStartDate && isMondayYmd(editStartDate)),
         }),
       });
       const data = await res.json();
@@ -1281,7 +1285,7 @@ export function ClientsManager({
             <div className="grid gap-4 sm:grid-cols-2">
               <div>
                 <label className="block text-xs font-semibold text-[#525B6E]">
-                  Content Month Start Date (Monday)
+                  Production &amp; Scheduling Cycle Start Date (Monday)
                 </label>
                 <div className="mt-1.5 flex gap-1.5">
                   <input
@@ -1310,7 +1314,7 @@ export function ClientsManager({
               </div>
               <div>
                 <label className="block text-xs font-semibold text-[#525B6E]">
-                  End Date (Week 4 Sat · 28-day Mon–Sat)
+                  Production &amp; Scheduling End Date (Week 4 Sat · 28-day Mon–Sat)
                 </label>
                 <input
                   type="date"
@@ -1360,23 +1364,34 @@ export function ClientsManager({
               )}
             </div>
             {startDate && (
-              <p className="text-[11px] font-medium text-[#4C499E]">
-                Cross-month Content Cycle:{" "}
-                <strong>
-                  {endDate
-                    ? formatContentCycleRange(startDate, endDate)
-                    : `Starts ${formatShortDateLabel(startDate)}`}
-                </strong>{" "}
-                · Week 3 Performance Report &amp; Plan Handover:{" "}
-                <strong>
-                  {(() => {
-                    const w3 = getWeek3HandoverWindow(startDate);
-                    return w3
-                      ? `${formatShortDateLabel(w3.startDate)} – ${formatShortDateLabel(w3.endDate)}`
-                      : "";
-                  })()}
-                </strong>
-              </p>
+              <div className="rounded-xl border border-[#4C499E]/20 bg-[#EEF2FF]/50 px-3.5 py-2.5 text-[11px] space-y-1 text-[#1E2433]">
+                {(() => {
+                  const prepWindow = getContentPrepCycleWindow(startDate, {
+                    sundayExceptionAllowed,
+                    holidayDates: parseHolidayCsv(holidayDatesInput),
+                  });
+                  const w3 = getWeek3HandoverWindow(startDate);
+                  return (
+                    <>
+                      {prepWindow && (
+                        <p className="font-medium text-violet-800">
+                          <strong>Content Cycle (T-1 Week · Content Writer Only):</strong>{" "}
+                          {prepWindow.label} ({prepWindow.startDate} – {prepWindow.endDate}, Mon–Sat)
+                        </p>
+                      )}
+                      <p className="font-medium text-[#4C499E]">
+                        <strong>Production &amp; Scheduling Cycle (28-day Mon–Sat):</strong>{" "}
+                        {endDate
+                          ? formatContentCycleRange(startDate, endDate)
+                          : `Starts ${formatShortDateLabel(startDate)}`}
+                        {w3
+                          ? ` · Week 3 Handover: ${formatShortDateLabel(w3.startDate)} – ${formatShortDateLabel(w3.endDate)}`
+                          : ""}
+                      </p>
+                    </>
+                  );
+                })()}
+              </div>
             )}
 
             <div>
@@ -1746,7 +1761,7 @@ export function ClientsManager({
                   )}
                   <th className="py-3 pr-4">Client &amp; SOP Group</th>
                   <th className="py-3 px-4">Plan &amp; Workflow</th>
-                  <th className="py-3 px-4">Content Month Window</th>
+                  <th className="py-3 px-4">Cycle Windows</th>
                   <th className="py-3 px-4">State</th>
                   {isAdmin && <th className="py-3 pl-4 text-right">Action</th>}
                 </tr>
@@ -1789,8 +1804,26 @@ export function ClientsManager({
                           )}
                         </div>
                         <div className="text-xs font-normal text-[#525B6E]">
-                          {c.timelineLabel}
+                          Prod &amp; Sched: {c.timelineLabel}
                         </div>
+                        {(() => {
+                          const prep = getContentPrepCycleWindow(c.startDate, {
+                            sundayExceptionAllowed: c.sundayExceptionAllowed,
+                            holidayDates: c.holidayDates,
+                          });
+                          const prepLabel =
+                            c.contentCycleStartDate && c.contentCycleEndDate
+                              ? formatContentCycleRange(
+                                  c.contentCycleStartDate,
+                                  c.contentCycleEndDate
+                                )
+                              : prep?.label;
+                          return prepLabel ? (
+                            <div className="text-[11px] font-medium text-violet-700">
+                              Content Cycle (T-1): {prepLabel}
+                            </div>
+                          ) : null;
+                        })()}
                         {c.operationalFocus && (
                           <div className="text-[11px] font-normal text-[#64748B]">
                             {c.operationalFocus}
@@ -1964,10 +1997,10 @@ export function ClientsManager({
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
             <div>
               <p className="text-[11px] font-bold uppercase tracking-wider text-[#9A6B00]">
-                Content Month &amp; SOP Configuration
+                Two-Phase Cycle &amp; SOP Configuration
               </p>
               <h3 className="text-lg font-bold text-[#1E2433]">
-                Edit Cycle:{" "}
+                Edit Production &amp; Scheduling Cycle:{" "}
                 {clientList.find((c) => c.id === editingClientId)?.name}
               </h3>
             </div>
@@ -1983,20 +2016,20 @@ export function ClientsManager({
           <div className="grid gap-4 sm:grid-cols-3">
             <div>
               <label className="block text-xs font-semibold text-[#525B6E]">
-                Content Month Label
+                Production &amp; Scheduling Label
               </label>
               <input
                 type="text"
                 required
                 value={editTimelineLabel}
                 onChange={(e) => setEditTimelineLabel(e.target.value)}
-                placeholder="e.g., 15 Nov - 12 Dec"
+                placeholder="e.g., 14 Dec - 9 Jan"
                 className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-[#4C499E]"
               />
             </div>
             <div>
               <label className="block text-xs font-semibold text-[#525B6E]">
-                Content Month Start Date (Monday)
+                Production &amp; Scheduling Start (Monday)
               </label>
               <div className="mt-1.5 flex gap-1.5">
                 <input
@@ -2281,7 +2314,7 @@ export function ClientsManager({
 
             <div className="rounded-xl border border-[#4C499E]/25 bg-[#EEF2FF]/60 p-3.5 space-y-2.5">
               <p className="text-[11px] font-bold uppercase tracking-wider text-[#4C499E]">
-                Activate Next Content Month (28-Day Mon–Sat)
+                Activate Next Production &amp; Scheduling Cycle (+ T-1 Wk Content Cycle)
               </p>
               <div className="grid grid-cols-2 gap-2">
                 <input

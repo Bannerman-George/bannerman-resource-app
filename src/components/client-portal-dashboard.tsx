@@ -71,6 +71,7 @@ interface ContentItem {
   assetUrl: string | null;
   stageKey?: string | null;
   stageLabel?: string | null;
+  cycleType?: string | null;
   operationalTrack?: string | null;
   productionCategory?: string | null;
   isPieceWork?: boolean;
@@ -563,7 +564,7 @@ export default function ClientPortalDashboard({
               </span>
               {(client.cycleRangeLabel || client.timelineLabel) && (
                 <span className="rounded-full border border-slate-200 bg-[#F8F9FC] px-2.5 py-0.5 text-xs font-semibold text-[#4C499E]">
-                  Content Month: {client.cycleRangeLabel ?? client.timelineLabel}
+                  Production &amp; Scheduling Cycle: {client.cycleRangeLabel ?? client.timelineLabel}
                 </span>
               )}
             </div>
@@ -689,7 +690,7 @@ export default function ClientPortalDashboard({
                 </p>
                 <h2 className="mt-0.5 text-lg font-bold tracking-tight text-[#1E2433]">
                   {calendarMode === "cycle" && hasExplicitCycle
-                    ? `Content Month: ${
+                    ? `Production & Scheduling Cycle: ${
                         overview?.contentCycle?.timelineLabel ??
                         client.cycleRangeLabel ??
                         client.timelineLabel
@@ -698,14 +699,14 @@ export default function ClientPortalDashboard({
                 </h2>
                 <p className="mt-0.5 text-xs text-[#525B6E]">
                   {calendarMode === "cycle" && hasExplicitCycle
-                    ? "Cross-month Content Cycle timeline (Weeks 1–4) spanning scheduled deliverables across calendar month boundaries."
+                    ? "28-day Production & Scheduling Cycle timeline (Weeks 1–4) spanning scheduled deliverables across calendar month boundaries."
                     : (
                       <>
                         Click any date for deliverables, or click the{" "}
                         <span className="font-semibold text-[#9A6B00]">
                           last day of the month
                         </span>{" "}
-                        to review &amp; approve next month&apos;s plan.
+                        to view next month&apos;s plan.
                       </>
                     )}
                 </p>
@@ -722,7 +723,7 @@ export default function ClientPortalDashboard({
                           : "text-[#525B6E] hover:text-[#4C499E]"
                       }`}
                     >
-                      Content Cycle
+                      Production &amp; Scheduling Cycle
                     </button>
                     <button
                       type="button"
@@ -1153,7 +1154,7 @@ export default function ClientPortalDashboard({
                       {pol.includedRevisionRounds} included review rounds ·{" "}
                       {pol.approvalWindowHours}h approval window · Shoot
                       reschedules require {pol.rescheduleNoticeDays}+ days notice
-                      (Content Month stays fixed).
+                      (Production &amp; Scheduling Cycle stays fixed).
                     </p>
                   </div>
                 );
