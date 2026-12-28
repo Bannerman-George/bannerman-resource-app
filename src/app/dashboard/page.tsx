@@ -13,7 +13,10 @@ import {
   statusUpdates,
   users,
 } from "@/db/schema";
-import { getRequiredRoleForTask } from "@/lib/content-rollout";
+import {
+  getRequiredRoleForTask,
+  resolveTaskCycleType,
+} from "@/lib/content-rollout";
 import {
   buildTaskAccessCondition,
   filterTasksForStaffCalendar,
@@ -225,7 +228,7 @@ async function DashboardContent() {
   const calendarTasksForView: DashboardCalendarTask[] = scopedCalendarTasks.map(
     (t) => ({
       ...t,
-      cycleType: t.cycleType ?? "PRODUCTION_SCHEDULING_CYCLE",
+      cycleType: resolveTaskCycleType(t),
       requiredRole: getRequiredRoleForTask(t),
       scheduleDate:
         typeof t.scheduleDate === "string"

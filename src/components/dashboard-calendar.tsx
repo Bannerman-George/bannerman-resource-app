@@ -23,8 +23,10 @@ import {
   getUtcDayOfWeek,
   getWeek3HandoverWindow,
   getWeekdayNameUtc,
+  isContentCycleTask,
   isOperationalDate,
   resolveClientProductionWeekNumber,
+  resolveTaskCycleType,
   type EmployeeRoleScope,
 } from "@/lib/content-rollout";
 import {
@@ -451,19 +453,69 @@ export function DashboardCalendar({
     }
   }
 
+  const handleSwitchViewMode = useCallback(
+    (nextMode: "month" | "production_cycle" | "content_cycle") => {
+      overlay.closeOverlay();
+      setEditingTaskId(null);
+      setQuickEditDraft(null);
+      setViewMode(nextMode);
+      if (nextMode === "content_cycle") {
+        if (effectiveCycleClient && activeProjectedCycle) {
+          setSelectedDateKey(activeProjectedCycle.t1StartDate);
+        } else if (anchorCycleClient?.startDate) {
+          setSelectedDateKey(addDaysYmd(anchorCycleClient.startDate, -7));
+        }
+        return;
+      }
+      if (nextMode === "production_cycle") {
+        if (activeProjectedCycle?.startDate) {
+          setSelectedDateKey(activeProjectedCycle.startDate);
+        } else if (anchorCycleClient?.startDate) {
+          setSelectedDateKey(anchorCycleClient.startDate);
+        }
+        return;
+      }
+      // Switching to Calendar Month: keep selected date inside the viewed calendar month
+      const targetMonthPrefix = `${viewYear}-${String(viewMonth + 1).padStart(2, "0")}`;
+      if (!selectedDateKey.startsWith(targetMonthPrefix)) {
+        const now = new Date();
+        const nowYmd = toDateKey(now.getFullYear(), now.getMonth(), now.getDate());
+        setSelectedDateKey(
+          nowYmd.startsWith(targetMonthPrefix) ? nowYmd : `${targetMonthPrefix}-01`
+        );
+      }
+    },
+    [
+      overlay,
+      effectiveCycleClient,
+      activeProjectedCycle,
+      anchorCycleClient,
+      viewYear,
+      viewMonth,
+      selectedDateKey,
+    ]
+  );
+
   const tasksByDate = useMemo(() => {
     const map = new Map<string, DashboardCalendarTask[]>();
     const filteredForCycle = liveTasks.filter((t) => {
+      const isContentTask = isContentCycleTask(t);
+      if (viewMode === "month") {
+        // Strict isolation: Main Calendar ("Calendar Month") excludes all T-1 Content Cycle tasks
+        return !isContentTask;
+      }
       if (viewMode === "production_cycle") {
-        if (t.cycleType === "CONTENT_CYCLE") return false;
+        // Strict isolation: Production & Scheduling Cycle excludes all T-1 Content Cycle tasks
+        if (isContentTask) return false;
         if (effectiveCycleClient && t.clientId !== effectiveCycleClient.id) {
           return false;
         }
-      } else if (viewMode === "content_cycle") {
-        if (t.cycleType !== "CONTENT_CYCLE") return false;
-        if (effectiveCycleClient && t.clientId !== effectiveCycleClient.id) {
-          return false;
-        }
+        return true;
+      }
+      // "content_cycle": Content Writer T-1 planning view shows strictly CONTENT_CYCLE tasks
+      if (!isContentTask) return false;
+      if (effectiveCycleClient && t.clientId !== effectiveCycleClient.id) {
+        return false;
       }
       return true;
     });
@@ -528,10 +580,17 @@ export function DashboardCalendar({
         isPieceWork?: boolean;
       }>
     >();
-    const sourceClients =
+    const seenKeys = new Set<string>();
+    const rawClients =
       viewMode !== "month" && effectiveCycleClient
         ? [effectiveCycleClient]
         : cycleClients;
+    const seenClientIds = new Set<number>();
+    const sourceClients = rawClients.filter((c) => {
+      if (seenClientIds.has(c.id)) return false;
+      seenClientIds.add(c.id);
+      return true;
+    });
     for (const c of sourceClients) {
       const tag = formatShortGroupSlotTag(c.clientGroup, c.slotCode, c.planTier);
       const cycles = buildSixMonthRollingCycles(c.startDate, {
@@ -544,28 +603,38 @@ export function DashboardCalendar({
         months: 6,
       });
       for (const cyc of cycles) {
-        for (const m of cyc.contentMilestones) {
-          const list = map.get(m.date) ?? [];
-          list.push({
-            label: m.label,
-            phase: "CONTENT",
-            cycleNumber: cyc.cycleNumber,
-            clientName: c.name,
-            groupSlotTag: tag,
-          });
-          map.set(m.date, list);
-        }
-        for (const pm of cyc.productionMilestones) {
-          const list = map.get(pm.date) ?? [];
-          list.push({
-            label: pm.label,
-            phase: "PRODUCTION",
-            cycleNumber: cyc.cycleNumber,
-            clientName: c.name,
-            groupSlotTag: tag,
-            isPieceWork: pm.isPieceWork,
-          });
-          map.set(pm.date, list);
+        if (viewMode === "content_cycle") {
+          for (const m of cyc.contentMilestones) {
+            const dedupKey = `${m.date}::${c.id}::${cyc.cycleNumber}::CONTENT::${m.label}`;
+            if (seenKeys.has(dedupKey)) continue;
+            seenKeys.add(dedupKey);
+            const list = map.get(m.date) ?? [];
+            list.push({
+              label: m.label,
+              phase: "CONTENT",
+              cycleNumber: cyc.cycleNumber,
+              clientName: c.name,
+              groupSlotTag: tag,
+            });
+            map.set(m.date, list);
+          }
+        } else {
+          // Strict isolation: Calendar Month & Production & Scheduling Cycle project only PRODUCTION milestones
+          for (const pm of cyc.productionMilestones) {
+            const dedupKey = `${pm.date}::${c.id}::${cyc.cycleNumber}::PRODUCTION::${pm.label}`;
+            if (seenKeys.has(dedupKey)) continue;
+            seenKeys.add(dedupKey);
+            const list = map.get(pm.date) ?? [];
+            list.push({
+              label: pm.label,
+              phase: "PRODUCTION",
+              cycleNumber: cyc.cycleNumber,
+              clientName: c.name,
+              groupSlotTag: tag,
+              isPieceWork: pm.isPieceWork,
+            });
+            map.set(pm.date, list);
+          }
         }
       }
     }
@@ -838,7 +907,7 @@ export function DashboardCalendar({
             <div className="inline-flex flex-wrap rounded-full border border-slate-200 bg-[#F8F9FC] p-0.5">
               <button
                 type="button"
-                onClick={() => setViewMode("month")}
+                onClick={() => handleSwitchViewMode("month")}
                 className={`rounded-full px-3 py-1 text-xs font-semibold transition ${
                   viewMode === "month"
                     ? "bg-[#4C499E] text-white"
@@ -849,12 +918,7 @@ export function DashboardCalendar({
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setViewMode("production_cycle");
-                  if (anchorCycleClient?.startDate) {
-                    setSelectedDateKey(anchorCycleClient.startDate);
-                  }
-                }}
+                onClick={() => handleSwitchViewMode("production_cycle")}
                 className={`rounded-full px-3 py-1 text-xs font-semibold transition ${
                   viewMode === "production_cycle"
                     ? "bg-[#4C499E] text-white"
@@ -865,14 +929,7 @@ export function DashboardCalendar({
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setViewMode("content_cycle");
-                  if (effectiveCycleClient && activeProjectedCycle) {
-                    setSelectedDateKey(activeProjectedCycle.t1StartDate);
-                  } else if (anchorCycleClient?.startDate) {
-                    setSelectedDateKey(addDaysYmd(anchorCycleClient.startDate, -7));
-                  }
-                }}
+                onClick={() => handleSwitchViewMode("content_cycle")}
                 className={`rounded-full px-3 py-1 text-xs font-semibold transition ${
                   viewMode === "content_cycle"
                     ? "bg-violet-700 text-white"
@@ -888,11 +945,18 @@ export function DashboardCalendar({
               aria-label="Select client content cycle"
               value={selectedCycleClientId}
               onChange={(e) => {
+                overlay.closeOverlay();
+                setEditingTaskId(null);
+                setQuickEditDraft(null);
                 const rawVal = e.target.value;
                 if (rawVal === "ALL") {
                   setSelectedCycleClientId("ALL");
                   if (cycleClients[0]?.startDate) {
-                    setSelectedDateKey(cycleClients[0].startDate);
+                    setSelectedDateKey(
+                      viewMode === "content_cycle"
+                        ? addDaysYmd(cycleClients[0].startDate, -7)
+                        : cycleClients[0].startDate
+                    );
                   }
                   return;
                 }
@@ -900,7 +964,17 @@ export function DashboardCalendar({
                 setSelectedCycleClientId(nextId);
                 const nextClient = cycleClients.find((c) => c.id === nextId);
                 if (nextClient?.startDate) {
-                  setSelectedDateKey(nextClient.startDate);
+                  if (viewMode === "content_cycle") {
+                    const prep = getContentPrepCycleWindow(nextClient.startDate, {
+                      clientGroup: nextClient.clientGroup,
+                      rolloutWeekSlot: nextClient.rolloutWeekSlot,
+                      sundayExceptionAllowed: Boolean(nextClient.sundayExceptionAllowed),
+                      holidayDates: nextClient.holidayDates ?? [],
+                    });
+                    setSelectedDateKey(prep?.startDate ?? nextClient.startDate);
+                  } else {
+                    setSelectedDateKey(nextClient.startDate);
+                  }
                 }
               }}
               className="rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-[#1E2433] outline-none focus:border-[#4C499E]"
@@ -1023,6 +1097,7 @@ export function DashboardCalendar({
                           key={cyc.cycleNumber}
                           type="button"
                           onClick={() => {
+                            overlay.closeOverlay();
                             setProjectedCycleIndex(idx);
                             setSelectedDateKey(
                               viewMode === "content_cycle" && effectiveCycleClient
@@ -1516,17 +1591,14 @@ export function DashboardCalendar({
                           }`}
                         >
                           {gsTag ? `[${gsTag}] ` : ""}
-                          {task.cycleType === "CONTENT_CYCLE"
-                            ? "[CC] "
-                            : task.isPieceWork
-                              ? "[PW] "
-                              : ""}
+                          {task.isPieceWork ? "[PW] " : ""}
                           {task.title} · {task.clientName}
                         </div>
                       );
                     })}
                     {cell.dayTasks.length === 0 &&
                       (projectedMarkersByDate.get(cell.dateKey) ?? [])
+                        .filter((m) => m.phase === "PRODUCTION")
                         .slice(0, 1)
                         .map((m, mIdx) => (
                           <div
@@ -1686,7 +1758,7 @@ export function DashboardCalendar({
                     (task.finalOutStatus && task.finalOutStatus !== "NOT_READY")) && (
                     <div className="mt-2 flex flex-wrap gap-1.5">
                       {(() => {
-                        const cMeta = getCycleTypeMeta(task.cycleType);
+                        const cMeta = getCycleTypeMeta(resolveTaskCycleType(task));
                         return (
                           <span
                             className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${cMeta.badgeStyle}`}
@@ -2012,7 +2084,7 @@ export function DashboardCalendar({
                   <p className="font-bold text-[#1E2433]">{task.title}</p>
                   <div className="flex flex-wrap items-center gap-1">
                     {(() => {
-                      const cMeta = getCycleTypeMeta(task.cycleType);
+                      const cMeta = getCycleTypeMeta(resolveTaskCycleType(task));
                       return (
                         <span
                           className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${cMeta.badgeStyle}`}

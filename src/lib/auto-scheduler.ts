@@ -17,6 +17,7 @@ import {
   getDependsOnStageKey,
   getNextMondayYmd,
   getRequiredRoleForTask,
+  isContentCycleTask,
   normalizeEmployeeRoleScopes,
   parseYmdUtcMs,
   proposeNextValidOperationalDate,
@@ -515,7 +516,7 @@ export async function syncDownstreamHandoffs(params: {
     const contentTasks = allTasks.filter(
       (t) =>
         t.clientId === client.id &&
-        t.cycleType === "CONTENT_CYCLE" &&
+        isContentCycleTask(t) &&
         t.executionStatus !== "COMPLETE" &&
         t.exceptionStatus !== "CANCELLED"
     );
@@ -577,6 +578,7 @@ export async function syncDownstreamHandoffs(params: {
         await db
           .update(calendarTasks)
           .set({
+            cycleType: "CONTENT_CYCLE",
             scheduleDate: target.scheduleDate,
             productionDeadline: target.productionDeadline,
             executionDate: target.executionDate,

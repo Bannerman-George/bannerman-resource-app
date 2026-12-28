@@ -18,6 +18,7 @@ import {
   getExceptionStatusMeta,
   getProductionCategoryLabel,
   getWeekdayNameUtc,
+  isContentCycleTask,
   isOperationalDate,
   resolveClientProductionPolicy,
   resolveClientProductionWeekNumber,
@@ -79,6 +80,7 @@ interface ContentItem {
   stageKey?: string | null;
   stageLabel?: string | null;
   cycleType?: string | null;
+  cadenceSlot?: string | null;
   operationalTrack?: string | null;
   productionCategory?: string | null;
   isPieceWork?: boolean;
@@ -437,35 +439,79 @@ export default function ClientPortalDashboard({
     client.endDate ??
     null;
 
+  const handleSwitchCalendarMode = useCallback(
+    (nextMode: "production_cycle" | "content_cycle" | "month") => {
+      routerOverlay.closeOverlay();
+      setCalendarMode(nextMode);
+      if (nextMode === "content_cycle") {
+        if (activeProjectedCycle?.t1StartDate) {
+          setSelectedDate(activeProjectedCycle.t1StartDate);
+        } else if (overview?.contentCycle?.prepWindow?.startDate) {
+          setSelectedDate(overview.contentCycle.prepWindow.startDate);
+        }
+        return;
+      }
+      if (nextMode === "production_cycle") {
+        if (effectiveCycleStart) {
+          setSelectedDate(effectiveCycleStart);
+        }
+        return;
+      }
+      const targetMonthPrefix = `${year}-${pad2(month)}`;
+      if (!selectedDate.startsWith(targetMonthPrefix)) {
+        setSelectedDate(`${targetMonthPrefix}-01`);
+      }
+    },
+    [
+      routerOverlay,
+      activeProjectedCycle,
+      overview,
+      effectiveCycleStart,
+      year,
+      month,
+      selectedDate,
+    ]
+  );
+
   const projectedMarkersByDate = useMemo(() => {
     const map = new Map<
       string,
       Array<{ label: string; phase: "CONTENT" | "PRODUCTION"; cycleNumber: number }>
     >();
+    const seenKeys = new Set<string>();
     for (const cyc of sixMonthCycles) {
-      for (const m of cyc.contentMilestones) {
-        const list = map.get(m.date) ?? [];
-        list.push({
-          label: m.label,
-          phase: "CONTENT",
-          cycleNumber: cyc.cycleNumber,
-        });
-        map.set(m.date, list);
-      }
-      for (const pm of cyc.productionMilestones) {
-        // Strictly exclude internal Piece-Work from End Client calendar projections
-        if (pm.isPieceWork) continue;
-        const list = map.get(pm.date) ?? [];
-        list.push({
-          label: pm.label,
-          phase: "PRODUCTION",
-          cycleNumber: cyc.cycleNumber,
-        });
-        map.set(pm.date, list);
+      if (calendarMode === "content_cycle") {
+        for (const m of cyc.contentMilestones) {
+          const dedupKey = `${m.date}::CONTENT::${cyc.cycleNumber}::${m.label}`;
+          if (seenKeys.has(dedupKey)) continue;
+          seenKeys.add(dedupKey);
+          const list = map.get(m.date) ?? [];
+          list.push({
+            label: m.label,
+            phase: "CONTENT",
+            cycleNumber: cyc.cycleNumber,
+          });
+          map.set(m.date, list);
+        }
+      } else {
+        // Strict isolation: Calendar Month & Production & Scheduling Cycle project only non-piecework PRODUCTION milestones
+        for (const pm of cyc.productionMilestones) {
+          if (pm.isPieceWork) continue;
+          const dedupKey = `${pm.date}::PRODUCTION::${cyc.cycleNumber}::${pm.label}`;
+          if (seenKeys.has(dedupKey)) continue;
+          seenKeys.add(dedupKey);
+          const list = map.get(pm.date) ?? [];
+          list.push({
+            label: pm.label,
+            phase: "PRODUCTION",
+            cycleNumber: cyc.cycleNumber,
+          });
+          map.set(pm.date, list);
+        }
       }
     }
     return map;
-  }, [sixMonthCycles]);
+  }, [sixMonthCycles, calendarMode]);
 
   const itemsByDate = useMemo(() => {
     const map = new Map<string, ContentItem[]>();
@@ -475,6 +521,12 @@ export default function ClientPortalDashboard({
         : overview?.viewedMonth.items ?? [];
     for (const item of activeItems) {
       if (item.isPieceWork || item.productionCategory === "PIECE_WORK") {
+        continue;
+      }
+      const isContentItem = isContentCycleTask(item);
+      if (calendarMode === "content_cycle") {
+        if (!isContentItem) continue;
+      } else if (isContentItem) {
         continue;
       }
       const existing = map.get(item.scheduledDate) ?? [];
@@ -846,7 +898,7 @@ export default function ClientPortalDashboard({
                   <div className="inline-flex flex-wrap rounded-full border border-slate-200 bg-[#F8F9FC] p-0.5 mr-1">
                     <button
                       type="button"
-                      onClick={() => setCalendarMode("production_cycle")}
+                      onClick={() => handleSwitchCalendarMode("production_cycle")}
                       className={`rounded-full px-3 py-1 text-xs font-semibold transition ${
                         calendarMode === "production_cycle"
                           ? "bg-[#4C499E] text-white"
@@ -857,7 +909,7 @@ export default function ClientPortalDashboard({
                     </button>
                     <button
                       type="button"
-                      onClick={() => setCalendarMode("content_cycle")}
+                      onClick={() => handleSwitchCalendarMode("content_cycle")}
                       className={`rounded-full px-3 py-1 text-xs font-semibold transition ${
                         calendarMode === "content_cycle"
                           ? "bg-violet-700 text-white"
@@ -868,7 +920,7 @@ export default function ClientPortalDashboard({
                     </button>
                     <button
                       type="button"
-                      onClick={() => setCalendarMode("month")}
+                      onClick={() => handleSwitchCalendarMode("month")}
                       className={`rounded-full px-3 py-1 text-xs font-semibold transition ${
                         calendarMode === "month"
                           ? "bg-[#4C499E] text-white"
@@ -933,6 +985,7 @@ export default function ClientPortalDashboard({
                             key={cyc.cycleNumber}
                             type="button"
                             onClick={() => {
+                              routerOverlay.closeOverlay();
                               setSelectedCycleMonthIdx(idx);
                               setSelectedDate(
                                 calendarMode === "content_cycle"
@@ -1348,6 +1401,7 @@ export default function ClientPortalDashboard({
                       )}
                       {dayItems.length === 0 &&
                         (projectedMarkersByDate.get(cell.ymd!) ?? [])
+                          .filter((pm) => pm.phase === "PRODUCTION")
                           .slice(0, 1)
                           .map((pm, idx) => (
                             <div

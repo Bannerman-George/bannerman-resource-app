@@ -15,6 +15,7 @@ import {
   getRequiredRoleForTask,
   normalizeEmployeeRoleScopes,
   resolveClientProductionPolicy,
+  resolveTaskCycleType,
   type DelayAttribution,
   type ProductionCategory,
   type ReminderStage,
@@ -283,6 +284,7 @@ async function TasksContent() {
     );
     return {
       ...t,
+      cycleType: resolveTaskCycleType(t),
       productionCategory: (t.productionCategory ?? null) as ProductionCategory | null,
       waveType: (t.waveType ?? null) as WaveType | null,
       requiredRole: getRequiredRoleForTask({

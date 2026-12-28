@@ -17,6 +17,7 @@ import {
   normalizeCycleType,
   OUT_OF_SCOPE_OPTIONS,
   resolveClientProductionPolicy,
+  resolveTaskCycleType,
   STANDARD_WORKFLOW_STAGES,
   type OutOfScopeFlag,
   type SubActivityItem,
@@ -208,6 +209,7 @@ export async function GET(request: NextRequest) {
       );
       return {
         ...row,
+        cycleType: resolveTaskCycleType(row),
         requiredRole: getRequiredRoleForTask(row),
         clientRevisionCount,
         clientPolicy,
@@ -507,9 +509,14 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const cycleType = normalizeCycleType(
-      typeof body.cycleType === "string" ? body.cycleType : null
-    );
+    const cycleType = resolveTaskCycleType({
+      cycleType:
+        typeof body.cycleType === "string"
+          ? normalizeCycleType(body.cycleType)
+          : null,
+      cadenceSlot,
+      approvalType,
+    });
     const requiredRole = getRequiredRoleForTask({
       cycleType,
       requiredRole:

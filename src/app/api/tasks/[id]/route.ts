@@ -11,6 +11,7 @@ import {
   OUT_OF_SCOPE_OPTIONS,
   parseYmdUtcMs,
   resolveClientProductionPolicy,
+  resolveTaskCycleType,
   STANDARD_WORKFLOW_STAGES,
   type DelayAttribution,
   type OutOfScopeFlag,
@@ -219,7 +220,24 @@ export async function PATCH(
     }
 
     if (typeof body.cycleType === "string" && body.cycleType.trim()) {
-      updates.cycleType = normalizeCycleType(body.cycleType);
+      updates.cycleType = resolveTaskCycleType({
+        cycleType: normalizeCycleType(body.cycleType),
+        cadenceSlot:
+          updates.cadenceSlot !== undefined
+            ? updates.cadenceSlot
+            : existing.cadenceSlot,
+        approvalType:
+          updates.approvalType !== undefined
+            ? updates.approvalType
+            : existing.approvalType,
+      });
+    } else if (
+      (updates.cadenceSlot !== undefined &&
+        updates.cadenceSlot?.startsWith("CONTENT_CYCLE_")) ||
+      (updates.approvalType !== undefined &&
+        updates.approvalType?.startsWith("CONTENT_CYCLE_"))
+    ) {
+      updates.cycleType = "CONTENT_CYCLE";
     }
 
     if (body.requiredRole === null || body.requiredRole === "") {

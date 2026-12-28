@@ -25,12 +25,12 @@ import {
   getRolloutDateForWeek,
   getStageLabel,
   getWeek3HandoverWindow,
-  normalizeCycleType,
   normalizeEmployeeRoleScopes,
   OPERATIONAL_TRACKS,
   OUT_OF_SCOPE_OPTIONS,
   PRODUCTION_CATEGORY_OPTIONS,
   resolveClientProductionPolicy,
+  resolveTaskCycleType,
   SOP_WEEKLY_CADENCE,
   STANDARD_WORKFLOW_STAGES,
   type ClientPlanTier,
@@ -462,7 +462,7 @@ export function TasksBoard({
       }
       if (
         cycleTypeFilter !== "ALL" &&
-        normalizeCycleType(t.cycleType) !== cycleTypeFilter
+        resolveTaskCycleType(t) !== cycleTypeFilter
       ) {
         return false;
       }
@@ -2473,7 +2473,7 @@ export function TasksBoard({
                           {getStageLabel(t.stageKey)}
                         </span>
                         {(() => {
-                          const cMeta = getCycleTypeMeta(t.cycleType);
+                          const cMeta = getCycleTypeMeta(resolveTaskCycleType(t));
                           return (
                             <span
                               className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${cMeta.badgeStyle}`}
@@ -2485,7 +2485,7 @@ export function TasksBoard({
                         <span className="text-xs font-semibold text-[#525B6E]">
                           {t.clientName}
                         </span>
-                        {normalizeCycleType(t.cycleType) === "CONTENT_CYCLE" ? (
+                        {resolveTaskCycleType(t) === "CONTENT_CYCLE" ? (
                           <span className="rounded-full bg-violet-100 px-2 py-0.5 text-[10px] font-bold text-violet-800">
                             T-1 Wk Prep
                           </span>

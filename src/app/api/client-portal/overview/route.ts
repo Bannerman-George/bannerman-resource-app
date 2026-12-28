@@ -22,7 +22,9 @@ import {
   getNextMonthPeriod,
   getStageLabel,
   getWeek3HandoverWindow,
+  isContentCycleTask,
   PLAN_TIER_META,
+  resolveTaskCycleType,
   STANDARD_WORKFLOW_STAGES,
 } from "@/lib/content-rollout";
 
@@ -109,7 +111,8 @@ function mapTaskToPortalItem(
         : (t.finalOutAssetUrl ?? null),
     stageKey: t.stageKey ?? null,
     stageLabel: t.stageKey ? getStageLabel(t.stageKey) : null,
-    cycleType: t.cycleType ?? "PRODUCTION_SCHEDULING_CYCLE",
+    cycleType: resolveTaskCycleType(t),
+    cadenceSlot: t.cadenceSlot ?? null,
     operationalTrack: t.operationalTrack ?? null,
     productionCategory: t.productionCategory ?? null,
     waveType: t.waveType ?? null,
@@ -247,7 +250,7 @@ export async function GET(req: NextRequest) {
       if (t.isPieceWork || t.productionCategory === "PIECE_WORK") {
         return false;
       }
-      if (t.cycleType === "CONTENT_CYCLE" || t.cadenceSlot?.startsWith("CONTENT_CYCLE_")) {
+      if (isContentCycleTask(t)) {
         return false;
       }
       if (t.isClientVisible === true || t.isClientVisible === null || t.isClientVisible === undefined) {
@@ -372,7 +375,7 @@ export async function GET(req: NextRequest) {
 
     // High-level production progress by stage across Production & Scheduling Cycle deliverables
     const productionStageTasks = clientTasks.filter(
-      (t) => t.cycleType !== "CONTENT_CYCLE"
+      (t) => !isContentCycleTask(t)
     );
     const stageProgress = effectiveStages.map((stage) => {
       const stageTasks = productionStageTasks.filter(

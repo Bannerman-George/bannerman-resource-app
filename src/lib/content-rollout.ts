@@ -66,6 +66,28 @@ export function normalizeCycleType(raw: string | null | undefined): CycleType {
     : "PRODUCTION_SCHEDULING_CYCLE";
 }
 
+export function isContentCycleTask(task: {
+  cycleType?: string | null;
+  cadenceSlot?: string | null;
+  approvalType?: string | null;
+}): boolean {
+  return (
+    normalizeCycleType(task.cycleType) === "CONTENT_CYCLE" ||
+    Boolean(task.cadenceSlot?.trim().toUpperCase().startsWith("CONTENT_CYCLE_")) ||
+    Boolean(task.approvalType?.trim().toUpperCase().startsWith("CONTENT_CYCLE_"))
+  );
+}
+
+export function resolveTaskCycleType(task: {
+  cycleType?: string | null;
+  cadenceSlot?: string | null;
+  approvalType?: string | null;
+}): CycleType {
+  return isContentCycleTask(task)
+    ? "CONTENT_CYCLE"
+    : "PRODUCTION_SCHEDULING_CYCLE";
+}
+
 export function getCycleTypeMeta(raw: string | null | undefined) {
   const code = normalizeCycleType(raw);
   return (
