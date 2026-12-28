@@ -9,6 +9,7 @@ import {
   EMPLOYEE_ROLE_SCOPE_OPTIONS,
   EXCEPTION_STATUS_OPTIONS,
   formatContentCycleRange,
+  formatGroupSlotLabel,
   formatShortDateLabel,
   getCadenceSlotMeta,
   getContentCycleWeekNumber,
@@ -76,6 +77,7 @@ export interface TaskRow {
   clientStartDate?: string | null;
   clientEndDate?: string | null;
   clientGroup?: string | null;
+  clientSlotCode?: string | null;
   assignedUserId: number | null;
   assignedUsername: string | null;
   title: string;
@@ -149,6 +151,7 @@ interface ClientOption {
   timelineLabel: string;
   planTier?: ClientPlanTier;
   rolloutWeekSlot?: number;
+  slotCode?: string | null;
   clientGroup?: string | null;
   operationalFocus?: string | null;
   productionPolicy?: ClientProductionPolicy | null;
@@ -2234,6 +2237,8 @@ export function TasksBoard({
                 const prep = getContentPrepCycleWindow(selectedFilterClient.startDate, {
                   sundayExceptionAllowed: selectedFilterClient.sundayExceptionAllowed,
                   holidayDates: selectedFilterClient.holidayDates,
+                  clientGroup: selectedFilterClient.clientGroup,
+                  rolloutWeekSlot: selectedFilterClient.rolloutWeekSlot,
                 });
                 const label =
                   selectedFilterClient.contentCycleStartDate &&
@@ -2342,6 +2347,15 @@ export function TasksBoard({
                               {group.clientMeta.planTier}
                             </span>
                           )}
+                          {(group.clientMeta?.clientGroup || group.clientMeta?.slotCode) && (
+                            <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[10px] font-bold text-[#4C499E]">
+                              {formatGroupSlotLabel(
+                                group.clientMeta.clientGroup,
+                                group.clientMeta.slotCode,
+                                group.clientMeta.planTier
+                              )}
+                            </span>
+                          )}
                           <span className="rounded-full border border-slate-200 bg-[#F8F9FC] px-2.5 py-0.5 text-[11px] font-semibold text-[#525B6E]">
                             {group.tasks.length} task{group.tasks.length === 1 ? "" : "s"}
                           </span>
@@ -2363,6 +2377,8 @@ export function TasksBoard({
                                   sundayExceptionAllowed:
                                     group.clientMeta.sundayExceptionAllowed,
                                   holidayDates: group.clientMeta.holidayDates,
+                                  clientGroup: group.clientMeta.clientGroup,
+                                  rolloutWeekSlot: group.clientMeta.rolloutWeekSlot,
                                 }
                               );
                               const prepLabel =

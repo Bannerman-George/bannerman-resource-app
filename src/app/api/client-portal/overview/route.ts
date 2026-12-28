@@ -16,6 +16,7 @@ import {
   getApprovalAnchorDateForTargetMonth,
   getCalendarDisplayDateForTask,
   getContentCycleWeekNumber,
+  getContentPrepCycleWindow,
   getDaysInMonth,
   getLastDayOfMonthYmd,
   getNextMonthPeriod,
@@ -471,6 +472,8 @@ export async function GET(req: NextRequest) {
 
     const sixMonthProjection = tenant.isPortalVisible
       ? buildSixMonthRollingCycles(tenant.startDate, {
+          clientGroup: tenant.clientGroup,
+          rolloutWeekSlot: tenant.rolloutWeekSlot,
           slotCode: tenant.slotCode,
           planTier: tenant.planTier,
           sundayExceptionAllowed: tenant.sundayExceptionAllowed,
@@ -478,6 +481,12 @@ export async function GET(req: NextRequest) {
           months: 6,
         })
       : [];
+    const ownPrepWindow = getContentPrepCycleWindow(tenant.startDate, {
+      sundayExceptionAllowed: tenant.sundayExceptionAllowed,
+      holidayDates: tenant.holidayDates,
+      clientGroup: tenant.clientGroup,
+      rolloutWeekSlot: tenant.rolloutWeekSlot,
+    });
 
     if (!tenant.isPortalVisible) {
       return NextResponse.json({
@@ -577,6 +586,7 @@ export async function GET(req: NextRequest) {
           tenant.endDate,
           tenant.timelineLabel
         ),
+        prepWindow: ownPrepWindow,
         week3HandoverWindow: getWeek3HandoverWindow(tenant.startDate),
         items: cycleItems,
       },

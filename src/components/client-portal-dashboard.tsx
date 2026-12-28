@@ -12,12 +12,15 @@ import { ThemeToggle } from "@/components/theme-toggle";
 import {
   buildCrossMonthCycleDates,
   buildSixMonthRollingCycles,
+  formatGroupSlotLabel,
   formatShortDateLabel,
+  formatShortGroupSlotTag,
   getExceptionStatusMeta,
   getProductionCategoryLabel,
   getWeekdayNameUtc,
   isOperationalDate,
   resolveClientProductionPolicy,
+  resolveClientProductionWeekNumber,
   type ClientPlanTier,
   type ClientProductionPolicy,
   type ProjectedRollingCycle,
@@ -160,6 +163,14 @@ interface OverviewResponse {
     endDate: string | null;
     timelineLabel: string;
     week3HandoverWindow: { startDate: string; endDate: string } | null;
+    prepWindow?: {
+      startDate: string;
+      endDate: string;
+      label: string;
+      productionWeekNumber: 1 | 2 | 3 | 4;
+      productionWeekStartDate: string;
+      productionWeekEndDate: string;
+    } | null;
     items: ContentItem[];
   };
   viewedMonth: {
@@ -211,6 +222,7 @@ const MONTH_NAMES = [
 ];
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const CYCLE_WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
 function pad2(n: number): string {
   return String(n).padStart(2, "0");
@@ -254,9 +266,9 @@ export default function ClientPortalDashboard({
   const hasInitialCycle = Boolean(
     initialClient.startDate && initialClient.endDate
   );
-  const [calendarMode, setCalendarMode] = useState<"cycle" | "month">(
-    hasInitialCycle ? "cycle" : "month"
-  );
+  const [calendarMode, setCalendarMode] = useState<
+    "production_cycle" | "content_cycle" | "month"
+  >(hasInitialCycle ? "production_cycle" : "month");
   const [selectedCycleMonthIdx, setSelectedCycleMonthIdx] = useState(0);
   const [selectedDate, setSelectedDate] = useState<string>(() => {
     if (hasInitialCycle && initialClient.startDate) {
@@ -396,6 +408,8 @@ export default function ClientPortalDashboard({
     return buildSixMonthRollingCycles(
       overview?.contentCycle?.startDate ?? client.startDate,
       {
+        clientGroup: client.clientGroup,
+        rolloutWeekSlot: client.rolloutWeekSlot,
         slotCode: client.slotCode,
         planTier: client.planTier,
         sundayExceptionAllowed: Boolean(client.sundayExceptionAllowed),
@@ -438,13 +452,17 @@ export default function ClientPortalDashboard({
         });
         map.set(m.date, list);
       }
-      const startList = map.get(cyc.startDate) ?? [];
-      startList.push({
-        label: `Cycle M${cyc.cycleNumber} Start`,
-        phase: "PRODUCTION",
-        cycleNumber: cyc.cycleNumber,
-      });
-      map.set(cyc.startDate, startList);
+      for (const pm of cyc.productionMilestones) {
+        // Strictly exclude internal Piece-Work from End Client calendar projections
+        if (pm.isPieceWork) continue;
+        const list = map.get(pm.date) ?? [];
+        list.push({
+          label: pm.label,
+          phase: "PRODUCTION",
+          cycleNumber: cyc.cycleNumber,
+        });
+        map.set(pm.date, list);
+      }
     }
     return map;
   }, [sixMonthCycles]);
@@ -452,7 +470,7 @@ export default function ClientPortalDashboard({
   const itemsByDate = useMemo(() => {
     const map = new Map<string, ContentItem[]>();
     const activeItems =
-      calendarMode === "cycle" && hasExplicitCycle
+      calendarMode !== "month" && hasExplicitCycle
         ? overview?.contentCycle?.items ?? []
         : overview?.viewedMonth.items ?? [];
     for (const item of activeItems) {
@@ -472,7 +490,7 @@ export default function ClientPortalDashboard({
 
   const cycleWeeks = useMemo(() => {
     if (
-      calendarMode !== "cycle" ||
+      calendarMode !== "production_cycle" ||
       !effectiveCycleStart ||
       !effectiveCycleEnd
     ) {
@@ -513,6 +531,33 @@ export default function ClientPortalDashboard({
     }
     return weeks;
   }, [calendarMode, effectiveCycleStart, effectiveCycleEnd, overview, initialClient]);
+
+  const contentCycleDays = useMemo(() => {
+    if (calendarMode !== "content_cycle") return [];
+    const t1Start =
+      activeProjectedCycle?.t1StartDate ??
+      overview?.contentCycle?.prepWindow?.startDate ??
+      null;
+    if (!t1Start) return [];
+    const clientData = overview?.client ?? initialClient;
+    const holidays = clientData.holidayDates ?? [];
+    const allowSun = Boolean(clientData.sundayExceptionAllowed);
+    // T-1 Content Week runs Mon..Sun (6 op days + Sunday boundary)
+    const dates = buildCrossMonthCycleDates(
+      t1Start,
+      activeProjectedCycle?.t1EndDate ?? t1Start
+    );
+    return dates.map((ymd) => ({
+      ymd,
+      shortLabel: formatShortDateLabel(ymd),
+      weekday: getWeekdayNameUtc(ymd),
+      isHoliday: holidays.includes(ymd),
+      isNonOperational: !isOperationalDate(ymd, {
+        sundayExceptionAllowed: allowSun,
+        holidayDates: holidays,
+      }).operational,
+    }));
+  }, [calendarMode, activeProjectedCycle, overview, initialClient]);
 
   const selectedDateItems = useMemo(
     () => itemsByDate.get(selectedDate) ?? [],
@@ -759,18 +804,33 @@ export default function ClientPortalDashboard({
                   Content Rollout
                 </p>
                 <h2 className="mt-0.5 text-lg font-bold tracking-tight text-[#1E2433]">
-                  {calendarMode === "cycle" && hasExplicitCycle
+                  {calendarMode === "production_cycle" && hasExplicitCycle
                     ? `Production & Scheduling Cycle: ${
+                        activeProjectedCycle?.timelineLabel ??
                         overview?.contentCycle?.timelineLabel ??
                         client.cycleRangeLabel ??
                         client.timelineLabel
                       }`
-                    : `${formatMonthTitle(year, month)} Content Timeline`}
+                    : calendarMode === "content_cycle" && hasExplicitCycle
+                      ? `Content Cycle (T-1 Wk): ${
+                          activeProjectedCycle?.t1Label ??
+                          overview?.contentCycle?.prepWindow?.label ??
+                          client.timelineLabel
+                        }`
+                      : `${formatMonthTitle(year, month)} Content Timeline`}
                 </h2>
                 <p className="mt-0.5 text-xs text-[#525B6E]">
-                  {calendarMode === "cycle" && hasExplicitCycle
-                    ? "28-day Production & Scheduling Cycle timeline (Weeks 1–4) spanning scheduled deliverables across calendar month boundaries."
-                    : (
+                  {calendarMode === "production_cycle" && hasExplicitCycle
+                    ? `Allocated Slot: ${
+                        formatGroupSlotLabel(
+                          client.clientGroup,
+                          client.slotCode,
+                          client.planTier
+                        ) ?? `Week ${client.rolloutWeekSlot}`
+                      } · 28-day Production & Scheduling Cycle across 6 months.`
+                    : calendarMode === "content_cycle" && hasExplicitCycle
+                      ? "T-1 Content Prep Week anchored 1 week before your allocated Production Week (Content Prep, Approval, Final Approval, Handover)."
+                      : (
                       <>
                         Click any date for deliverables, or click the{" "}
                         <span className="font-semibold text-[#9A6B00]">
@@ -783,17 +843,28 @@ export default function ClientPortalDashboard({
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
                 {hasExplicitCycle && (
-                  <div className="inline-flex rounded-full border border-slate-200 bg-[#F8F9FC] p-0.5 mr-1">
+                  <div className="inline-flex flex-wrap rounded-full border border-slate-200 bg-[#F8F9FC] p-0.5 mr-1">
                     <button
                       type="button"
-                      onClick={() => setCalendarMode("cycle")}
+                      onClick={() => setCalendarMode("production_cycle")}
                       className={`rounded-full px-3 py-1 text-xs font-semibold transition ${
-                        calendarMode === "cycle"
+                        calendarMode === "production_cycle"
                           ? "bg-[#4C499E] text-white"
                           : "text-[#525B6E] hover:text-[#4C499E]"
                       }`}
                     >
                       Production &amp; Scheduling Cycle
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCalendarMode("content_cycle")}
+                      className={`rounded-full px-3 py-1 text-xs font-semibold transition ${
+                        calendarMode === "content_cycle"
+                          ? "bg-violet-700 text-white"
+                          : "text-[#525B6E] hover:text-violet-700"
+                      }`}
+                    >
+                      Content Cycle
                     </button>
                     <button
                       type="button"
@@ -836,16 +907,22 @@ export default function ClientPortalDashboard({
               </div>
             </div>
 
-            {calendarMode === "cycle" && hasExplicitCycle ? (
+            {calendarMode !== "month" && hasExplicitCycle ? (
               <div className="mt-4 space-y-3">
                 {sixMonthCycles.length > 0 && (
                   <div className="rounded-xl border border-[#4C499E]/20 bg-[#F8F9FC] p-3">
                     <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                       <span className="text-[11px] font-bold uppercase tracking-wider text-[#4C499E]">
-                        6-Month Rolling Schedule ({sixMonthCycles.length} Cycles · Mon–Sun)
+                        6-Month Rolling Schedule ({sixMonthCycles.length} Cycles ·{" "}
+                        {formatShortGroupSlotTag(
+                          client.clientGroup,
+                          client.slotCode,
+                          client.planTier
+                        ) ?? `Week ${client.rolloutWeekSlot}`}
+                        )
                       </span>
                       <span className="text-[11px] text-[#525B6E]">
-                        Includes linked T-1 Content Cycle prep windows
+                        Includes T-1 Content Cycle prep before your Production Week
                       </span>
                     </div>
                     <div className="grid gap-1.5 sm:grid-cols-3 lg:grid-cols-6">
@@ -857,18 +934,24 @@ export default function ClientPortalDashboard({
                             type="button"
                             onClick={() => {
                               setSelectedCycleMonthIdx(idx);
-                              setSelectedDate(cyc.startDate);
+                              setSelectedDate(
+                                calendarMode === "content_cycle"
+                                  ? cyc.t1StartDate
+                                  : cyc.startDate
+                              );
                             }}
                             className={`rounded-lg border px-2 py-1.5 text-left text-[10px] transition ${
                               isActive
-                                ? "border-[#4C499E] bg-[#4C499E] text-white"
+                                ? calendarMode === "content_cycle"
+                                  ? "border-violet-700 bg-violet-700 text-white"
+                                  : "border-[#4C499E] bg-[#4C499E] text-white"
                                 : "border-slate-200 bg-white text-[#1E2433] hover:border-[#4C499E]/50"
                             }`}
                           >
                             <div className="font-bold">Month {cyc.cycleNumber}</div>
                             <div className="truncate">{cyc.timelineLabel}</div>
                             <div className="truncate text-[9px] opacity-80">
-                              T-1: {cyc.t1Label}
+                              T-1 (W{cyc.productionWeekNumber}): {cyc.t1Label}
                             </div>
                           </button>
                         );
@@ -877,134 +960,310 @@ export default function ClientPortalDashboard({
                   </div>
                 )}
 
-                {activeProjectedCycle && (
-                  <div className="rounded-xl border border-violet-200 bg-violet-50/60 px-3.5 py-2.5 text-xs text-violet-900">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span>
-                        <strong>Linked T-1 Content Cycle (Month {activeProjectedCycle.cycleNumber}):</strong>{" "}
-                        {activeProjectedCycle.t1Label}
-                      </span>
-                      <span className="text-[11px] font-semibold">
-                        {activeProjectedCycle.contentMilestones
-                          .map((m) => `${m.label}: ${formatShortDateLabel(m.date)}`)
-                          .join(" · ")}
-                      </span>
-                    </div>
-                  </div>
-                )}
-
-                {(activeProjectedCycle?.week3HandoverWindow ??
-                  overview?.contentCycle?.week3HandoverWindow) && (
-                  <div className="rounded-xl border border-[#D8BE18]/50 bg-[#D8BE18]/10 px-3.5 py-2 text-xs text-[#7A6600]">
-                    <strong>Week 3 Milestone:</strong> Monthly Performance
-                    Analytical Report &amp; Upcoming Monthly Content Plan
-                    Handover (
-                    {formatShortDateLabel(
-                      (
-                        activeProjectedCycle?.week3HandoverWindow ??
-                        overview!.contentCycle!.week3HandoverWindow!
-                      ).startDate
-                    )}{" "}
-                    –{" "}
-                    {formatShortDateLabel(
-                      (
-                        activeProjectedCycle?.week3HandoverWindow ??
-                        overview!.contentCycle!.week3HandoverWindow!
-                      ).endDate
-                    )}
-                    )
-                  </div>
-                )}
-
-                {cycleWeeks.map((wk) => (
-                  <div
-                    key={wk.weekNumber}
-                    className={`rounded-xl border p-3 ${
-                      wk.weekNumber === 3
-                        ? "border-[#D8BE18] bg-[#D8BE18]/8"
-                        : "border-slate-200 bg-[#F8F9FC]/60"
-                    }`}
-                  >
-                    <div className="mb-2 flex items-center justify-between gap-2">
-                      <span className="text-xs font-bold uppercase tracking-wider text-[#4C499E]">
-                        Week {wk.weekNumber}
-                        {wk.weekNumber === 3 && (
-                          <span className="ml-2 rounded-full bg-[#FACC15] px-2 py-0.5 text-[10px] font-bold text-[#1E293B]">
-                            Analytics &amp; Plan Handover
+                {calendarMode === "content_cycle" ? (
+                  <>
+                    {activeProjectedCycle && (
+                      <div className="rounded-xl border border-violet-200 bg-violet-50/70 p-3 text-xs text-violet-900">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span>
+                            <strong>
+                              T-1 Content Cycle (Month {activeProjectedCycle.cycleNumber} ·{" "}
+                              {formatShortGroupSlotTag(
+                                client.clientGroup,
+                                client.slotCode,
+                                client.planTier
+                              ) ?? `Week ${activeProjectedCycle.productionWeekNumber}`}
+                              ):
+                            </strong>{" "}
+                            {activeProjectedCycle.t1Label}
                           </span>
-                        )}
-                      </span>
-                      <span className="text-[11px] text-[#64748B]">
-                        {wk.days[0]?.shortLabel} –{" "}
-                        {wk.days[wk.days.length - 1]?.shortLabel}
-                      </span>
+                          <span className="text-[11px] font-semibold">
+                            1 week before Week {activeProjectedCycle.productionWeekNumber}{" "}
+                            Production (
+                            {formatShortDateLabel(
+                              activeProjectedCycle.productionWeekStartDate
+                            )}{" "}
+                            –{" "}
+                            {formatShortDateLabel(
+                              activeProjectedCycle.productionWeekEndDate
+                            )}
+                            )
+                          </span>
+                        </div>
+                        <div className="mt-2 grid gap-1.5 sm:grid-cols-2 lg:grid-cols-4">
+                          {activeProjectedCycle.contentMilestones.map((m) => (
+                            <div
+                              key={m.key}
+                              className="rounded-lg border border-violet-200 bg-white px-2.5 py-1.5 text-[11px]"
+                            >
+                              <div className="font-bold text-violet-900">
+                                {m.label}
+                              </div>
+                              <div className="text-[#525B6E]">
+                                {m.weekday} · {formatShortDateLabel(m.date)}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="hidden grid-cols-7 gap-1.5 px-1 text-center text-[10px] font-bold uppercase tracking-wider text-[#64748B] md:grid">
+                      {CYCLE_WEEKDAYS.map((day) => (
+                        <div key={day} className="py-1">
+                          {day}
+                        </div>
+                      ))}
                     </div>
 
-                    <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 md:grid-cols-7">
-                      {wk.days.map((cell) => {
-                        const dayItems = itemsByDate.get(cell.ymd) ?? [];
-                        const isSelected = selectedDate === cell.ymd;
-                        return (
-                          <button
-                            key={cell.ymd}
-                            type="button"
-                            {...routerOverlay.getCellInteractionProps(cell.ymd, () =>
-                              setSelectedDate(cell.ymd)
-                            )}
-                            className={`min-h-[86px] rounded-xl border p-2 text-left transition flex flex-col justify-between ${
-                              isSelected
-                                ? "border-[#4C499E] bg-[#EEF2FF] shadow-xs"
-                                : cell.isNonOperational
-                                  ? "border-dashed border-slate-300 bg-slate-100/80 text-slate-500"
-                                  : "border-slate-200 bg-white hover:border-[#4C499E]/40 hover:bg-[#F8F9FC]"
-                            }`}
-                          >
-                            <div className="flex items-center justify-between gap-1">
-                              <div>
-                                <span className="block text-[10px] font-semibold uppercase text-[#64748B]">
-                                  {cell.weekday}
-                                </span>
-                                <span className="text-xs font-bold text-[#1E2433]">
-                                  {cell.shortLabel}
-                                </span>
+                    <div className="rounded-xl border border-violet-200 bg-violet-50/40 p-3">
+                      <div className="mb-2 flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold uppercase tracking-wider text-violet-900">
+                          Content Prep Week (T-1)
+                        </span>
+                        <span className="text-[11px] font-semibold text-violet-700">
+                          {activeProjectedCycle?.t1Label}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 md:grid-cols-7">
+                        {contentCycleDays.map((cell) => {
+                          const dayItems = itemsByDate.get(cell.ymd) ?? [];
+                          const projectedDay = (
+                            projectedMarkersByDate.get(cell.ymd) ?? []
+                          ).filter((pm) => pm.phase === "CONTENT");
+                          const isSelected = selectedDate === cell.ymd;
+                          return (
+                            <button
+                              key={cell.ymd}
+                              type="button"
+                              {...routerOverlay.getCellInteractionProps(
+                                cell.ymd,
+                                () => setSelectedDate(cell.ymd)
+                              )}
+                              className={`min-h-[86px] rounded-xl border p-2 text-left transition flex flex-col justify-between ${
+                                isSelected
+                                  ? "border-violet-600 bg-violet-100/80 shadow-xs"
+                                  : cell.isNonOperational
+                                    ? "border-dashed border-slate-300 bg-slate-100/80 text-slate-500"
+                                    : "border-violet-200 bg-white hover:border-violet-400"
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-1">
+                                <div>
+                                  <span className="block text-[10px] font-semibold uppercase text-[#64748B]">
+                                    {cell.weekday}
+                                  </span>
+                                  <span className="text-xs font-bold text-[#1E2433]">
+                                    {cell.shortLabel}
+                                  </span>
+                                </div>
+                                {(dayItems.length > 0 || projectedDay.length > 0) && (
+                                  <span className="rounded-full bg-violet-200 px-1.5 py-0.5 text-[10px] font-bold text-violet-900">
+                                    {dayItems.length > 0
+                                      ? dayItems.length
+                                      : projectedDay.length}
+                                  </span>
+                                )}
                               </div>
-                              {dayItems.length > 0 && (
-                                <span className="rounded-full bg-[#F2B705]/20 px-1.5 py-0.5 text-[10px] font-bold text-[#9A6B00]">
-                                  {dayItems.length}
+                              <div className="mt-1 space-y-1">
+                                {dayItems.slice(0, 2).map((item) => (
+                                  <div
+                                    key={item.id}
+                                    className="truncate rounded-md bg-violet-50 px-1.5 py-0.5 text-[10px] font-medium text-violet-800"
+                                  >
+                                    {item.title}
+                                  </div>
+                                ))}
+                                {dayItems.length === 0 &&
+                                  projectedDay.slice(0, 2).map((pm, idx) => (
+                                    <div
+                                      key={`${pm.label}-${idx}`}
+                                      className="truncate rounded-md bg-violet-50 px-1.5 py-0.5 text-[10px] font-medium text-violet-800"
+                                    >
+                                      {pm.label}
+                                    </div>
+                                  ))}
+                                {dayItems.length > 2 && (
+                                  <div className="text-[10px] font-semibold text-violet-700">
+                                    +{dayItems.length - 2} more
+                                  </div>
+                                )}
+                                {cell.isNonOperational &&
+                                  dayItems.length === 0 &&
+                                  projectedDay.length === 0 && (
+                                    <span className="block text-[9px] font-semibold text-slate-500">
+                                      {cell.isHoliday ? "Holiday" : "Sun Non-Op"}
+                                    </span>
+                                  )}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    {(activeProjectedCycle?.week3HandoverWindow ??
+                      overview?.contentCycle?.week3HandoverWindow) && (
+                      <div className="rounded-xl border border-[#D8BE18]/50 bg-[#D8BE18]/10 px-3.5 py-2 text-xs text-[#7A6600]">
+                        <strong>Week 3 Milestone:</strong> Monthly Performance
+                        Analytical Report &amp; Upcoming Monthly Content Plan
+                        Handover (
+                        {formatShortDateLabel(
+                          (
+                            activeProjectedCycle?.week3HandoverWindow ??
+                            overview!.contentCycle!.week3HandoverWindow!
+                          ).startDate
+                        )}{" "}
+                        –{" "}
+                        {formatShortDateLabel(
+                          (
+                            activeProjectedCycle?.week3HandoverWindow ??
+                            overview!.contentCycle!.week3HandoverWindow!
+                          ).endDate
+                        )}
+                        )
+                      </div>
+                    )}
+
+                    <div className="hidden grid-cols-7 gap-1.5 px-1 text-center text-[10px] font-bold uppercase tracking-wider text-[#64748B] md:grid">
+                      {CYCLE_WEEKDAYS.map((day) => (
+                        <div key={day} className="py-1">
+                          {day}
+                        </div>
+                      ))}
+                    </div>
+
+                    {cycleWeeks.map((wk) => {
+                      const clientWeekNum = resolveClientProductionWeekNumber({
+                        clientGroup: client.clientGroup,
+                        rolloutWeekSlot: client.rolloutWeekSlot,
+                      });
+                      const isYourProductionWeek = wk.weekNumber === clientWeekNum;
+                      return (
+                        <div
+                          key={wk.weekNumber}
+                          className={`rounded-xl border p-3 ${
+                            isYourProductionWeek
+                              ? "border-[#4C499E] bg-[#EEF2FF]/60 ring-1 ring-[#4C499E]/20"
+                              : wk.weekNumber === 3
+                                ? "border-[#D8BE18] bg-[#D8BE18]/8"
+                                : "border-slate-200 bg-[#F8F9FC]/60"
+                          }`}
+                        >
+                          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-xs font-bold uppercase tracking-wider text-[#4C499E]">
+                              Week {wk.weekNumber}
+                              {isYourProductionWeek && (
+                                <span className="ml-2 rounded-full bg-[#4C499E] px-2 py-0.5 text-[10px] font-bold text-white">
+                                  Your Production Week (
+                                  {formatShortGroupSlotTag(
+                                    client.clientGroup,
+                                    client.slotCode,
+                                    client.planTier
+                                  ) ?? `Week ${wk.weekNumber}`}
+                                  )
                                 </span>
                               )}
-                            </div>
+                              {wk.weekNumber === 3 && (
+                                <span className="ml-2 rounded-full bg-[#FACC15] px-2 py-0.5 text-[10px] font-bold text-[#1E293B]">
+                                  Analytics &amp; Plan Handover
+                                </span>
+                              )}
+                            </span>
+                            <span className="text-[11px] text-[#64748B]">
+                              {wk.days[0]?.shortLabel} –{" "}
+                              {wk.days[wk.days.length - 1]?.shortLabel}
+                            </span>
+                          </div>
 
-                            <div className="mt-1 space-y-1">
-                              {dayItems.slice(0, 2).map((item) => (
-                                <div
-                                  key={item.id}
-                                  className={`truncate rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+                          <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 md:grid-cols-7">
+                            {wk.days.map((cell) => {
+                              const dayItems = itemsByDate.get(cell.ymd) ?? [];
+                              const projectedDay = (
+                                projectedMarkersByDate.get(cell.ymd) ?? []
+                              ).filter((pm) => pm.phase === "PRODUCTION");
+                              const isSelected = selectedDate === cell.ymd;
+                              return (
+                                <button
+                                  key={cell.ymd}
+                                  type="button"
+                                  {...routerOverlay.getCellInteractionProps(
+                                    cell.ymd,
+                                    () => setSelectedDate(cell.ymd)
+                                  )}
+                                  className={`min-h-[86px] rounded-xl border p-2 text-left transition flex flex-col justify-between ${
                                     isSelected
-                                      ? "bg-white/90 text-[#4C499E]"
-                                      : "bg-[#F8F9FC] text-[#525B6E]"
+                                      ? "border-[#4C499E] bg-[#EEF2FF] shadow-xs"
+                                      : cell.isNonOperational
+                                        ? "border-dashed border-slate-300 bg-slate-100/80 text-slate-500"
+                                        : "border-slate-200 bg-white hover:border-[#4C499E]/40 hover:bg-[#F8F9FC]"
                                   }`}
                                 >
-                                  {item.title}
-                                </div>
-                              ))}
-                              {dayItems.length > 2 && (
-                                <div className="text-[10px] font-semibold text-[#4C499E]">
-                                  +{dayItems.length - 2} more
-                                </div>
-                              )}
-                              {cell.isNonOperational && dayItems.length === 0 && (
-                                <span className="block text-[9px] font-semibold text-slate-500">
-                                  {cell.isHoliday ? "Holiday" : "Sun Non-Op"}
-                                </span>
-                              )}
-                            </div>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                ))}
+                                  <div className="flex items-center justify-between gap-1">
+                                    <div>
+                                      <span className="block text-[10px] font-semibold uppercase text-[#64748B]">
+                                        {cell.weekday}
+                                      </span>
+                                      <span className="text-xs font-bold text-[#1E2433]">
+                                        {cell.shortLabel}
+                                      </span>
+                                    </div>
+                                    {(dayItems.length > 0 ||
+                                      projectedDay.length > 0) && (
+                                      <span className="rounded-full bg-[#F2B705]/20 px-1.5 py-0.5 text-[10px] font-bold text-[#9A6B00]">
+                                        {dayItems.length > 0
+                                          ? dayItems.length
+                                          : projectedDay.length}
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  <div className="mt-1 space-y-1">
+                                    {dayItems.slice(0, 2).map((item) => (
+                                      <div
+                                        key={item.id}
+                                        className={`truncate rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+                                          isSelected
+                                            ? "bg-white/90 text-[#4C499E]"
+                                            : "bg-[#F8F9FC] text-[#525B6E]"
+                                        }`}
+                                      >
+                                        {item.title}
+                                      </div>
+                                    ))}
+                                    {dayItems.length === 0 &&
+                                      projectedDay.slice(0, 2).map((pm, idx) => (
+                                        <div
+                                          key={`${pm.label}-${idx}`}
+                                          className="truncate rounded-md bg-[#EEF2FF] px-1.5 py-0.5 text-[10px] font-medium text-[#4C499E]"
+                                        >
+                                          {pm.label}
+                                        </div>
+                                      ))}
+                                    {dayItems.length > 2 && (
+                                      <div className="text-[10px] font-semibold text-[#4C499E]">
+                                        +{dayItems.length - 2} more
+                                      </div>
+                                    )}
+                                    {cell.isNonOperational &&
+                                      dayItems.length === 0 &&
+                                      projectedDay.length === 0 && (
+                                        <span className="block text-[9px] font-semibold text-slate-500">
+                                          {cell.isHoliday ? "Holiday" : "Sun Non-Op"}
+                                        </span>
+                                      )}
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </>
+                )}
               </div>
             ) : (
               <>

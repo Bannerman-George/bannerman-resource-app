@@ -1698,12 +1698,16 @@ export function ClientsManager({
                   const prepWindow = getContentPrepCycleWindow(effectiveOnboardingStart, {
                     sundayExceptionAllowed,
                     holidayDates: parseHolidayCsv(holidayDatesInput),
+                    clientGroup,
+                    rolloutWeekSlot,
                   });
                   const w3 = getWeek3HandoverWindow(effectiveOnboardingStart);
                   const slotScheduleLabel =
-                    planTier === "MOMENTUM" && slotCode === "S2"
-                      ? "S2 (Prep Thu · Approval Fri · Handover Sat)"
-                      : "S1 (Prep Tue · Approval Thu · Handover Fri)";
+                    planTier === "GROWTH"
+                      ? "Growth (S1 + S2 dual-slot: Mon/Tue + Wed/Thu · T-1 Writer Prep + 4 Milestones)"
+                      : planTier === "MOMENTUM" && slotCode === "S2"
+                        ? "S2 (Prep Thu · Approval Fri · Handover Sat)"
+                        : "S1 (Prep Tue · Approval Thu · Handover Fri)";
                   return (
                     <>
                       {prepWindow && (
@@ -2213,6 +2217,8 @@ export function ClientsManager({
                           const prep = getContentPrepCycleWindow(c.startDate, {
                             sundayExceptionAllowed: c.sundayExceptionAllowed,
                             holidayDates: c.holidayDates,
+                            clientGroup: c.clientGroup,
+                            rolloutWeekSlot: c.rolloutWeekSlot,
                           });
                           const prepLabel =
                             c.contentCycleStartDate && c.contentCycleEndDate

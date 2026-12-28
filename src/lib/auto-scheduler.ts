@@ -12,19 +12,15 @@ import {
   buildContentCycleTasks,
   buildStarterTasksForStages,
   DEFAULT_CONTENT_PREP_SUBACTIVITIES,
-  EMPLOYEE_ROLE_SCOPE_OPTIONS,
   getCalendarDisplayDateForTask,
-  getContentCycleEndDate,
   getContentPrepCycleWindow,
   getDependsOnStageKey,
   getNextMondayYmd,
   getRequiredRoleForTask,
-  isOperationalDate,
   normalizeEmployeeRoleScopes,
   parseYmdUtcMs,
   proposeNextValidOperationalDate,
   resolveClientProductionPolicy,
-  resolveStaggeredLifecycleDates,
   STANDARD_WORKFLOW_STAGES,
   type EmployeeRoleScope,
   type TaskAuditEntry,
@@ -479,6 +475,8 @@ export async function syncDownstreamHandoffs(params: {
     const prepWindow = getContentPrepCycleWindow(prodStartYmd, {
       sundayExceptionAllowed: Boolean(client.sundayExceptionAllowed),
       holidayDates: Array.isArray(client.holidayDates) ? client.holidayDates : [],
+      clientGroup: client.clientGroup,
+      rolloutWeekSlot: client.rolloutWeekSlot,
     });
     if (!prepWindow) continue;
 
@@ -503,6 +501,8 @@ export async function syncDownstreamHandoffs(params: {
       productionStartDate: prodStartYmd,
       assignedUserId: null,
       createdBy: 0,
+      clientGroup: client.clientGroup,
+      rolloutWeekSlot: client.rolloutWeekSlot,
       slotCode: client.slotCode,
       planTier: client.planTier,
       sundayExceptionAllowed: Boolean(client.sundayExceptionAllowed),
@@ -609,60 +609,6 @@ export async function runMultiClientAutoScheduler(params: {
   let generatedTaskCount = 0;
 
   if (params.mode === "APPLY" && action === "GENERATE_CYCLES_AND_ASSIGN") {
-    const initialCtx = await loadSchedulerContext();
-    const roleDailyCapMap = new Map<EmployeeRoleScope, number>();
-    let videographerCount = 0;
-    for (const opt of EMPLOYEE_ROLE_SCOPE_OPTIONS) {
-      const holders = initialCtx.candidates.filter((u) =>
-        u.roleScopes.includes(opt.code)
-      );
-      if (opt.code === "VIDEOGRAPHER") {
-        videographerCount = holders.length;
-      }
-      const sumDailyCap = holders.reduce(
-        (acc, u) => acc + Math.max(4, Math.ceil(u.weeklyCapacityHours / 5)),
-        0
-      );
-      roleDailyCapMap.set(opt.code, holders.length > 0 ? sumDailyCap : 8);
-    }
-
-    const roleDayHoursMap = new Map<string, number>();
-    const dayShootCountMap = new Map<string, number>();
-    for (const existingTask of initialCtx.allTasks) {
-      if (existingTask.exceptionStatus === "CANCELLED") continue;
-      const rRole = getRequiredRoleForTask(existingTask);
-      const opDay = getCalendarDisplayDateForTask(
-        {
-          cycleType: existingTask.cycleType,
-          requiredRole: rRole,
-          stageKey: existingTask.stageKey,
-          operationalTrack: existingTask.operationalTrack,
-          contentType: existingTask.contentType,
-          cadenceSlot: existingTask.cadenceSlot,
-          approvalType: existingTask.approvalType,
-          approverRole: existingTask.approverRole,
-          title: existingTask.title,
-          productionCategory: existingTask.productionCategory,
-          isPieceWork: existingTask.isPieceWork,
-          productionDeadline: normalizeYmd(existingTask.productionDeadline),
-          executionDate: normalizeYmd(existingTask.executionDate),
-          approvalDueDate: normalizeYmd(existingTask.approvalDueDate),
-          publishDate: normalizeYmd(existingTask.publishDate),
-          scheduleDate: normalizeYmd(existingTask.scheduleDate),
-        },
-        "INTERNAL"
-      );
-      if (!opDay) continue;
-      const hrs = Math.max(0, existingTask.estimatedHours ?? 4);
-      roleDayHoursMap.set(
-        `${rRole}:${opDay}`,
-        (roleDayHoursMap.get(`${rRole}:${opDay}`) ?? 0) + hrs
-      );
-      if (isPhysicalShootTask(existingTask)) {
-        dayShootCountMap.set(opDay, (dayShootCountMap.get(opDay) ?? 0) + 1);
-      }
-    }
-
     const targetClients = await db
       .select()
       .from(clients)
@@ -711,18 +657,19 @@ export async function runMultiClientAutoScheduler(params: {
         c.startDate
           ? String(c.startDate).slice(0, 10)
           : getNextMondayYmd(new Date().toISOString().slice(0, 10));
-      const cycleEnd = c.endDate
-        ? String(c.endDate).slice(0, 10)
-        : getContentCycleEndDate(cycleStart);
       const opOpts = {
         sundayExceptionAllowed: Boolean(c.sundayExceptionAllowed),
         holidayDates: Array.isArray(c.holidayDates) ? c.holidayDates : [],
       };
 
+      // Schedule tasks strictly inside this client's allocated Group (Week 1–4) and Slot (S1/S2/GROWTH)
+      // per the Excel weekly matrix without stacking or drifting into other clients' weeks.
       const starterPayloads = buildStarterTasksForStages({
         clientId: c.id,
         clientName: c.name,
         planTier: c.planTier,
+        clientGroup: c.clientGroup,
+        rolloutWeekSlot: c.rolloutWeekSlot,
         slotCode: c.slotCode,
         stages: effectiveStages,
         baseStartDate: cycleStart,
@@ -733,130 +680,8 @@ export async function runMultiClientAutoScheduler(params: {
         holidayDates: opOpts.holidayDates,
       });
 
-      // Stagger any generated Production & Scheduling task whose operational day exceeds per-role daily capacity.
-      // Content Cycle (T-1 week) milestones stay pinned inside T-1 Mon–Sat ahead of Production Week 1.
-      const staggeredPayloads = starterPayloads.map((item) => {
-        if (item.cycleType === "CONTENT_CYCLE") {
-          const contentDay = getCalendarDisplayDateForTask(item, "INTERNAL");
-          const hrs = Math.max(0, item.estimatedHours ?? 2);
-          roleDayHoursMap.set(
-            `${item.requiredRole}:${contentDay}`,
-            (roleDayHoursMap.get(`${item.requiredRole}:${contentDay}`) ?? 0) + hrs
-          );
-          return item;
-        }
-        const hrs = Math.max(0, item.estimatedHours ?? 4);
-        const dailyCap = roleDailyCapMap.get(item.requiredRole) ?? 8;
-        const shootTask = isPhysicalShootTask(item);
-        const isPublishSlot =
-          item.requiredRole === "SOCIAL_MEDIA_MANAGER" ||
-          item.stageKey === "SCHEDULING" ||
-          item.cadenceSlot === "WEEK4_SAT_CLOSEOUT";
-        const baseAnchor = isPublishSlot
-          ? item.publishDate
-          : item.stageKey === "CONTENT_CONFIRMATION"
-            ? item.approvalDueDate
-            : item.executionDate;
-
-        let chosenShiftDays = 0;
-        const endWindowMs = parseYmdUtcMs(addDaysYmd(cycleEnd, 6));
-        const anchorMs = parseYmdUtcMs(baseAnchor);
-        const rawSpanDays =
-          endWindowMs !== null && anchorMs !== null
-            ? Math.round((endWindowMs - anchorMs) / 86_400_000)
-            : 14;
-        const maxSearchDays = Math.max(7, Math.min(26, rawSpanDays));
-
-        for (let shift = 0; shift <= maxSearchDays; shift++) {
-          const candidateYmd = addDaysYmd(baseAnchor, shift);
-          if (!isOperationalDate(candidateYmd, opOpts).operational) continue;
-          const usedHrs =
-            roleDayHoursMap.get(`${item.requiredRole}:${candidateYmd}`) ?? 0;
-          const shootsOnDay = dayShootCountMap.get(candidateYmd) ?? 0;
-          const shootConflict =
-            shootTask &&
-            shootsOnDay >= Math.max(1, videographerCount) &&
-            usedHrs > 0;
-          const capacityOk =
-            (usedHrs === 0 || usedHrs + hrs <= dailyCap) && !shootConflict;
-          if (capacityOk) {
-            chosenShiftDays = shift;
-            break;
-          }
-        }
-
-        const resolvedDates =
-          chosenShiftDays > 0
-            ? resolveStaggeredLifecycleDates({
-                productionDeadline: addDaysYmd(
-                  item.productionDeadline,
-                  chosenShiftDays
-                ),
-                executionDate: addDaysYmd(item.executionDate, chosenShiftDays),
-                approvalDueDate: addDaysYmd(
-                  item.approvalDueDate,
-                  chosenShiftDays
-                ),
-                publishDate: addDaysYmd(item.publishDate, chosenShiftDays),
-                sundayExceptionAllowed: opOpts.sundayExceptionAllowed,
-                holidayDates: opOpts.holidayDates,
-              })
-            : {
-                productionDeadline: item.productionDeadline,
-                executionDate: item.executionDate,
-                approvalDueDate: item.approvalDueDate,
-                publishDate: item.publishDate,
-              };
-
-        const finalDisplayDate = getCalendarDisplayDateForTask(
-          {
-            ...item,
-            productionDeadline: resolvedDates.productionDeadline,
-            executionDate: resolvedDates.executionDate,
-            approvalDueDate: resolvedDates.approvalDueDate,
-            publishDate: resolvedDates.publishDate,
-          },
-          "INTERNAL"
-        );
-
-        roleDayHoursMap.set(
-          `${item.requiredRole}:${finalDisplayDate}`,
-          (roleDayHoursMap.get(`${item.requiredRole}:${finalDisplayDate}`) ?? 0) +
-            hrs
-        );
-        if (shootTask) {
-          dayShootCountMap.set(
-            finalDisplayDate,
-            (dayShootCountMap.get(finalDisplayDate) ?? 0) + 1
-          );
-        }
-
-        const nextLog =
-          chosenShiftDays > 0
-            ? [
-                ...item.activityLog,
-                {
-                  at: new Date().toISOString(),
-                  actorUsername: params.actorUsername,
-                  actorRole: params.actorRole,
-                  action: "CYCLE_STAGGERED_CAPACITY",
-                  newDates: resolvedDates,
-                  reason: `Staggered by ${chosenShiftDays} day(s) to respect ${item.requiredRole} daily capacity (${dailyCap}h/day) on operational Mon–Sat dates.`,
-                  delayAttribution: "NONE" as const,
-                },
-              ]
-            : item.activityLog;
-
-        return {
-          ...item,
-          ...resolvedDates,
-          scheduleDate: finalDisplayDate || item.scheduleDate,
-          activityLog: nextLog,
-        };
-      });
-
-      if (staggeredPayloads.length > 0) {
-        const cleanToInsert = staggeredPayloads.map((item) => {
+      if (starterPayloads.length > 0) {
+        const cleanToInsert = starterPayloads.map((item) => {
           const { dependsOnStageKey: _dep, ...dbRow } = item;
           void _dep;
           return dbRow;

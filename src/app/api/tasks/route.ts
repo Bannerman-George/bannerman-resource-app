@@ -100,6 +100,7 @@ export async function GET(request: NextRequest) {
         clientStartDate: clients.startDate,
         clientEndDate: clients.endDate,
         clientGroup: clients.clientGroup,
+        clientSlotCode: clients.slotCode,
         clientProductionPolicy: clients.productionPolicy,
         clientSundayExceptionAllowed: clients.sundayExceptionAllowed,
         clientHolidayDates: clients.holidayDates,

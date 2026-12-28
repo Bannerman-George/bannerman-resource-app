@@ -88,6 +88,8 @@ interface ClientSummaryOption {
   startDate?: string | null;
   endDate?: string | null;
   clientGroup?: string | null;
+  rolloutWeekSlot?: number | null;
+  slotCode?: string | null;
   operationalFocus?: string | null;
   cycleStatus?: string | null;
 }
@@ -1023,7 +1025,10 @@ export function OperationsPanel({
                     </p>
                     {(() => {
                       const prep = c.startDate
-                        ? getContentPrepCycleWindow(c.startDate)
+                        ? getContentPrepCycleWindow(c.startDate, {
+                            clientGroup: c.clientGroup,
+                            rolloutWeekSlot: c.rolloutWeekSlot,
+                          })
                         : null;
                       return prep ? (
                         <p className="mt-0.5 text-[11px] text-[#4C499E]">

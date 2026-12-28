@@ -422,11 +422,15 @@ export async function POST(request: NextRequest) {
           getContentPrepCycleWindow(startDate, {
             sundayExceptionAllowed,
             holidayDates,
+            clientGroup,
+            rolloutWeekSlot: rawSlot,
           })?.startDate ?? null,
         contentCycleEndDate:
           getContentPrepCycleWindow(startDate, {
             sundayExceptionAllowed,
             holidayDates,
+            clientGroup,
+            rolloutWeekSlot: rawSlot,
           })?.endDate ?? null,
         notes,
         isPortalVisible: body.isPortalVisible !== false,
@@ -509,6 +513,8 @@ export async function POST(request: NextRequest) {
             clientId: created.id,
             clientName: created.name,
             planTier,
+            clientGroup,
+            rolloutWeekSlot: rawSlot,
             slotCode,
             stages: stagesToInsert,
             baseStartDate: baseDate,

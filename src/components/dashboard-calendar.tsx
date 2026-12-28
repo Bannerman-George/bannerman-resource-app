@@ -9,7 +9,9 @@ import {
   buildSixMonthRollingCycles,
   EMPLOYEE_ROLE_SCOPE_OPTIONS,
   formatContentCycleRange,
+  formatGroupSlotLabel,
   formatShortDateLabel,
+  formatShortGroupSlotTag,
   getCalendarDisplayDateForTask,
   getContentPrepCycleWindow,
   getCycleTypeMeta,
@@ -22,6 +24,7 @@ import {
   getWeek3HandoverWindow,
   getWeekdayNameUtc,
   isOperationalDate,
+  resolveClientProductionWeekNumber,
   type EmployeeRoleScope,
 } from "@/lib/content-rollout";
 import {
@@ -38,6 +41,7 @@ export interface DashboardCalendarClient {
   contentCycleStartDate?: string | null;
   contentCycleEndDate?: string | null;
   clientGroup?: string | null;
+  rolloutWeekSlot?: number | null;
   planTier?: string | null;
   slotCode?: string | null;
   sundayExceptionAllowed?: boolean;
@@ -49,6 +53,9 @@ export interface DashboardCalendarTask {
   id: number;
   clientId: number;
   clientName: string;
+  clientPlanTier?: string | null;
+  clientGroup?: string | null;
+  clientSlotCode?: string | null;
   assignedUsername: string | null;
   title: string;
   description?: string | null;
@@ -88,6 +95,7 @@ interface DashboardCalendarProps {
 }
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const CYCLE_WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
 function toDateKey(year: number, monthIndex: number, day: number): string {
   const m = String(monthIndex + 1).padStart(2, "0");
@@ -176,29 +184,58 @@ export function DashboardCalendar({
     () => clients.filter((c) => Boolean(c.startDate && c.endDate)),
     [clients]
   );
-  const [viewMode, setViewMode] = useState<"month" | "cycle">("month");
-  const [selectedCycleClientId, setSelectedCycleClientId] = useState<number>(
-    cycleClients[0]?.id ?? 0
+  const clientMetaMap = useMemo(() => {
+    const map = new Map<number, DashboardCalendarClient>();
+    for (const c of clients) {
+      map.set(c.id, c);
+    }
+    return map;
+  }, [clients]);
+  const getTaskGroupSlotTag = useCallback(
+    (task: DashboardCalendarTask): string | null => {
+      const cMeta = clientMetaMap.get(task.clientId);
+      return formatShortGroupSlotTag(
+        task.clientGroup ?? cMeta?.clientGroup,
+        task.clientSlotCode ?? cMeta?.slotCode,
+        task.clientPlanTier ?? cMeta?.planTier
+      );
+    },
+    [clientMetaMap]
   );
+
+  const [viewMode, setViewMode] = useState<
+    "month" | "production_cycle" | "content_cycle"
+  >("month");
+  const [selectedCycleClientId, setSelectedCycleClientId] = useState<
+    number | "ALL"
+  >(cycleClients.length > 1 ? "ALL" : cycleClients[0]?.id ?? 0);
   const [projectedCycleIndex, setProjectedCycleIndex] = useState<number>(0);
-  const effectiveCycleClient = useMemo(
-    () =>
+
+  const effectiveCycleClient = useMemo(() => {
+    if (selectedCycleClientId === "ALL") return null;
+    return (
       cycleClients.find((c) => c.id === selectedCycleClientId) ??
-      cycleClients[0] ??
-      null,
-    [cycleClients, selectedCycleClientId]
+      (cycleClients.length === 1 ? cycleClients[0] : null)
+    );
+  }, [cycleClients, selectedCycleClientId]);
+
+  const anchorCycleClient = useMemo(
+    () => effectiveCycleClient ?? cycleClients[0] ?? null,
+    [effectiveCycleClient, cycleClients]
   );
 
   const sixMonthCycles = useMemo(() => {
-    if (!effectiveCycleClient?.startDate) return [];
-    return buildSixMonthRollingCycles(effectiveCycleClient.startDate, {
-      slotCode: effectiveCycleClient.slotCode,
-      planTier: effectiveCycleClient.planTier,
-      sundayExceptionAllowed: Boolean(effectiveCycleClient.sundayExceptionAllowed),
-      holidayDates: effectiveCycleClient.holidayDates ?? [],
+    if (!anchorCycleClient?.startDate) return [];
+    return buildSixMonthRollingCycles(anchorCycleClient.startDate, {
+      clientGroup: anchorCycleClient.clientGroup,
+      rolloutWeekSlot: anchorCycleClient.rolloutWeekSlot,
+      slotCode: anchorCycleClient.slotCode,
+      planTier: anchorCycleClient.planTier,
+      sundayExceptionAllowed: Boolean(anchorCycleClient.sundayExceptionAllowed),
+      holidayDates: anchorCycleClient.holidayDates ?? [],
       months: 6,
     });
-  }, [effectiveCycleClient]);
+  }, [anchorCycleClient]);
 
   const activeProjectedCycle =
     sixMonthCycles[projectedCycleIndex] ?? sixMonthCycles[0] ?? null;
@@ -416,10 +453,20 @@ export function DashboardCalendar({
 
   const tasksByDate = useMemo(() => {
     const map = new Map<string, DashboardCalendarTask[]>();
-    const filteredForCycle =
-      viewMode === "cycle" && effectiveCycleClient
-        ? liveTasks.filter((t) => t.clientId === effectiveCycleClient.id)
-        : liveTasks;
+    const filteredForCycle = liveTasks.filter((t) => {
+      if (viewMode === "production_cycle") {
+        if (t.cycleType === "CONTENT_CYCLE") return false;
+        if (effectiveCycleClient && t.clientId !== effectiveCycleClient.id) {
+          return false;
+        }
+      } else if (viewMode === "content_cycle") {
+        if (t.cycleType !== "CONTENT_CYCLE") return false;
+        if (effectiveCycleClient && t.clientId !== effectiveCycleClient.id) {
+          return false;
+        }
+      }
+      return true;
+    });
     for (const task of filteredForCycle) {
       const key = getCalendarDisplayDateForTask(task, "INTERNAL").slice(0, 10);
       if (!key) continue;
@@ -430,41 +477,139 @@ export function DashboardCalendar({
     return map;
   }, [liveTasks, viewMode, effectiveCycleClient]);
 
+  const clientCycleCards = useMemo(() => {
+    const sourceClients = effectiveCycleClient
+      ? [effectiveCycleClient]
+      : cycleClients;
+    return sourceClients
+      .map((c) => {
+        const cycles = buildSixMonthRollingCycles(c.startDate, {
+          clientGroup: c.clientGroup,
+          rolloutWeekSlot: c.rolloutWeekSlot,
+          slotCode: c.slotCode,
+          planTier: c.planTier,
+          sundayExceptionAllowed: Boolean(c.sundayExceptionAllowed),
+          holidayDates: c.holidayDates ?? [],
+          months: 6,
+        });
+        const cyc = cycles[projectedCycleIndex] ?? cycles[0] ?? null;
+        if (!cyc) return null;
+        return {
+          client: c,
+          groupSlotTag: formatShortGroupSlotTag(
+            c.clientGroup,
+            c.slotCode,
+            c.planTier
+          ),
+          groupSlotLabel: formatGroupSlotLabel(
+            c.clientGroup,
+            c.slotCode,
+            c.planTier
+          ),
+          cycle: cyc,
+        };
+      })
+      .filter(
+        (
+          entry
+        ): entry is NonNullable<typeof entry> => entry !== null
+      );
+  }, [effectiveCycleClient, cycleClients, projectedCycleIndex]);
+
+  const projectedMarkersByDate = useMemo(() => {
+    const map = new Map<
+      string,
+      Array<{
+        label: string;
+        phase: "CONTENT" | "PRODUCTION";
+        cycleNumber: number;
+        clientName: string;
+        groupSlotTag: string | null;
+        isPieceWork?: boolean;
+      }>
+    >();
+    const sourceClients =
+      viewMode !== "month" && effectiveCycleClient
+        ? [effectiveCycleClient]
+        : cycleClients;
+    for (const c of sourceClients) {
+      const tag = formatShortGroupSlotTag(c.clientGroup, c.slotCode, c.planTier);
+      const cycles = buildSixMonthRollingCycles(c.startDate, {
+        clientGroup: c.clientGroup,
+        rolloutWeekSlot: c.rolloutWeekSlot,
+        slotCode: c.slotCode,
+        planTier: c.planTier,
+        sundayExceptionAllowed: Boolean(c.sundayExceptionAllowed),
+        holidayDates: c.holidayDates ?? [],
+        months: 6,
+      });
+      for (const cyc of cycles) {
+        for (const m of cyc.contentMilestones) {
+          const list = map.get(m.date) ?? [];
+          list.push({
+            label: m.label,
+            phase: "CONTENT",
+            cycleNumber: cyc.cycleNumber,
+            clientName: c.name,
+            groupSlotTag: tag,
+          });
+          map.set(m.date, list);
+        }
+        for (const pm of cyc.productionMilestones) {
+          const list = map.get(pm.date) ?? [];
+          list.push({
+            label: pm.label,
+            phase: "PRODUCTION",
+            cycleNumber: cyc.cycleNumber,
+            clientName: c.name,
+            groupSlotTag: tag,
+            isPieceWork: pm.isPieceWork,
+          });
+          map.set(pm.date, list);
+        }
+      }
+    }
+    return map;
+  }, [viewMode, effectiveCycleClient, cycleClients]);
+
   const cycleWeeks = useMemo(() => {
-    if (viewMode !== "cycle" || !effectiveCycleClient) {
+    if (viewMode !== "production_cycle" || !anchorCycleClient) {
       return [];
     }
     const targetStart =
-      activeProjectedCycle?.startDate ?? effectiveCycleClient.startDate;
+      activeProjectedCycle?.startDate ?? anchorCycleClient.startDate;
     const targetEnd =
-      activeProjectedCycle?.endDate ?? effectiveCycleClient.endDate;
+      activeProjectedCycle?.endDate ?? anchorCycleClient.endDate;
     if (!targetStart || !targetEnd) {
       return [];
     }
     const allDates = buildCrossMonthCycleDates(targetStart, targetEnd);
+    const holidays = anchorCycleClient.holidayDates ?? [];
+    const allowSun = Boolean(anchorCycleClient.sundayExceptionAllowed);
     const weeks: Array<{
-        weekNumber: number;
-        days: Array<{
-          dateKey: string;
-          shortLabel: string;
-          weekday: string;
-          isFriday: boolean;
-          isNonOperational: boolean;
-          isHoliday: boolean;
-          dayTasks: DashboardCalendarTask[];
-        }>;
-      }> = [];
+      weekNumber: number;
+      groupCode: string;
+      days: Array<{
+        dateKey: string;
+        shortLabel: string;
+        weekday: string;
+        isFriday: boolean;
+        isNonOperational: boolean;
+        isHoliday: boolean;
+        dayTasks: DashboardCalendarTask[];
+      }>;
+    }> = [];
+    const groupNames = ["Group A", "Group B", "Group C", "Group D"];
     for (let i = 0; i < allDates.length; i += 7) {
       const chunk = allDates.slice(i, i + 7);
+      const weekNum = Math.floor(i / 7) + 1;
       weeks.push({
-        weekNumber: Math.floor(i / 7) + 1,
+        weekNumber: weekNum,
+        groupCode: groupNames[weekNum - 1] ?? `Week ${weekNum}`,
         days: chunk.map((dateKey) => {
-          const holidays = effectiveCycleClient.holidayDates ?? [];
           const isHoliday = holidays.includes(dateKey);
           const opCheck = isOperationalDate(dateKey, {
-            sundayExceptionAllowed: Boolean(
-              effectiveCycleClient.sundayExceptionAllowed
-            ),
+            sundayExceptionAllowed: allowSun,
             holidayDates: holidays,
           });
           return {
@@ -480,97 +625,103 @@ export function DashboardCalendar({
       });
     }
     return weeks;
-  }, [viewMode, effectiveCycleClient, activeProjectedCycle, tasksByDate]);
+  }, [viewMode, anchorCycleClient, activeProjectedCycle, tasksByDate]);
 
-  const prepCycleBand = useMemo(() => {
-    if (viewMode !== "cycle" || !effectiveCycleClient) {
-      return null;
+  const contentCycleWeeks = useMemo(() => {
+    if (viewMode !== "content_cycle" || !anchorCycleClient) {
+      return [];
     }
     const targetStart =
-      activeProjectedCycle?.startDate ?? effectiveCycleClient.startDate;
-    if (!targetStart) return null;
-    const prep = getContentPrepCycleWindow(targetStart, {
-      sundayExceptionAllowed: Boolean(effectiveCycleClient.sundayExceptionAllowed),
-      holidayDates: effectiveCycleClient.holidayDates ?? [],
-    });
-    if (!prep) return null;
-    const rawDays = buildCrossMonthCycleDates(
-      prep.startDate,
-      addDaysYmd(targetStart, -1)
-    );
-    const holidays = effectiveCycleClient.holidayDates ?? [];
-    return {
-      ...prep,
-      milestones: activeProjectedCycle?.contentMilestones ?? [],
-      days: rawDays.map((dateKey) => {
-        const isHoliday = holidays.includes(dateKey);
-        const opCheck = isOperationalDate(dateKey, {
+      activeProjectedCycle?.startDate ?? anchorCycleClient.startDate;
+    if (!targetStart) return [];
+    const windowStart = effectiveCycleClient
+      ? activeProjectedCycle?.t1StartDate ??
+        getContentPrepCycleWindow(targetStart, {
+          clientGroup: effectiveCycleClient.clientGroup,
+          rolloutWeekSlot: effectiveCycleClient.rolloutWeekSlot,
           sundayExceptionAllowed: Boolean(
             effectiveCycleClient.sundayExceptionAllowed
           ),
-          holidayDates: holidays,
-        });
-        return {
-          dateKey,
-          shortLabel: formatShortDateLabel(dateKey),
-          weekday: getWeekdayNameUtc(dateKey),
-          isNonOperational: !opCheck.operational,
-          isHoliday,
-          dayTasks: tasksByDate.get(dateKey) ?? [],
-        };
-      }),
-    };
-  }, [viewMode, effectiveCycleClient, activeProjectedCycle, tasksByDate]);
-
-  const projectedMarkersByDate = useMemo(() => {
-    const map = new Map<
-      string,
-      Array<{ label: string; phase: "CONTENT" | "PRODUCTION"; cycleNumber: number; clientName: string }>
-    >();
-    const sourceClients =
-      viewMode === "cycle" && effectiveCycleClient
-        ? [effectiveCycleClient]
-        : cycleClients;
-    for (const c of sourceClients) {
-      const cycles = buildSixMonthRollingCycles(c.startDate, {
-        slotCode: c.slotCode,
-        planTier: c.planTier,
-        sundayExceptionAllowed: Boolean(c.sundayExceptionAllowed),
-        holidayDates: c.holidayDates ?? [],
-        months: 6,
-      });
-      for (const cyc of cycles) {
-        for (const m of cyc.contentMilestones) {
-          const list = map.get(m.date) ?? [];
-          list.push({
-            label: m.label,
-            phase: "CONTENT",
-            cycleNumber: cyc.cycleNumber,
-            clientName: c.name,
+          holidayDates: effectiveCycleClient.holidayDates ?? [],
+        })?.startDate ??
+        addDaysYmd(targetStart, -7)
+      : addDaysYmd(targetStart, -7);
+    const windowEnd = effectiveCycleClient
+      ? addDaysYmd(windowStart, 6)
+      : addDaysYmd(targetStart, 20);
+    const allDates = buildCrossMonthCycleDates(windowStart, windowEnd);
+    const holidays = anchorCycleClient.holidayDates ?? [];
+    const allowSun = Boolean(anchorCycleClient.sundayExceptionAllowed);
+    const targetProdLabels = [
+      "T-1 Week · Content Prep for Group A (Week 1)",
+      "Week 1 · Content Prep for Group B (Week 2)",
+      "Week 2 · Content Prep for Group C (Week 3)",
+      "Week 3 · Content Prep for Group D (Week 4)",
+    ];
+    const singleWeekLabel = effectiveCycleClient
+      ? `T-1 Content Week (1 Wk Before ${
+          formatGroupSlotLabel(
+            effectiveCycleClient.clientGroup,
+            effectiveCycleClient.slotCode,
+            effectiveCycleClient.planTier
+          ) ?? effectiveCycleClient.name
+        })`
+      : null;
+    const weeks: Array<{
+      index: number;
+      label: string;
+      days: Array<{
+        dateKey: string;
+        shortLabel: string;
+        weekday: string;
+        isNonOperational: boolean;
+        isHoliday: boolean;
+        dayTasks: DashboardCalendarTask[];
+      }>;
+    }> = [];
+    for (let i = 0; i < allDates.length; i += 7) {
+      const chunk = allDates.slice(i, i + 7);
+      const weekIdx = Math.floor(i / 7);
+      weeks.push({
+        index: weekIdx,
+        label:
+          singleWeekLabel ??
+          targetProdLabels[weekIdx] ??
+          `Content Prep Week ${weekIdx + 1}`,
+        days: chunk.map((dateKey) => {
+          const isHoliday = holidays.includes(dateKey);
+          const opCheck = isOperationalDate(dateKey, {
+            sundayExceptionAllowed: allowSun,
+            holidayDates: holidays,
           });
-          map.set(m.date, list);
-        }
-        const startList = map.get(cyc.startDate) ?? [];
-        startList.push({
-          label: `Prod Cycle M${cyc.cycleNumber} Start`,
-          phase: "PRODUCTION",
-          cycleNumber: cyc.cycleNumber,
-          clientName: c.name,
-        });
-        map.set(cyc.startDate, startList);
-      }
+          return {
+            dateKey,
+            shortLabel: formatShortDateLabel(dateKey),
+            weekday: getWeekdayNameUtc(dateKey),
+            isNonOperational: !opCheck.operational,
+            isHoliday,
+            dayTasks: tasksByDate.get(dateKey) ?? [],
+          };
+        }),
+      });
     }
-    return map;
-  }, [viewMode, effectiveCycleClient, cycleClients]);
+    return weeks;
+  }, [
+    viewMode,
+    anchorCycleClient,
+    effectiveCycleClient,
+    activeProjectedCycle,
+    tasksByDate,
+  ]);
 
   const week3Window = useMemo(
     () =>
       activeProjectedCycle
         ? activeProjectedCycle.week3HandoverWindow
-        : effectiveCycleClient?.startDate
-          ? getWeek3HandoverWindow(effectiveCycleClient.startDate)
+        : anchorCycleClient?.startDate
+          ? getWeek3HandoverWindow(anchorCycleClient.startDate)
           : null,
-    [activeProjectedCycle, effectiveCycleClient]
+    [activeProjectedCycle, anchorCycleClient]
   );
 
   const clientsInWeek3Today = useMemo(() => {
@@ -661,19 +812,30 @@ export function DashboardCalendar({
             </span>
           </div>
           <h2 className="mt-1 text-lg font-bold tracking-tight text-[#1E2433]">
-            {viewMode === "cycle" && effectiveCycleClient
-              ? `${effectiveCycleClient.name} · ${formatContentCycleRange(
-                  effectiveCycleClient.startDate,
-                  effectiveCycleClient.endDate,
-                  effectiveCycleClient.timelineLabel
-                )}`
+            {viewMode !== "month" && anchorCycleClient
+              ? `${
+                  effectiveCycleClient
+                    ? effectiveCycleClient.name
+                    : `All Active Clients (${cycleClients.length})`
+                } · ${
+                  viewMode === "content_cycle"
+                    ? "T-1 Content Cycle"
+                    : "Production & Scheduling Cycle"
+                } (${
+                  activeProjectedCycle?.timelineLabel ??
+                  formatContentCycleRange(
+                    anchorCycleClient.startDate,
+                    anchorCycleClient.endDate,
+                    anchorCycleClient.timelineLabel
+                  )
+                })`
               : monthLabel}
           </h2>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           {cycleClients.length > 0 && (
-            <div className="inline-flex rounded-full border border-slate-200 bg-[#F8F9FC] p-0.5">
+            <div className="inline-flex flex-wrap rounded-full border border-slate-200 bg-[#F8F9FC] p-0.5">
               <button
                 type="button"
                 onClick={() => setViewMode("month")}
@@ -688,27 +850,53 @@ export function DashboardCalendar({
               <button
                 type="button"
                 onClick={() => {
-                  setViewMode("cycle");
-                  if (effectiveCycleClient?.startDate) {
-                    setSelectedDateKey(effectiveCycleClient.startDate);
+                  setViewMode("production_cycle");
+                  if (anchorCycleClient?.startDate) {
+                    setSelectedDateKey(anchorCycleClient.startDate);
                   }
                 }}
                 className={`rounded-full px-3 py-1 text-xs font-semibold transition ${
-                  viewMode === "cycle"
+                  viewMode === "production_cycle"
                     ? "bg-[#4C499E] text-white"
                     : "text-[#525B6E] hover:text-[#4C499E]"
                 }`}
               >
                 Production &amp; Scheduling Cycle
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setViewMode("content_cycle");
+                  if (effectiveCycleClient && activeProjectedCycle) {
+                    setSelectedDateKey(activeProjectedCycle.t1StartDate);
+                  } else if (anchorCycleClient?.startDate) {
+                    setSelectedDateKey(addDaysYmd(anchorCycleClient.startDate, -7));
+                  }
+                }}
+                className={`rounded-full px-3 py-1 text-xs font-semibold transition ${
+                  viewMode === "content_cycle"
+                    ? "bg-violet-700 text-white"
+                    : "text-[#525B6E] hover:text-violet-700"
+                }`}
+              >
+                Content Cycle
+              </button>
             </div>
           )}
-          {viewMode === "cycle" && cycleClients.length > 0 && (
+          {viewMode !== "month" && cycleClients.length > 0 && (
             <select
               aria-label="Select client content cycle"
-              value={effectiveCycleClient?.id ?? ""}
+              value={selectedCycleClientId}
               onChange={(e) => {
-                const nextId = Number(e.target.value);
+                const rawVal = e.target.value;
+                if (rawVal === "ALL") {
+                  setSelectedCycleClientId("ALL");
+                  if (cycleClients[0]?.startDate) {
+                    setSelectedDateKey(cycleClients[0].startDate);
+                  }
+                  return;
+                }
+                const nextId = Number(rawVal);
                 setSelectedCycleClientId(nextId);
                 const nextClient = cycleClients.find((c) => c.id === nextId);
                 if (nextClient?.startDate) {
@@ -717,11 +905,26 @@ export function DashboardCalendar({
               }}
               className="rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-[#1E2433] outline-none focus:border-[#4C499E]"
             >
-              {cycleClients.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name} ({formatContentCycleRange(c.startDate, c.endDate, c.timelineLabel)})
+              {cycleClients.length > 1 && (
+                <option value="ALL">
+                  All Clients ({cycleClients.length} · Group A–D)
                 </option>
-              ))}
+              )}
+              {cycleClients.map((c) => {
+                const shortTag = formatShortGroupSlotTag(
+                  c.clientGroup,
+                  c.slotCode,
+                  c.planTier
+                );
+                return (
+                  <option key={c.id} value={c.id}>
+                    {shortTag ? `[${shortTag}] ` : ""}
+                    {c.name} (
+                    {formatContentCycleRange(c.startDate, c.endDate, c.timelineLabel)}
+                    )
+                  </option>
+                );
+              })}
             </select>
           )}
           <button
@@ -782,45 +985,67 @@ export function DashboardCalendar({
       </div>
 
       <div className="mt-5 grid gap-6 lg:grid-cols-3">
-        {/* Calendar View: Month Grid OR Production & Scheduling Cycle (+ T-1 Wk Content Cycle) */}
+        {/* Calendar View: Month Grid OR Production & Scheduling Cycle OR Content Cycle */}
         <div className="lg:col-span-2">
-          {viewMode === "cycle" && effectiveCycleClient ? (
+          {viewMode !== "month" && anchorCycleClient ? (
             <div className="space-y-3">
               {sixMonthCycles.length > 0 && (
                 <div className="rounded-xl border border-[#4C499E]/20 bg-[#F8F9FC] p-3">
                   <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                     <span className="text-[11px] font-bold uppercase tracking-wider text-[#4C499E]">
-                      6-Month Rolling Projection ({effectiveCycleClient.name} · Slot {activeProjectedCycle?.slotTag ?? "S1"})
+                      6-Month Rolling Projection (
+                      {effectiveCycleClient
+                        ? `${effectiveCycleClient.name} · ${
+                            formatShortGroupSlotTag(
+                              effectiveCycleClient.clientGroup,
+                              effectiveCycleClient.slotCode,
+                              effectiveCycleClient.planTier
+                            ) ?? activeProjectedCycle?.slotTag ?? "S1"
+                          }`
+                        : `All Clients · Anchor Boundary`}
+                      )
                     </span>
                     <span className="text-[11px] text-[#525B6E]">
-                      28-day Mon–Sun boundary · T-1 Content Cycle linked
+                      28-day Mon–Sun boundary · Group A–D T-1 Content Weeks linked
                     </span>
                   </div>
                   <div className="grid gap-1.5 sm:grid-cols-3 lg:grid-cols-6">
                     {sixMonthCycles.map((cyc, idx) => {
-                      const active = idx === (activeProjectedCycle ? cyc.cycleNumber === activeProjectedCycle.cycleNumber ? idx : -1 : 0);
+                      const active =
+                        idx ===
+                        (activeProjectedCycle
+                          ? cyc.cycleNumber === activeProjectedCycle.cycleNumber
+                            ? idx
+                            : -1
+                          : 0);
                       return (
                         <button
                           key={cyc.cycleNumber}
                           type="button"
                           onClick={() => {
                             setProjectedCycleIndex(idx);
-                            setSelectedDateKey(cyc.startDate);
+                            setSelectedDateKey(
+                              viewMode === "content_cycle" && effectiveCycleClient
+                                ? cyc.t1StartDate
+                                : cyc.startDate
+                            );
                           }}
                           className={`rounded-lg border px-2 py-1.5 text-left text-[10px] transition ${
                             active
-                              ? "border-[#4C499E] bg-[#4C499E] text-white shadow-xs"
+                              ? viewMode === "content_cycle"
+                                ? "border-violet-700 bg-violet-700 text-white shadow-xs"
+                                : "border-[#4C499E] bg-[#4C499E] text-white shadow-xs"
                               : "border-slate-200 bg-white text-[#1E2433] hover:border-[#4C499E]/50"
                           }`}
                         >
-                          <div className="font-bold">
-                            Month {cyc.cycleNumber}
-                          </div>
+                          <div className="font-bold">Month {cyc.cycleNumber}</div>
                           <div className="truncate opacity-90">
                             {cyc.timelineLabel}
                           </div>
                           <div className="truncate text-[9px] opacity-80">
-                            T-1: {cyc.t1Label}
+                            {effectiveCycleClient
+                              ? `T-1 (W${cyc.productionWeekNumber}): ${cyc.t1Label}`
+                              : `Anchor W1–W4`}
                           </div>
                         </button>
                       );
@@ -829,220 +1054,373 @@ export function DashboardCalendar({
                 </div>
               )}
 
-              {week3Window && (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#D8BE18]/50 bg-[#D8BE18]/10 px-3.5 py-2 text-xs text-[#7A6600]">
-                  <span>
-                    <strong>
-                      Production &amp; Scheduling Cycle
-                      {activeProjectedCycle ? ` (Month ${activeProjectedCycle.cycleNumber})` : ""}:
-                    </strong>{" "}
-                    {formatShortDateLabel(
-                      activeProjectedCycle?.startDate ?? effectiveCycleClient.startDate
-                    )}{" "}
-                    –{" "}
-                    {formatShortDateLabel(
-                      activeProjectedCycle?.endDate ?? effectiveCycleClient.endDate
-                    )}
-                  </span>
-                  <span>
-                    <strong>Week 3 Analytics &amp; Monthly Plan Handover:</strong>{" "}
-                    {formatShortDateLabel(week3Window.startDate)} –{" "}
-                    {formatShortDateLabel(week3Window.endDate)}
-                  </span>
-                </div>
-              )}
+              {viewMode === "production_cycle" ? (
+                <>
+                  {week3Window && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#D8BE18]/50 bg-[#D8BE18]/10 px-3.5 py-2 text-xs text-[#7A6600]">
+                      <span>
+                        <strong>
+                          Production &amp; Scheduling Cycle
+                          {activeProjectedCycle
+                            ? ` (Month ${activeProjectedCycle.cycleNumber})`
+                            : ""}
+                          :
+                        </strong>{" "}
+                        {formatShortDateLabel(
+                          activeProjectedCycle?.startDate ?? anchorCycleClient.startDate
+                        )}{" "}
+                        –{" "}
+                        {formatShortDateLabel(
+                          activeProjectedCycle?.endDate ?? anchorCycleClient.endDate
+                        )}
+                      </span>
+                      <span>
+                        <strong>Week 3 Analytics &amp; Monthly Plan Handover:</strong>{" "}
+                        {formatShortDateLabel(week3Window.startDate)} –{" "}
+                        {formatShortDateLabel(week3Window.endDate)}
+                      </span>
+                    </div>
+                  )}
 
-              {prepCycleBand && (
-                <div className="rounded-xl border border-violet-300 bg-violet-50/60 p-3">
-                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-bold uppercase tracking-wider text-violet-800">
-                      Content Cycle (T-1 Week · Content Writer Only)
-                    </span>
-                    <span className="text-[11px] font-semibold text-violet-700">
-                      {prepCycleBand.label}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 md:grid-cols-7">
-                    {prepCycleBand.days.map((dayCell) => {
-                      const isSelected = dayCell.dateKey === selectedDateKey;
-                      return (
-                        <button
-                          key={dayCell.dateKey}
-                          type="button"
-                          {...overlay.getCellInteractionProps(dayCell.dateKey, () =>
-                            setSelectedDateKey(dayCell.dateKey)
-                          )}
-                          className={`flex min-h-[78px] flex-col justify-between rounded-xl border p-2 text-left transition ${
-                            isSelected
-                              ? "border-violet-600 bg-violet-100/80 shadow-xs"
-                              : dayCell.isNonOperational
-                                ? "border-dashed border-slate-300 bg-slate-100/80 text-slate-500"
-                                : "border-violet-200 bg-white hover:border-violet-400"
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-1">
-                            <div>
-                              <span className="block text-[10px] font-semibold uppercase text-[#64748B]">
-                                {dayCell.weekday}
-                              </span>
-                              <span className="text-xs font-bold text-[#1E2433]">
-                                {dayCell.shortLabel}
-                              </span>
-                            </div>
-                            {dayCell.dayTasks.length > 0 && (
-                              <span className="rounded-full bg-violet-200 px-1.5 py-0.5 text-[10px] font-bold text-violet-900">
-                                {dayCell.dayTasks.length}
-                              </span>
-                            )}
-                          </div>
-                          <div className="mt-1 space-y-0.5 overflow-hidden">
-                            {dayCell.dayTasks.slice(0, 2).map((task) => (
-                              <div
-                                key={task.id}
-                                className="truncate rounded-md bg-violet-50 px-1 py-0.5 text-[10px] font-medium text-violet-800"
-                              >
-                                {task.title}
-                              </div>
-                            ))}
-                            {dayCell.dayTasks.length > 2 && (
-                              <div className="text-[10px] font-semibold text-violet-700">
-                                +{dayCell.dayTasks.length - 2} more
-                              </div>
-                            )}
-                            {dayCell.isNonOperational && dayCell.dayTasks.length === 0 && (
-                              <span className="block text-[9px] font-semibold text-slate-500">
-                                {dayCell.isHoliday ? "Holiday" : "Sun Non-Op"}
-                              </span>
-                            )}
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              {cycleWeeks.map((wk) => (
-                <div
-                  key={wk.weekNumber}
-                  className={`rounded-xl border p-3 ${
-                    wk.weekNumber === 3
-                      ? "border-[#D8BE18] bg-[#D8BE18]/8"
-                      : "border-slate-200 bg-[#F8F9FC]/60"
-                  }`}
-                >
-                  <div className="mb-2 flex items-center justify-between gap-2">
-                    <span className="text-xs font-bold uppercase tracking-wider text-[#4C499E]">
-                      Prod &amp; Sched Week {wk.weekNumber}
-                      {wk.weekNumber === 3 && (
-                        <span className="ml-2 rounded-full bg-[#FACC15] px-2 py-0.5 text-[10px] font-bold text-[#1E293B]">
-                          Week 3: Monthly Report &amp; Plan Handover
-                        </span>
-                      )}
-                    </span>
-                    <span className="text-[11px] text-[#64748B]">
-                      {wk.days[0]?.shortLabel} –{" "}
-                      {wk.days[wk.days.length - 1]?.shortLabel}
-                    </span>
+                  <div className="hidden grid-cols-7 gap-1.5 px-1 text-center text-[10px] font-bold uppercase tracking-wider text-[#64748B] md:grid">
+                    {CYCLE_WEEKDAYS.map((dayName) => (
+                      <div key={dayName} className="py-1">
+                        {dayName}
+                      </div>
+                    ))}
                   </div>
 
-                  <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 md:grid-cols-7">
-                    {wk.days.map((dayCell) => {
-                      const isSelected = dayCell.dateKey === selectedDateKey;
-                      const isToday = dayCell.dateKey === todayKey;
-                      const hasPieceWork = dayCell.dayTasks.some((t) => t.isPieceWork);
-                      const hasRisk = dayCell.dayTasks.some(
-                        (t) => t.isAtRisk || t.exceptionStatus === "OVERDUE"
-                      );
-                      return (
-                        <button
-                          key={dayCell.dateKey}
-                          type="button"
-                          {...overlay.getCellInteractionProps(dayCell.dateKey, () =>
-                            setSelectedDateKey(dayCell.dateKey)
-                          )}
-                          className={`flex min-h-[84px] flex-col justify-between rounded-xl border p-2 text-left transition ${
-                            isSelected
-                              ? "border-[#4C499E] bg-[#EEF2FF] shadow-xs"
-                              : dayCell.isNonOperational
-                                ? "border-dashed border-slate-300 bg-slate-100/80 text-slate-500"
-                                : isToday
-                                  ? "border-[#4C499E]/50 bg-white ring-1 ring-[#4C499E]/30"
-                                  : dayCell.isFriday
-                                    ? "border-amber-200 bg-amber-50/50 hover:border-[#4C499E]/40"
-                                    : "border-slate-200 bg-white hover:border-[#4C499E]/40"
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-1">
-                            <div>
-                              <span className="block text-[10px] font-semibold uppercase text-[#64748B]">
-                                {dayCell.weekday}
+                  {cycleWeeks.map((wk) => {
+                    const isAllocatedClientWeek =
+                      effectiveCycleClient !== null &&
+                      resolveClientProductionWeekNumber({
+                        clientGroup: effectiveCycleClient.clientGroup,
+                        rolloutWeekSlot: effectiveCycleClient.rolloutWeekSlot,
+                      }) === wk.weekNumber;
+                    return (
+                      <div
+                        key={wk.weekNumber}
+                        className={`rounded-xl border p-3 ${
+                          isAllocatedClientWeek
+                            ? "border-[#4C499E] bg-[#EEF2FF]/60 ring-1 ring-[#4C499E]/20"
+                            : wk.weekNumber === 3
+                              ? "border-[#D8BE18] bg-[#D8BE18]/8"
+                              : "border-slate-200 bg-[#F8F9FC]/60"
+                        }`}
+                      >
+                        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs font-bold uppercase tracking-wider text-[#4C499E]">
+                            Week {wk.weekNumber} · {wk.groupCode}
+                            {isAllocatedClientWeek && effectiveCycleClient && (
+                              <span className="ml-2 rounded-full bg-[#4C499E] px-2 py-0.5 text-[10px] font-bold text-white">
+                                {effectiveCycleClient.name} Slot (
+                                {formatShortGroupSlotTag(
+                                  effectiveCycleClient.clientGroup,
+                                  effectiveCycleClient.slotCode,
+                                  effectiveCycleClient.planTier
+                                ) ?? wk.groupCode}
+                                )
                               </span>
-                              <span className="text-xs font-bold text-[#1E2433]">
-                                {dayCell.shortLabel}
+                            )}
+                            {wk.weekNumber === 3 && (
+                              <span className="ml-2 rounded-full bg-[#FACC15] px-2 py-0.5 text-[10px] font-bold text-[#1E293B]">
+                                Week 3: Monthly Report &amp; Plan Handover
                               </span>
-                            </div>
-                            <div className="flex items-center gap-1">
-                              {hasPieceWork && (
-                                <span
-                                  title="Includes piece-work"
-                                  className="h-1.5 w-1.5 rounded-full bg-amber-500"
-                                />
-                              )}
-                              {hasRisk && (
-                                <span
-                                  title="At-risk or overdue item"
-                                  className="h-1.5 w-1.5 rounded-full bg-rose-500"
-                                />
-                              )}
-                              {dayCell.dayTasks.length > 0 && (
-                                <span className="rounded-full bg-[#F2B705]/20 px-1.5 py-0.5 text-[10px] font-bold text-[#9A6B00]">
-                                  {dayCell.dayTasks.length}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                          <div className="mt-1 space-y-0.5 overflow-hidden">
-                            {dayCell.dayTasks.slice(0, 2).map((task) => (
-                              <div
-                                key={task.id}
-                                className={`truncate rounded-md px-1 py-0.5 text-[10px] font-medium ${
-                                  task.isAtRisk || task.exceptionStatus === "OVERDUE"
-                                    ? "bg-rose-50 text-rose-700"
-                                    : task.isPieceWork
-                                      ? "bg-amber-50 text-amber-800"
-                                      : "bg-[#F8F9FC] text-[#525B6E]"
+                            )}
+                          </span>
+                          <span className="text-[11px] text-[#64748B]">
+                            {wk.days[0]?.shortLabel} –{" "}
+                            {wk.days[wk.days.length - 1]?.shortLabel}
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 md:grid-cols-7">
+                          {wk.days.map((dayCell) => {
+                            const isSelected = dayCell.dateKey === selectedDateKey;
+                            const isToday = dayCell.dateKey === todayKey;
+                            const hasPieceWork = dayCell.dayTasks.some(
+                              (t) => t.isPieceWork
+                            );
+                            const hasRisk = dayCell.dayTasks.some(
+                              (t) =>
+                                t.isAtRisk || t.exceptionStatus === "OVERDUE"
+                            );
+                            const projectedForDay = (
+                              projectedMarkersByDate.get(dayCell.dateKey) ?? []
+                            ).filter((m) => m.phase === "PRODUCTION");
+                            return (
+                              <button
+                                key={dayCell.dateKey}
+                                type="button"
+                                {...overlay.getCellInteractionProps(
+                                  dayCell.dateKey,
+                                  () => setSelectedDateKey(dayCell.dateKey)
+                                )}
+                                className={`flex min-h-[88px] flex-col justify-between rounded-xl border p-2 text-left transition ${
+                                  isSelected
+                                    ? "border-[#4C499E] bg-[#EEF2FF] shadow-xs"
+                                    : dayCell.isNonOperational
+                                      ? "border-dashed border-slate-300 bg-slate-100/80 text-slate-500"
+                                      : isToday
+                                        ? "border-[#4C499E]/50 bg-white ring-1 ring-[#4C499E]/30"
+                                        : dayCell.isFriday
+                                          ? "border-amber-200 bg-amber-50/50 hover:border-[#4C499E]/40"
+                                          : "border-slate-200 bg-white hover:border-[#4C499E]/40"
                                 }`}
                               >
-                                {task.cycleType === "CONTENT_CYCLE" ? "[CC] " : task.isPieceWork ? "[PW] " : ""}
-                                {task.title} · {task.clientName}
-                              </div>
-                            ))}
-                            {dayCell.dayTasks.length > 2 && (
-                              <div className="text-[10px] font-semibold text-[#4C499E]">
-                                +{dayCell.dayTasks.length - 2} more
-                              </div>
-                            )}
-                            {dayCell.isNonOperational &&
-                              dayCell.dayTasks.length === 0 && (
-                                <span className="block text-[9px] font-semibold text-slate-500">
-                                  {dayCell.isHoliday ? "Holiday" : "Sun Non-Op"}
-                                </span>
-                              )}
-                            {dayCell.isFriday &&
-                              !dayCell.isNonOperational &&
-                              dayCell.dayTasks.length === 0 && (
-                                <span className="block text-[9px] font-semibold text-amber-700">
-                                  Piece Work Slot
-                                </span>
-                              )}
+                                <div className="flex items-center justify-between gap-1">
+                                  <div>
+                                    <span className="block text-[10px] font-semibold uppercase text-[#64748B]">
+                                      {dayCell.weekday}
+                                    </span>
+                                    <span className="text-xs font-bold text-[#1E2433]">
+                                      {dayCell.shortLabel}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-1">
+                                    {hasPieceWork && (
+                                      <span
+                                        title="Includes piece-work"
+                                        className="h-1.5 w-1.5 rounded-full bg-amber-500"
+                                      />
+                                    )}
+                                    {hasRisk && (
+                                      <span
+                                        title="At-risk or overdue item"
+                                        className="h-1.5 w-1.5 rounded-full bg-rose-500"
+                                      />
+                                    )}
+                                    {dayCell.dayTasks.length > 0 && (
+                                      <span className="rounded-full bg-[#F2B705]/20 px-1.5 py-0.5 text-[10px] font-bold text-[#9A6B00]">
+                                        {dayCell.dayTasks.length}
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                                <div className="mt-1 space-y-0.5 overflow-hidden">
+                                  {dayCell.dayTasks.slice(0, 2).map((task) => {
+                                    const gsTag = getTaskGroupSlotTag(task);
+                                    return (
+                                      <div
+                                        key={task.id}
+                                        className={`truncate rounded-md px-1 py-0.5 text-[10px] font-medium ${
+                                          task.isAtRisk ||
+                                          task.exceptionStatus === "OVERDUE"
+                                            ? "bg-rose-50 text-rose-700"
+                                            : task.isPieceWork
+                                              ? "bg-amber-50 text-amber-800"
+                                              : "bg-[#F8F9FC] text-[#525B6E]"
+                                        }`}
+                                      >
+                                        {gsTag ? `[${gsTag}] ` : ""}
+                                        {task.isPieceWork ? "[PW] " : ""}
+                                        {task.title} · {task.clientName}
+                                      </div>
+                                    );
+                                  })}
+                                  {dayCell.dayTasks.length === 0 &&
+                                    projectedForDay.slice(0, 2).map((m, idx) => (
+                                      <div
+                                        key={`${m.clientName}-${idx}`}
+                                        className={`truncate rounded-md px-1 py-0.5 text-[10px] font-medium ${
+                                          m.isPieceWork
+                                            ? "bg-amber-50 text-amber-800"
+                                            : "bg-[#EEF2FF] text-[#4C499E]"
+                                        }`}
+                                      >
+                                        {m.groupSlotTag ? `[${m.groupSlotTag}] ` : ""}
+                                        {m.label} · {m.clientName}
+                                      </div>
+                                    ))}
+                                  {dayCell.dayTasks.length > 2 && (
+                                    <div className="text-[10px] font-semibold text-[#4C499E]">
+                                      +{dayCell.dayTasks.length - 2} more
+                                    </div>
+                                  )}
+                                  {dayCell.isNonOperational &&
+                                    dayCell.dayTasks.length === 0 &&
+                                    projectedForDay.length === 0 && (
+                                      <span className="block text-[9px] font-semibold text-slate-500">
+                                        {dayCell.isHoliday ? "Holiday" : "Sun Non-Op"}
+                                      </span>
+                                    )}
+                                  {dayCell.isFriday &&
+                                    !dayCell.isNonOperational &&
+                                    dayCell.dayTasks.length === 0 &&
+                                    projectedForDay.length === 0 && (
+                                      <span className="block text-[9px] font-semibold text-amber-700">
+                                        Piece Work Slot
+                                      </span>
+                                    )}
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </>
+              ) : (
+                <>
+                  {/* Content Cycle Switcher View: T-1 Weeks anchored 1 week before each client's Production Week */}
+                  <div className="rounded-xl border border-violet-300 bg-violet-50/70 p-3">
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-bold uppercase tracking-wider text-violet-900">
+                        Content Cycle (T-1 Week per Client Group · Content Writer Only)
+                      </span>
+                      <span className="text-[11px] text-violet-700">
+                        4 Milestones: Content Prep → Content Approval → Final Approval → Preproduction &amp; Handover
+                      </span>
+                    </div>
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      {clientCycleCards.map(
+                        ({ client: c, groupSlotTag, groupSlotLabel, cycle }) => (
+                          <div
+                            key={c.id}
+                            className="rounded-lg border border-violet-200 bg-white p-2.5 text-xs shadow-2xs"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <span className="font-bold text-[#1E2433]">
+                                {c.name}
+                              </span>
+                              <span className="rounded-full border border-violet-200 bg-violet-50 px-2 py-0.5 text-[10px] font-bold text-violet-800">
+                                {groupSlotLabel ?? groupSlotTag ?? "Allocated Slot"}
+                              </span>
+                            </div>
+                            <p className="mt-1 text-[11px] font-semibold text-violet-800">
+                              T-1 Content Week: {cycle.t1Label} (for Week{" "}
+                              {cycle.productionWeekNumber} Prod)
+                            </p>
+                            <div className="mt-1.5 grid grid-cols-2 gap-1 text-[10px] text-[#525B6E]">
+                              {cycle.contentMilestones.map((m) => (
+                                <div
+                                  key={`${c.id}-${m.key}`}
+                                  className="rounded-md bg-violet-50/70 px-1.5 py-1"
+                                >
+                                  <span className="block font-bold text-violet-900">
+                                    {m.label}
+                                  </span>
+                                  <span>
+                                    {m.weekday} · {formatShortDateLabel(m.date)}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
                           </div>
-                        </button>
-                      );
-                    })}
+                        )
+                      )}
+                    </div>
                   </div>
-                </div>
-              ))}
+
+                  <div className="hidden grid-cols-7 gap-1.5 px-1 text-center text-[10px] font-bold uppercase tracking-wider text-[#64748B] md:grid">
+                    {CYCLE_WEEKDAYS.map((dayName) => (
+                      <div key={dayName} className="py-1">
+                        {dayName}
+                      </div>
+                    ))}
+                  </div>
+
+                  {contentCycleWeeks.map((wk) => (
+                    <div
+                      key={wk.index}
+                      className="rounded-xl border border-violet-200 bg-violet-50/40 p-3"
+                    >
+                      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-bold uppercase tracking-wider text-violet-900">
+                          {wk.label}
+                        </span>
+                        <span className="text-[11px] font-semibold text-violet-700">
+                          {wk.days[0]?.shortLabel} –{" "}
+                          {wk.days[wk.days.length - 1]?.shortLabel}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 md:grid-cols-7">
+                        {wk.days.map((dayCell) => {
+                          const isSelected = dayCell.dateKey === selectedDateKey;
+                          const projectedContentForDay = (
+                            projectedMarkersByDate.get(dayCell.dateKey) ?? []
+                          ).filter((m) => m.phase === "CONTENT");
+                          return (
+                            <button
+                              key={dayCell.dateKey}
+                              type="button"
+                              {...overlay.getCellInteractionProps(
+                                dayCell.dateKey,
+                                () => setSelectedDateKey(dayCell.dateKey)
+                              )}
+                              className={`flex min-h-[84px] flex-col justify-between rounded-xl border p-2 text-left transition ${
+                                isSelected
+                                  ? "border-violet-600 bg-violet-100/80 shadow-xs"
+                                  : dayCell.isNonOperational
+                                    ? "border-dashed border-slate-300 bg-slate-100/80 text-slate-500"
+                                    : "border-violet-200 bg-white hover:border-violet-400"
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-1">
+                                <div>
+                                  <span className="block text-[10px] font-semibold uppercase text-[#64748B]">
+                                    {dayCell.weekday}
+                                  </span>
+                                  <span className="text-xs font-bold text-[#1E2433]">
+                                    {dayCell.shortLabel}
+                                  </span>
+                                </div>
+                                {(dayCell.dayTasks.length > 0 ||
+                                  projectedContentForDay.length > 0) && (
+                                  <span className="rounded-full bg-violet-200 px-1.5 py-0.5 text-[10px] font-bold text-violet-900">
+                                    {dayCell.dayTasks.length > 0
+                                      ? dayCell.dayTasks.length
+                                      : projectedContentForDay.length}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="mt-1 space-y-0.5 overflow-hidden">
+                                {dayCell.dayTasks.slice(0, 2).map((task) => {
+                                  const gsTag = getTaskGroupSlotTag(task);
+                                  return (
+                                    <div
+                                      key={task.id}
+                                      className="truncate rounded-md bg-violet-50 px-1 py-0.5 text-[10px] font-medium text-violet-800"
+                                    >
+                                      {gsTag ? `[${gsTag}] ` : ""}
+                                      {task.title} · {task.clientName}
+                                    </div>
+                                  );
+                                })}
+                                {dayCell.dayTasks.length === 0 &&
+                                  projectedContentForDay
+                                    .slice(0, 2)
+                                    .map((m, idx) => (
+                                      <div
+                                        key={`${m.clientName}-${idx}`}
+                                        className="truncate rounded-md bg-violet-50 px-1 py-0.5 text-[10px] font-medium text-violet-800"
+                                      >
+                                        {m.groupSlotTag ? `[${m.groupSlotTag}] ` : ""}
+                                        {m.label} · {m.clientName}
+                                      </div>
+                                    ))}
+                                {dayCell.dayTasks.length > 2 && (
+                                  <div className="text-[10px] font-semibold text-violet-700">
+                                    +{dayCell.dayTasks.length - 2} more
+                                  </div>
+                                )}
+                                {dayCell.isNonOperational &&
+                                  dayCell.dayTasks.length === 0 &&
+                                  projectedContentForDay.length === 0 && (
+                                    <span className="block text-[9px] font-semibold text-slate-500">
+                                      {dayCell.isHoliday ? "Holiday" : "Sun Non-Op"}
+                                    </span>
+                                  )}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
+                </>
+              )}
             </div>
           ) : (
             <>
@@ -1122,23 +1500,31 @@ export function DashboardCalendar({
                   </div>
 
                   <div className="space-y-0.5 overflow-hidden">
-                    {cell.dayTasks.slice(0, 2).map((task) => (
-                      <div
-                        key={task.id}
-                        className={`truncate rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
-                          task.isAtRisk || task.exceptionStatus === "OVERDUE"
-                            ? "bg-rose-50 text-rose-700"
+                    {cell.dayTasks.slice(0, 2).map((task) => {
+                      const gsTag = getTaskGroupSlotTag(task);
+                      return (
+                        <div
+                          key={task.id}
+                          className={`truncate rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+                            task.isAtRisk || task.exceptionStatus === "OVERDUE"
+                              ? "bg-rose-50 text-rose-700"
+                              : task.isPieceWork
+                                ? "bg-amber-50 text-amber-800"
+                                : isSelected
+                                  ? "bg-white/90 text-[#4C499E]"
+                                  : "bg-[#F8F9FC] text-[#525B6E]"
+                          }`}
+                        >
+                          {gsTag ? `[${gsTag}] ` : ""}
+                          {task.cycleType === "CONTENT_CYCLE"
+                            ? "[CC] "
                             : task.isPieceWork
-                              ? "bg-amber-50 text-amber-800"
-                              : isSelected
-                                ? "bg-white/90 text-[#4C499E]"
-                                : "bg-[#F8F9FC] text-[#525B6E]"
-                        }`}
-                      >
-                        {task.cycleType === "CONTENT_CYCLE" ? "[CC] " : task.isPieceWork ? "[PW] " : ""}
-                        {task.title} · {task.clientName}
-                      </div>
-                    ))}
+                              ? "[PW] "
+                              : ""}
+                          {task.title} · {task.clientName}
+                        </div>
+                      );
+                    })}
                     {cell.dayTasks.length === 0 &&
                       (projectedMarkersByDate.get(cell.dateKey) ?? [])
                         .slice(0, 1)
@@ -1148,10 +1534,14 @@ export function DashboardCalendar({
                             className={`truncate rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
                               m.phase === "CONTENT"
                                 ? "bg-violet-50 text-violet-700"
-                                : "bg-[#EEF2FF] text-[#4C499E]"
+                                : m.isPieceWork
+                                  ? "bg-amber-50 text-amber-800"
+                                  : "bg-[#EEF2FF] text-[#4C499E]"
                             }`}
                           >
-                            [M{m.cycleNumber}] {m.label} · {m.clientName}
+                            [M{m.cycleNumber}
+                            {m.groupSlotTag ? `·${m.groupSlotTag}` : ""}] {m.label} ·{" "}
+                            {m.clientName}
                           </div>
                         ))}
                     {cell.dayTasks.length > 2 && (
@@ -1240,6 +1630,11 @@ export function DashboardCalendar({
                     <span className="font-semibold text-[#1E2433]">
                       {task.clientName}
                     </span>
+                    {getTaskGroupSlotTag(task) ? (
+                      <span className="ml-1.5 rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-bold text-[#4C499E]">
+                        {getTaskGroupSlotTag(task)}
+                      </span>
+                    ) : null}
                     {task.platform ? ` · ${task.platform}` : ""}
                     {task.contentType ? ` · ${task.contentType}` : ""}
                   </p>
@@ -1646,6 +2041,7 @@ export function DashboardCalendar({
                 </div>
                 <p className="mt-1 font-medium text-[#4C499E]">
                   {task.clientName}
+                  {getTaskGroupSlotTag(task) ? ` · [${getTaskGroupSlotTag(task)}]` : ""}
                   {task.platform ? ` · ${task.platform}` : ""}
                   {task.contentType ? ` · ${task.contentType}` : ""}
                   {task.productionCategory

@@ -152,12 +152,22 @@ export async function PATCH(
       if (nextStart && body.endDate === undefined) {
         updates.endDate = getContentCycleEndDate(nextStart);
       }
+      const resolvedGroupForPrep =
+        typeof body.clientGroup === "string" && body.clientGroup.trim()
+          ? body.clientGroup.trim().toUpperCase()
+          : existingClientRow.clientGroup;
+      const resolvedSlotForPrep =
+        body.rolloutWeekSlot !== undefined
+          ? Number(body.rolloutWeekSlot)
+          : existingClientRow.rolloutWeekSlot;
       const prepWin = nextStart
         ? getContentPrepCycleWindow(nextStart, {
             sundayExceptionAllowed: body.sundayExceptionAllowed === true,
             holidayDates: Array.isArray(body.holidayDates)
               ? body.holidayDates
               : null,
+            clientGroup: resolvedGroupForPrep,
+            rolloutWeekSlot: resolvedSlotForPrep,
           })
         : null;
       updates.contentCycleStartDate = prepWin?.startDate ?? null;
@@ -432,6 +442,14 @@ export async function PATCH(
       const nextPrepWin = getContentPrepCycleWindow(nextStart, {
         sundayExceptionAllowed: body.sundayExceptionAllowed === true,
         holidayDates: Array.isArray(body.holidayDates) ? body.holidayDates : null,
+        clientGroup:
+          updates.clientGroup !== undefined
+            ? updates.clientGroup
+            : existingClientRow.clientGroup,
+        rolloutWeekSlot:
+          updates.rolloutWeekSlot !== undefined
+            ? updates.rolloutWeekSlot
+            : existingClientRow.rolloutWeekSlot,
       });
       updates.startDate = nextStart;
       updates.endDate = nextEnd;
@@ -503,6 +521,8 @@ export async function PATCH(
           clientId,
           clientName: updated.name,
           planTier: updated.planTier,
+          clientGroup: updated.clientGroup,
+          rolloutWeekSlot: updated.rolloutWeekSlot,
           slotCode: updated.slotCode,
           stages,
           baseStartDate: String(updated.startDate).slice(0, 10),
