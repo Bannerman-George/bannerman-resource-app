@@ -39,6 +39,7 @@ export interface AuthenticatedClientTenant {
   planTier: ClientPlanTier;
   monthlyPriceInr: number;
   rolloutWeekSlot: number;
+  slotCode: string | null;
   clientGroup: string | null;
   operationalFocus: string | null;
   productionPolicy: ClientProductionPolicy;
@@ -47,6 +48,7 @@ export interface AuthenticatedClientTenant {
   cycleStatus: string;
   startDate: string | null;
   endDate: string | null;
+  isPortalVisible: boolean;
 }
 
 /**
@@ -135,6 +137,7 @@ export async function requireClientTenant(): Promise<AuthenticatedClientTenant> 
       planTier: clients.planTier,
       monthlyPriceInr: clients.monthlyPriceInr,
       rolloutWeekSlot: clients.rolloutWeekSlot,
+      slotCode: clients.slotCode,
       clientGroup: clients.clientGroup,
       operationalFocus: clients.operationalFocus,
       productionPolicy: clients.productionPolicy,
@@ -143,6 +146,7 @@ export async function requireClientTenant(): Promise<AuthenticatedClientTenant> 
       cycleStatus: clients.cycleStatus,
       startDate: clients.startDate,
       endDate: clients.endDate,
+      isPortalVisible: clients.isPortalVisible,
       isArchived: clients.isArchived,
     })
     .from(users)
@@ -166,6 +170,7 @@ export async function requireClientTenant(): Promise<AuthenticatedClientTenant> 
     planTier: tenant.planTier,
     monthlyPriceInr: tenant.monthlyPriceInr,
     rolloutWeekSlot: tenant.rolloutWeekSlot,
+    slotCode: tenant.slotCode ?? null,
     clientGroup: tenant.clientGroup ?? null,
     operationalFocus: tenant.operationalFocus ?? null,
     productionPolicy: resolveClientProductionPolicy(
@@ -177,5 +182,6 @@ export async function requireClientTenant(): Promise<AuthenticatedClientTenant> 
     cycleStatus: tenant.cycleStatus ?? "ACTIVE",
     startDate: tenant.startDate ? String(tenant.startDate).slice(0, 10) : null,
     endDate: tenant.endDate ? String(tenant.endDate).slice(0, 10) : null,
+    isPortalVisible: Boolean(tenant.isPortalVisible),
   };
 }

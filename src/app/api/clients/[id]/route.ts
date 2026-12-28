@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { asc, eq } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import { db } from "@/db";
 import {
   calendarTasks,
@@ -10,15 +10,20 @@ import {
 import {
   buildStarterTasksForStages,
   DEFAULT_CONTENT_PREP_SUBACTIVITIES,
+  evaluateGrowthSlotAllocation,
+  evaluateMomentumSlotAllocation,
   formatContentCycleRange,
   getContentCycleEndDate,
   getContentPrepCycleWindow,
   getNextMondayYmd,
+  groupCodeToWeekSlot,
   isMondayYmd,
+  normalizeSlotCode,
   resolveClientProductionPolicy,
   type ClientPlanTier,
   type ClientProductionPolicy,
   type CycleCloseoutSummary,
+  type SlotCode,
 } from "@/lib/content-rollout";
 import { AuthGuardError, requireActiveUser } from "@/lib/session-guard";
 import {
@@ -50,6 +55,15 @@ export async function PATCH(
     const body = await request.json().catch(() => null);
     if (!body || typeof body !== "object") {
       return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 });
+    }
+
+    const [existingClientRow] = await db
+      .select()
+      .from(clients)
+      .where(eq(clients.id, clientId))
+      .limit(1);
+    if (!existingClientRow) {
+      return NextResponse.json({ error: "Client not found." }, { status: 404 });
     }
 
     const updates: Partial<typeof clients.$inferInsert> = {
@@ -196,6 +210,90 @@ export async function PATCH(
         typeof body.clientGroup === "string" && body.clientGroup.trim()
           ? body.clientGroup.trim().toUpperCase()
           : null;
+    }
+
+    if (body.slotCode === null || typeof body.slotCode === "string") {
+      updates.slotCode =
+        typeof body.slotCode === "string" && body.slotCode.trim()
+          ? normalizeSlotCode(
+              body.slotCode,
+              updates.planTier ?? existingClientRow.planTier
+            )
+          : null;
+    }
+
+    if (typeof body.isPortalVisible === "boolean") {
+      updates.isPortalVisible = body.isPortalVisible;
+    }
+
+    if (
+      body.action !== "CLOSEOUT_CYCLE" &&
+      (updates.planTier !== undefined ||
+        updates.clientGroup !== undefined ||
+        updates.slotCode !== undefined)
+    ) {
+      const targetTier = updates.planTier ?? existingClientRow.planTier;
+      const targetGroup =
+        updates.clientGroup !== undefined
+          ? updates.clientGroup
+          : existingClientRow.clientGroup;
+      const targetSlot =
+        updates.slotCode !== undefined
+          ? updates.slotCode
+          : normalizeSlotCode(existingClientRow.slotCode, targetTier);
+
+      const activePool = await db
+        .select({
+          id: clients.id,
+          name: clients.name,
+          planTier: clients.planTier,
+          clientGroup: clients.clientGroup,
+          slotCode: clients.slotCode,
+          rolloutWeekSlot: clients.rolloutWeekSlot,
+          isArchived: clients.isArchived,
+          cycleStatus: clients.cycleStatus,
+        })
+        .from(clients)
+        .where(eq(clients.isArchived, false));
+
+      if (targetTier === "MOMENTUM") {
+        const momEval = evaluateMomentumSlotAllocation(
+          activePool,
+          targetGroup ?? "GROUP_A",
+          (targetSlot === "S2" ? "S2" : "S1") as SlotCode,
+          clientId
+        );
+        if (!momEval.ok) {
+          return NextResponse.json(
+            { error: momEval.error, slotConflict: true },
+            { status: 409 }
+          );
+        }
+        updates.clientGroup = momEval.chosenGroup;
+        updates.slotCode = momEval.chosenSlot;
+        updates.rolloutWeekSlot = momEval.rolloutWeekSlot;
+      } else if (targetTier === "GROWTH") {
+        const growthEval = evaluateGrowthSlotAllocation(
+          activePool,
+          targetGroup,
+          clientId
+        );
+        if (!growthEval.ok || !growthEval.assignedGroup) {
+          return NextResponse.json(
+            {
+              error: growthEval.error,
+              blockedContiguousSlots: true,
+            },
+            { status: 409 }
+          );
+        }
+        updates.clientGroup = growthEval.assignedGroup;
+        updates.slotCode = "S1_S2";
+        updates.rolloutWeekSlot = growthEval.rolloutWeekSlot;
+      } else if (updates.clientGroup !== undefined) {
+        updates.rolloutWeekSlot =
+          updates.rolloutWeekSlot ?? groupCodeToWeekSlot(updates.clientGroup);
+      }
     }
 
     if (
@@ -367,6 +465,25 @@ export async function PATCH(
     }
 
     if (
+      body.applyPortalVisibilityToTasks === true &&
+      typeof updates.isPortalVisible === "boolean"
+    ) {
+      await db
+        .update(calendarTasks)
+        .set({
+          isClientVisible: updates.isPortalVisible,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(calendarTasks.clientId, clientId),
+            eq(calendarTasks.isPieceWork, false),
+            eq(calendarTasks.cycleType, "PRODUCTION_SCHEDULING_CYCLE")
+          )
+        );
+    }
+
+    if (
       body.action === "ACTIVATE_NEW_CYCLE" &&
       body.createStarterTasks === true &&
       updated.startDate
@@ -386,6 +503,7 @@ export async function PATCH(
           clientId,
           clientName: updated.name,
           planTier: updated.planTier,
+          slotCode: updated.slotCode,
           stages,
           baseStartDate: String(updated.startDate).slice(0, 10),
           assignedUserId: null,

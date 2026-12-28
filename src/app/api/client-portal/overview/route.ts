@@ -10,6 +10,7 @@ import {
 } from "@/db/schema";
 import { AuthGuardError, requireClientTenant } from "@/lib/session-guard";
 import {
+  buildSixMonthRollingCycles,
   formatContentCycleRange,
   formatDateYmd,
   getApprovalAnchorDateForTargetMonth,
@@ -468,6 +469,78 @@ export async function GET(req: NextRequest) {
       (t) => t.executionStatus === "COMPLETE" || t.finalOutStatus === "APPROVED"
     ).length;
 
+    const sixMonthProjection = tenant.isPortalVisible
+      ? buildSixMonthRollingCycles(tenant.startDate, {
+          slotCode: tenant.slotCode,
+          planTier: tenant.planTier,
+          sundayExceptionAllowed: tenant.sundayExceptionAllowed,
+          holidayDates: tenant.holidayDates,
+          months: 6,
+        })
+      : [];
+
+    if (!tenant.isPortalVisible) {
+      return NextResponse.json({
+        client: {
+          id: tenant.clientId,
+          name: tenant.clientName,
+          timelineLabel: tenant.timelineLabel,
+          cycleRangeLabel: formatContentCycleRange(
+            tenant.startDate,
+            tenant.endDate,
+            tenant.timelineLabel
+          ),
+          planTier: tenant.planTier,
+          planMeta: PLAN_TIER_META[tenant.planTier],
+          monthlyPriceInr: tenant.monthlyPriceInr,
+          rolloutWeekSlot: tenant.rolloutWeekSlot,
+          slotCode: tenant.slotCode,
+          clientGroup: tenant.clientGroup,
+          operationalFocus: tenant.operationalFocus,
+          productionPolicy: tenant.productionPolicy,
+          sundayExceptionAllowed: tenant.sundayExceptionAllowed,
+          holidayDates: tenant.holidayDates,
+          cycleStatus: tenant.cycleStatus,
+          startDate: tenant.startDate,
+          endDate: tenant.endDate,
+          isPortalVisible: false,
+        },
+        portalDisabledByAdmin: true,
+        sixMonthProjection: [],
+        contentCycle: {
+          hasExplicitRange: hasExplicitCycle,
+          startDate: tenant.startDate,
+          endDate: tenant.endDate,
+          timelineLabel: formatContentCycleRange(
+            tenant.startDate,
+            tenant.endDate,
+            tenant.timelineLabel
+          ),
+          week3HandoverWindow: getWeek3HandoverWindow(tenant.startDate),
+          items: [],
+        },
+        viewedMonth: {
+          year,
+          month,
+          lastDayAnchorDate: lastDayOfViewedMonth,
+          items: [],
+        },
+        nextMonthPlan: {
+          targetYear: nextPeriod.year,
+          targetMonth: nextPeriod.month,
+          expectedAnchorDate,
+          plan: null,
+          items: [],
+        },
+        productionProgress: {
+          totalTasks: 0,
+          completedTasks: 0,
+          stages: [],
+          pendingClientApprovals: 0,
+        },
+      });
+    }
+
     return NextResponse.json({
       client: {
         id: tenant.clientId,
@@ -482,6 +555,7 @@ export async function GET(req: NextRequest) {
         planMeta: PLAN_TIER_META[tenant.planTier],
         monthlyPriceInr: tenant.monthlyPriceInr,
         rolloutWeekSlot: tenant.rolloutWeekSlot,
+        slotCode: tenant.slotCode,
         clientGroup: tenant.clientGroup,
         operationalFocus: tenant.operationalFocus,
         productionPolicy: tenant.productionPolicy,
@@ -490,7 +564,10 @@ export async function GET(req: NextRequest) {
         cycleStatus: tenant.cycleStatus,
         startDate: tenant.startDate,
         endDate: tenant.endDate,
+        isPortalVisible: true,
       },
+      portalDisabledByAdmin: false,
+      sixMonthProjection,
       contentCycle: {
         hasExplicitRange: hasExplicitCycle,
         startDate: tenant.startDate,

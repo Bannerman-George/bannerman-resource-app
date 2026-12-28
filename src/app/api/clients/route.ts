@@ -9,20 +9,26 @@ import {
   users,
 } from "@/db/schema";
 import {
+  buildSlotMatrix,
   buildStarterTasksForStages,
   DEFAULT_CONTENT_PREP_SUBACTIVITIES,
+  evaluateGrowthSlotAllocation,
+  evaluateMomentumSlotAllocation,
   formatContentCycleRange,
   getClientGroupMeta,
   getContentCycleEndDate,
   getContentPrepCycleWindow,
   getDefaultClientGroupForTier,
   getNextMondayYmd,
+  groupCodeToWeekSlot,
   isMondayYmd,
+  normalizeSlotCode,
   PLAN_TIER_META,
   resolveClientProductionPolicy,
   STANDARD_WORKFLOW_STAGES,
   type ClientPlanTier,
   type ClientProductionPolicy,
+  type SlotCode,
 } from "@/lib/content-rollout";
 import { getInternalScope } from "@/lib/internal-scope";
 import {
@@ -109,29 +115,63 @@ export async function POST(request: NextRequest) {
     const name = typeof body.name === "string" ? body.name.trim() : "";
     const timelineLabel =
       typeof body.timelineLabel === "string" ? body.timelineLabel.trim() : "";
-    const startDate =
+
+    const existingActiveClients = await db
+      .select({
+        id: clients.id,
+        name: clients.name,
+        planTier: clients.planTier,
+        clientGroup: clients.clientGroup,
+        slotCode: clients.slotCode,
+        rolloutWeekSlot: clients.rolloutWeekSlot,
+        startDate: clients.startDate,
+        endDate: clients.endDate,
+        isArchived: clients.isArchived,
+        cycleStatus: clients.cycleStatus,
+      })
+      .from(clients)
+      .where(eq(clients.isArchived, false))
+      .orderBy(asc(clients.id));
+
+    const anchorClient =
+      existingActiveClients.find((c) => c.startDate !== null) ?? null;
+
+    let startDate =
       typeof body.startDate === "string" && body.startDate.trim()
         ? body.startDate.trim().slice(0, 10)
         : null;
-    if (startDate && !isMondayYmd(startDate)) {
-      const suggested = getNextMondayYmd(startDate);
-      return NextResponse.json(
-        {
-          error: `Every Content Month must begin on a Monday. Suggested Monday start: ${suggested}.`,
-          suggestedStartDate: suggested,
-        },
-        { status: 400 }
-      );
-    }
-    const endDate =
+    let endDate =
       typeof body.endDate === "string" && body.endDate.trim()
         ? body.endDate.trim().slice(0, 10)
         : startDate
           ? getContentCycleEndDate(startDate)
           : null;
+
+    let inheritedFromAnchorClientId: number | null = null;
+    if (anchorClient?.startDate && body.allowCustomAnchorDates !== true) {
+      startDate = String(anchorClient.startDate).slice(0, 10);
+      endDate = anchorClient.endDate
+        ? String(anchorClient.endDate).slice(0, 10)
+        : getContentCycleEndDate(startDate);
+      inheritedFromAnchorClientId = anchorClient.id;
+    }
+
+    if (startDate && !isMondayYmd(startDate)) {
+      const suggested = getNextMondayYmd(startDate);
+      return NextResponse.json(
+        {
+          error: `Every Production & Scheduling Cycle must begin on a Monday. Suggested Monday start: ${suggested}.`,
+          suggestedStartDate: suggested,
+        },
+        { status: 400 }
+      );
+    }
+    if (startDate && !endDate) {
+      endDate = getContentCycleEndDate(startDate);
+    }
     if (startDate && endDate && endDate < startDate) {
       return NextResponse.json(
-        { error: "Content Month endDate cannot be earlier than startDate." },
+        { error: "Production & Scheduling Cycle endDate cannot be earlier than startDate." },
         { status: 400 }
       );
     }
@@ -148,10 +188,12 @@ export async function POST(request: NextRequest) {
       : null;
     const rawName = name;
     const resolvedTimelineLabel =
-      timelineLabel ||
-      (startDate && endDate
+      inheritedFromAnchorClientId && startDate && endDate
         ? formatContentCycleRange(startDate, endDate)
-        : "");
+        : timelineLabel ||
+          (startDate && endDate
+            ? formatContentCycleRange(startDate, endDate)
+            : "");
     const rawPlanTier =
       typeof body.planTier === "string" ? body.planTier.trim().toUpperCase() : "MOMENTUM";
     if (!VALID_PLAN_TIERS.has(rawPlanTier as ClientPlanTier)) {
@@ -170,12 +212,99 @@ export async function POST(request: NextRequest) {
       rawPolicy
     );
 
-    const clientGroup =
+    let clientGroup: string | null =
       body.clientGroup === undefined
         ? getDefaultClientGroupForTier(planTier)
         : typeof body.clientGroup === "string" && body.clientGroup.trim()
           ? body.clientGroup.trim().toUpperCase()
           : null;
+    let slotCode: SlotCode | null = normalizeSlotCode(
+      typeof body.slotCode === "string" ? body.slotCode : null,
+      planTier
+    );
+    let rawSlot =
+      body.rolloutWeekSlot !== undefined &&
+      body.rolloutWeekSlot !== null &&
+      body.rolloutWeekSlot !== ""
+        ? Number(body.rolloutWeekSlot)
+        : groupCodeToWeekSlot(clientGroup);
+
+    if (!Number.isInteger(rawSlot) || rawSlot < 1 || rawSlot > 4) {
+      return NextResponse.json(
+        { error: "rolloutWeekSlot must be an integer between 1 and 4." },
+        { status: 400 }
+      );
+    }
+
+    if (planTier === "MOMENTUM") {
+      const explicitSlotChoice =
+        body.clientGroup !== undefined || body.slotCode !== undefined;
+      if (explicitSlotChoice) {
+        const momEval = evaluateMomentumSlotAllocation(
+          existingActiveClients,
+          clientGroup ?? "GROUP_A",
+          slotCode ?? "S1"
+        );
+        if (!momEval.ok) {
+          return NextResponse.json(
+            {
+              error: momEval.error,
+              slotConflict: true,
+              matrix: momEval.matrix,
+            },
+            { status: 409 }
+          );
+        }
+        if (
+          momEval.requiresFragmentationConfirmation &&
+          body.confirmFragmentation !== true
+        ) {
+          return NextResponse.json(
+            {
+              error: `Earlier empty slot(s) exist (${momEval.earlierEmptySlots
+                .map((s) => `${s.groupLabel} ${s.slot}`)
+                .join(", ")}). Confirm to avoid fragmentation or choose an earlier slot.`,
+              requiresFragmentationConfirmation: true,
+              earlierEmptySlots: momEval.earlierEmptySlots,
+              matrix: momEval.matrix,
+            },
+            { status: 409 }
+          );
+        }
+        clientGroup = momEval.chosenGroup;
+        slotCode = momEval.chosenSlot;
+        rawSlot = momEval.rolloutWeekSlot;
+      } else {
+        const matrix = buildSlotMatrix(existingActiveClients);
+        const firstFree = matrix.find((c) => c.isFree);
+        if (firstFree) {
+          clientGroup = firstFree.groupCode;
+          slotCode = firstFree.slot;
+          rawSlot = firstFree.weekNumber;
+        }
+      }
+    } else if (planTier === "GROWTH") {
+      const growthEval = evaluateGrowthSlotAllocation(
+        existingActiveClients,
+        clientGroup
+      );
+      if (!growthEval.ok || !growthEval.assignedGroup) {
+        return NextResponse.json(
+          {
+            error: growthEval.error,
+            blockedContiguousSlots: true,
+            matrix: growthEval.matrix,
+          },
+          { status: 409 }
+        );
+      }
+      clientGroup = growthEval.assignedGroup;
+      slotCode = "S1_S2";
+      rawSlot = growthEval.rolloutWeekSlot;
+    } else {
+      slotCode = null;
+    }
+
     const groupMeta = getClientGroupMeta(clientGroup);
     const operationalFocus =
       typeof body.operationalFocus === "string" && body.operationalFocus.trim()
@@ -200,19 +329,6 @@ export async function POST(request: NextRequest) {
     if (!Number.isInteger(rawPrice) || rawPrice < 0) {
       return NextResponse.json(
         { error: "monthlyPriceInr must be a non-negative integer." },
-        { status: 400 }
-      );
-    }
-
-    const rawSlot =
-      body.rolloutWeekSlot !== undefined &&
-      body.rolloutWeekSlot !== null &&
-      body.rolloutWeekSlot !== ""
-        ? Number(body.rolloutWeekSlot)
-        : 1;
-    if (!Number.isInteger(rawSlot) || rawSlot < 1 || rawSlot > 4) {
-      return NextResponse.json(
-        { error: "rolloutWeekSlot must be an integer between 1 and 4." },
         { status: 400 }
       );
     }
@@ -292,6 +408,7 @@ export async function POST(request: NextRequest) {
         isWorkflowInitialized: initializeWorkflow,
         monthlyPriceInr: rawPrice,
         rolloutWeekSlot: rawSlot,
+        slotCode,
         clientGroup,
         operationalFocus,
         productionPolicy,
@@ -312,6 +429,7 @@ export async function POST(request: NextRequest) {
             holidayDates,
           })?.endDate ?? null,
         notes,
+        isPortalVisible: body.isPortalVisible !== false,
         isArchived: false,
       })
       .returning();
@@ -391,6 +509,7 @@ export async function POST(request: NextRequest) {
             clientId: created.id,
             clientName: created.name,
             planTier,
+            slotCode,
             stages: stagesToInsert,
             baseStartDate: baseDate,
             assignedUserId: validAssigneeId,
@@ -422,7 +541,11 @@ export async function POST(request: NextRequest) {
     }
 
     return NextResponse.json(
-      { client: created, stages: stagesToInsert },
+      {
+        client: created,
+        stages: stagesToInsert,
+        inheritedFromAnchorClientId,
+      },
       { status: 201 }
     );
   } catch (error) {

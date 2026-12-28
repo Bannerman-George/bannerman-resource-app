@@ -49,6 +49,7 @@ async function ClientPortalContent() {
         planMeta: PLAN_TIER_META[tenant.planTier],
         monthlyPriceInr: tenant.monthlyPriceInr,
         rolloutWeekSlot: tenant.rolloutWeekSlot,
+        slotCode: tenant.slotCode,
         clientGroup: tenant.clientGroup,
         operationalFocus: tenant.operationalFocus,
         productionPolicy: tenant.productionPolicy,
@@ -57,6 +58,7 @@ async function ClientPortalContent() {
         sundayExceptionAllowed: tenant.sundayExceptionAllowed,
         holidayDates: tenant.holidayDates,
         cycleStatus: tenant.cycleStatus,
+        isPortalVisible: tenant.isPortalVisible,
       }}
       initialYear={initialYear}
       initialMonth={initialMonth}

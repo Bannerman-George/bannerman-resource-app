@@ -152,8 +152,9 @@ export const clients = pgTable("clients", {
     .default(false),
   // Defaults align with Momentum (₹15,000), Growth (₹35,000), Authority (₹75,000) while allowing custom overrides
   monthlyPriceInr: integer("monthly_price_inr").notNull().default(15000),
-  // 1 = Sat, 2 = Sun, 3 = Mon, 4 = Tue (or subsequent week offsets in content-rollout.ts)
+  // 1 = Group A (W1), 2 = Group B (W2), 3 = Group C (W3), 4 = Group D (W4)
   rolloutWeekSlot: integer("rollout_week_slot").notNull().default(1),
+  slotCode: text("slot_code"),
   clientGroup: text("client_group"),
   operationalFocus: text("operational_focus"),
   productionPolicy: jsonb("production_policy").$type<ClientProductionPolicy | null>(),
@@ -168,6 +169,7 @@ export const clients = pgTable("clients", {
   contentCycleStartDate: date("content_cycle_start_date"),
   contentCycleEndDate: date("content_cycle_end_date"),
   notes: text("notes"),
+  isPortalVisible: boolean("is_portal_visible").notNull().default(true),
   isArchived: boolean("is_archived").notNull().default(false),
   createdAt: timestamp("created_at", { withTimezone: true })
     .notNull()

@@ -55,7 +55,24 @@ export async function POST(request: NextRequest) {
         actorRole: admin.role,
         apply: mode === "APPLY",
       });
-      return NextResponse.json({ mode, handoffs });
+      return NextResponse.json({
+        mode,
+        action,
+        generatedTaskCount: 0,
+        assignments: [],
+        conflicts: [],
+        handoffs,
+        diagnostics: {
+          pendingCandidateCount: 0,
+          alreadyAssignedCount: 0,
+          activeTaskCount: 0,
+          eligibleRoleStaffCount: 0,
+          emptyStateReason:
+            handoffs.length === 0
+              ? "All upstream prerequisites, Admin gates, and T-1 Content Cycle dates are already in sync (0 handoff changes needed)."
+              : null,
+        },
+      });
     }
 
     const result = await runMultiClientAutoScheduler({

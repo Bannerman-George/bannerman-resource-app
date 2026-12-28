@@ -4,7 +4,10 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import type { SessionRole } from "@/lib/auth";
 import {
+  buildSlotMatrix,
   CLIENT_GROUP_OPTIONS,
+  evaluateGrowthSlotAllocation,
+  evaluateMomentumSlotAllocation,
   formatContentCycleRange,
   formatShortDateLabel,
   getClientGroupMeta,
@@ -15,15 +18,20 @@ import {
   getEmployeeRoleScopeMeta,
   getNextMondayYmd,
   getWeek3HandoverWindow,
+  groupCodeToWeekSlot,
   isMondayYmd,
   normalizeEmployeeRoleScopes,
+  normalizeSlotCode,
   PLAN_TIER_META,
   resolveClientProductionPolicy,
+  SOP_SLOT_GROUPS,
   STANDARD_WORKFLOW_STAGES,
   type ClientPlanTier,
   type ClientProductionPolicy,
+  type ClientSlotGroup,
   type CycleCloseoutSummary,
   type EmployeeRoleScope,
+  type SlotCode,
 } from "@/lib/content-rollout";
 
 export interface ClientItem {
@@ -35,6 +43,7 @@ export interface ClientItem {
   isWorkflowInitialized?: boolean;
   monthlyPriceInr?: number;
   rolloutWeekSlot?: number;
+  slotCode?: string | null;
   clientGroup?: string | null;
   operationalFocus?: string | null;
   productionPolicy?: ClientProductionPolicy | null;
@@ -49,6 +58,7 @@ export interface ClientItem {
   closedOutAt?: string | null;
   closeoutSummary?: CycleCloseoutSummary | null;
   notes: string | null;
+  isPortalVisible?: boolean;
   isArchived: boolean;
 }
 
@@ -125,6 +135,7 @@ export function ClientsManager({
   const [planTier, setPlanTier] = useState<ClientPlanTier>("MOMENTUM");
   const [rolloutWeekSlot, setRolloutWeekSlot] = useState<number>(1);
   const [clientGroup, setClientGroup] = useState<string>("GROUP_A");
+  const [slotCode, setSlotCode] = useState<"S1" | "S2">("S1");
   const [operationalFocus, setOperationalFocus] = useState<string>(
     CLIENT_GROUP_OPTIONS[0].defaultFocus
   );
@@ -134,6 +145,16 @@ export function ClientsManager({
   const [sundayExceptionNote, setSundayExceptionNote] = useState("");
   const [holidayDatesInput, setHolidayDatesInput] = useState("");
   const [notes, setNotes] = useState("");
+  const [fragmentationWarning, setFragmentationWarning] = useState<{
+    chosenGroup: ClientSlotGroup;
+    chosenSlot: "S1" | "S2";
+    earlierEmptySlots: Array<{
+      groupCode: ClientSlotGroup;
+      groupLabel: string;
+      slot: "S1" | "S2";
+      weekNumber: 1 | 2 | 3 | 4;
+    }>;
+  } | null>(null);
   const [onboardingPolicy, setOnboardingPolicy] =
     useState<ClientProductionPolicy>(() =>
       getDefaultProductionPolicy("MOMENTUM")
@@ -144,13 +165,20 @@ export function ClientsManager({
   const [autoAssignOnboarding, setAutoAssignOnboarding] = useState<boolean>(true);
   const [groupFilter, setGroupFilter] = useState<string>("ALL");
 
-  // Edit Content Month & SOP Group inline drawer
+  // Edit Content Month & SOP Group inline drawer (ADMIN only)
   const [editingClientId, setEditingClientId] = useState<number | null>(null);
+  const [editName, setEditName] = useState("");
+  const [editPlanTier, setEditPlanTier] = useState<ClientPlanTier>("MOMENTUM");
   const [editTimelineLabel, setEditTimelineLabel] = useState("");
   const [editStartDate, setEditStartDate] = useState("");
   const [editEndDate, setEditEndDate] = useState("");
   const [editClientGroup, setEditClientGroup] = useState("");
+  const [editSlotCode, setEditSlotCode] = useState<SlotCode | "">("");
   const [editOperationalFocus, setEditOperationalFocus] = useState("");
+  const [editNotes, setEditNotes] = useState("");
+  const [editIsPortalVisible, setEditIsPortalVisible] = useState(true);
+  const [applyPortalVisibilityToTasks, setApplyPortalVisibilityToTasks] =
+    useState(false);
   const [editSundayExceptionAllowed, setEditSundayExceptionAllowed] =
     useState(false);
   const [editSundayExceptionNote, setEditSundayExceptionNote] = useState("");
@@ -366,29 +394,123 @@ export function ClientsManager({
     }
   }
 
-  async function handleCreateClient(e: React.FormEvent) {
-    e.preventDefault();
-    if (startDate && !isMondayYmd(startDate)) {
+  const anchorClient = useMemo(
+    () =>
+      clientList
+        .filter((c) => !c.isArchived && Boolean(c.startDate))
+        .sort((a, b) => a.id - b.id)[0] ?? null,
+    [clientList]
+  );
+  const hasAnchorClient = Boolean(anchorClient?.startDate);
+  const inheritedStartDate = anchorClient?.startDate
+    ? String(anchorClient.startDate).slice(0, 10)
+    : "";
+  const inheritedEndDate = anchorClient?.endDate
+    ? String(anchorClient.endDate).slice(0, 10)
+    : inheritedStartDate
+      ? getContentCycleEndDate(inheritedStartDate)
+      : "";
+  const effectiveOnboardingStart = hasAnchorClient
+    ? inheritedStartDate
+    : startDate;
+  const effectiveOnboardingEnd = hasAnchorClient
+    ? inheritedEndDate
+    : endDate ||
+      (startDate && isMondayYmd(startDate)
+        ? getContentCycleEndDate(startDate)
+        : "");
+
+  const slotMatrix = useMemo(() => buildSlotMatrix(clientList), [clientList]);
+  const momentumSlotEval = useMemo(
+    () =>
+      planTier === "MOMENTUM"
+        ? evaluateMomentumSlotAllocation(clientList, clientGroup, slotCode)
+        : null,
+    [clientList, planTier, clientGroup, slotCode]
+  );
+  const growthSlotEval = useMemo(
+    () =>
+      planTier === "GROWTH"
+        ? evaluateGrowthSlotAllocation(clientList)
+        : null,
+    [clientList, planTier]
+  );
+
+  async function submitCreateClient(confirmFragmentation: boolean) {
+    if (!hasAnchorClient && startDate && !isMondayYmd(startDate)) {
       setMessage({
         type: "error",
-        text: `Content Month Start Date (${startDate}) must be a Monday. Use "Snap to Next Monday" (${getNextMondayYmd(startDate)}).`,
+        text: `Production & Scheduling Cycle Start Date (${startDate}) must be a Monday. Use "Snap Mon" (${getNextMondayYmd(startDate)}).`,
       });
       return;
     }
-    const effectiveEnd =
-      startDate && isMondayYmd(startDate)
-        ? endDate || getContentCycleEndDate(startDate) || ""
-        : endDate;
+    if (planTier === "GROWTH" && growthSlotEval && !growthSlotEval.ok) {
+      setMessage({
+        type: "error",
+        text:
+          growthSlotEval.error ??
+          "No group has two contiguous free slots (S1 + S2).",
+      });
+      return;
+    }
+    if (
+      planTier === "MOMENTUM" &&
+      momentumSlotEval &&
+      !momentumSlotEval.ok
+    ) {
+      setMessage({
+        type: "error",
+        text: momentumSlotEval.error ?? "Selected slot is already occupied.",
+      });
+      return;
+    }
+    if (
+      !confirmFragmentation &&
+      planTier === "MOMENTUM" &&
+      momentumSlotEval?.requiresFragmentationConfirmation
+    ) {
+      setFragmentationWarning({
+        chosenGroup: momentumSlotEval.chosenGroup,
+        chosenSlot: momentumSlotEval.chosenSlot,
+        earlierEmptySlots: momentumSlotEval.earlierEmptySlots,
+      });
+      return;
+    }
+
+    const effectiveEnd = effectiveOnboardingEnd;
     const resolvedLabel =
-      timelineLabel.trim() ||
-      (startDate && effectiveEnd
-        ? formatContentCycleRange(startDate, effectiveEnd)
+      (hasAnchorClient &&
+      effectiveOnboardingStart &&
+      effectiveEnd
+        ? formatContentCycleRange(effectiveOnboardingStart, effectiveEnd)
+        : timelineLabel.trim()) ||
+      (effectiveOnboardingStart && effectiveEnd
+        ? formatContentCycleRange(effectiveOnboardingStart, effectiveEnd)
         : "");
     if (!name.trim() || !resolvedLabel) return;
 
     setBusy(true);
     setMessage(null);
     try {
+      const payloadGroup =
+        planTier === "MOMENTUM"
+          ? clientGroup
+          : planTier === "GROWTH"
+            ? growthSlotEval?.assignedGroup ?? null
+            : getDefaultClientGroupForTier(planTier);
+      const payloadSlot =
+        planTier === "MOMENTUM"
+          ? slotCode
+          : planTier === "GROWTH"
+            ? "S1_S2"
+            : null;
+      const payloadWeekSlot =
+        planTier === "MOMENTUM"
+          ? groupCodeToWeekSlot(clientGroup)
+          : planTier === "GROWTH"
+            ? (growthSlotEval?.rolloutWeekSlot ?? 1)
+            : rolloutWeekSlot;
+
       const res = await fetch("/api/clients", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -397,11 +519,12 @@ export function ClientsManager({
           timelineLabel: resolvedLabel,
           planTier,
           workflowMode: planTier === "CUSTOM" ? "CUSTOM" : "STANDARD_8_STAGE",
-          rolloutWeekSlot,
-          clientGroup: clientGroup || null,
+          rolloutWeekSlot: payloadWeekSlot,
+          slotCode: payloadSlot,
+          clientGroup: payloadGroup,
           operationalFocus: operationalFocus.trim() || null,
           productionPolicy: onboardingPolicy,
-          startDate: startDate || null,
+          startDate: effectiveOnboardingStart || null,
           endDate: effectiveEnd || null,
           sundayExceptionAllowed,
           sundayExceptionNote: sundayExceptionNote.trim() || null,
@@ -412,13 +535,27 @@ export function ClientsManager({
             : null,
           initializeWorkflow: true,
           createStarterTasks,
-          autoAssign: createStarterTasks && !onboardingAssigneeId && autoAssignOnboarding,
+          autoAssign:
+            createStarterTasks && !onboardingAssigneeId && autoAssignOnboarding,
+          confirmFragmentation,
           selectedStandardStages:
             planTier === "CUSTOM" ? selectedStandardStages : undefined,
           customStages: planTier === "CUSTOM" ? customStagesInput : undefined,
         }),
       });
       const data = await res.json();
+      if (
+        res.status === 409 &&
+        data.requiresFragmentationConfirmation &&
+        Array.isArray(data.earlierEmptySlots)
+      ) {
+        setFragmentationWarning({
+          chosenGroup: (clientGroup || "GROUP_A") as ClientSlotGroup,
+          chosenSlot: slotCode,
+          earlierEmptySlots: data.earlierEmptySlots,
+        });
+        return;
+      }
       if (!res.ok) {
         setMessage({
           type: "error",
@@ -429,6 +566,7 @@ export function ClientsManager({
         return;
       }
 
+      setFragmentationWarning(null);
       setClientList((prev) => [...prev, data.client]);
       if (Array.isArray(data.stages)) {
         setStagesList((prev) => [...prev, ...data.stages]);
@@ -447,7 +585,11 @@ export function ClientsManager({
       setCustomStagesInput([]);
       setMessage({
         type: "success",
-        text: `Onboarded "${data.client.name}" (${PLAN_TIER_META[planTier].label}).`,
+        text: `Onboarded "${data.client.name}" (${PLAN_TIER_META[planTier].label}${
+          data.client.clientGroup && data.client.slotCode
+            ? ` · ${getClientGroupMeta(data.client.clientGroup)?.label ?? data.client.clientGroup} ${data.client.slotCode}`
+            : ""
+        }).`,
       });
       await fetchLatestData();
       router.refresh();
@@ -456,6 +598,11 @@ export function ClientsManager({
     } finally {
       setBusy(false);
     }
+  }
+
+  async function handleCreateClient(e: React.FormEvent) {
+    e.preventDefault();
+    await submitCreateClient(false);
   }
 
   async function handleInitializeStandardWorkflow(client: ClientItem) {
@@ -787,13 +934,19 @@ export function ClientsManager({
 
   function openEditClientCycle(c: ClientItem) {
     setEditingClientId(c.id);
+    setEditName(c.name);
+    setEditPlanTier(c.planTier ?? "MOMENTUM");
     setEditTimelineLabel(c.timelineLabel);
     const startStr = c.startDate ? String(c.startDate).slice(0, 10) : "";
     const endStr = c.endDate ? String(c.endDate).slice(0, 10) : "";
     setEditStartDate(startStr);
     setEditEndDate(endStr);
     setEditClientGroup(c.clientGroup ?? "");
+    setEditSlotCode(normalizeSlotCode(c.slotCode, c.planTier) ?? "");
     setEditOperationalFocus(c.operationalFocus ?? "");
+    setEditNotes(c.notes ?? "");
+    setEditIsPortalVisible(c.isPortalVisible !== false);
+    setApplyPortalVisibilityToTasks(false);
     setEditSundayExceptionAllowed(Boolean(c.sundayExceptionAllowed));
     setEditSundayExceptionNote(c.sundayExceptionNote ?? "");
     setEditHolidayDatesInput(
@@ -818,7 +971,7 @@ export function ClientsManager({
 
   async function handleSaveClientCycle(e: React.FormEvent) {
     e.preventDefault();
-    if (!editingClientId) return;
+    if (!editingClientId || !isAdmin) return;
     if (editStartDate && !isMondayYmd(editStartDate)) {
       setMessage({
         type: "error",
@@ -842,11 +995,24 @@ export function ClientsManager({
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          name: editName.trim() || undefined,
+          planTier: editPlanTier,
           timelineLabel: resolvedLabel,
           startDate: editStartDate || null,
           endDate: effectiveEnd || null,
           clientGroup: editClientGroup || null,
+          slotCode:
+            editPlanTier === "GROWTH"
+              ? "S1_S2"
+              : editPlanTier === "MOMENTUM"
+                ? editSlotCode === "S2"
+                  ? "S2"
+                  : "S1"
+                : null,
           operationalFocus: editOperationalFocus.trim() || null,
+          notes: editNotes.trim() || null,
+          isPortalVisible: editIsPortalVisible,
+          applyPortalVisibilityToTasks,
           sundayExceptionAllowed: editSundayExceptionAllowed,
           sundayExceptionNote: editSundayExceptionNote.trim() || null,
           holidayDates: parseHolidayCsv(editHolidayDatesInput),
@@ -860,7 +1026,7 @@ export function ClientsManager({
           type: "error",
           text: data.suggestedStartDate
             ? `${data.error} Suggested Monday: ${data.suggestedStartDate}`
-            : data.error || "Failed to update client cycle.",
+            : data.error || "Failed to update client.",
         });
         return;
       }
@@ -870,7 +1036,7 @@ export function ClientsManager({
       setEditingClientId(null);
       setMessage({
         type: "success",
-        text: `Updated Content Month & SOP focus for "${data.client.name}".`,
+        text: `Updated "${data.client.name}" in place without wiping existing tasks.`,
       });
       router.refresh();
     } catch {
@@ -1034,23 +1200,35 @@ export function ClientsManager({
               </div>
               <div>
                 <label className="block text-xs font-semibold text-[#525B6E]">
-                  Content Month / Campaign Label
+                  Production &amp; Scheduling Cycle Label
                 </label>
                 <div className="mt-1.5 flex gap-1.5">
                   <input
                     type="text"
-                    required={!startDate || !endDate}
-                    value={timelineLabel}
+                    required={!effectiveOnboardingStart || !effectiveOnboardingEnd}
+                    readOnly={hasAnchorClient}
+                    value={
+                      hasAnchorClient &&
+                      effectiveOnboardingStart &&
+                      effectiveOnboardingEnd
+                        ? formatContentCycleRange(
+                            effectiveOnboardingStart,
+                            effectiveOnboardingEnd
+                          )
+                        : timelineLabel
+                    }
                     onChange={(e) => setTimelineLabel(e.target.value)}
-                    placeholder="e.g., 15 Nov - 12 Dec"
-                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20"
+                    placeholder="e.g., 11 Jan - 7 Feb"
+                    className={`w-full rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20 ${
+                      hasAnchorClient ? "bg-slate-100 cursor-not-allowed" : "bg-white"
+                    }`}
                   />
-                  {startDate && endDate && (
+                  {!hasAnchorClient && startDate && effectiveOnboardingEnd && (
                     <button
                       type="button"
                       onClick={() =>
                         setTimelineLabel(
-                          formatContentCycleRange(startDate, endDate)
+                          formatContentCycleRange(startDate, effectiveOnboardingEnd)
                         )
                       }
                       className="shrink-0 rounded-xl border border-[#4C499E]/30 bg-[#EEF2FF] px-2.5 py-2 text-[11px] font-bold text-[#4C499E] hover:bg-[#4C499E] hover:text-white"
@@ -1063,45 +1241,7 @@ export function ClientsManager({
               </div>
             </div>
 
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div>
-                <label className="block text-xs font-semibold text-[#525B6E]">
-                  SOP Client Group
-                </label>
-                <select
-                  value={clientGroup}
-                  onChange={(e) => {
-                    const nextCode = e.target.value;
-                    setClientGroup(nextCode);
-                    const meta = getClientGroupMeta(nextCode);
-                    if (meta) {
-                      setOperationalFocus(meta.defaultFocus);
-                    }
-                  }}
-                  className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20"
-                >
-                  <option value="">No Group Tag</option>
-                  {CLIENT_GROUP_OPTIONS.map((g) => (
-                    <option key={g.code} value={g.code}>
-                      {g.label} — {g.defaultFocus}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-[#525B6E]">
-                  Operational Focus
-                </label>
-                <input
-                  type="text"
-                  value={operationalFocus}
-                  onChange={(e) => setOperationalFocus(e.target.value)}
-                  placeholder="e.g., Fixed multi-client cycle + Friday piece work shoot"
-                  className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20"
-                />
-              </div>
-            </div>
-
+            {/* Plan Tier positioned ABOVE SOP Client Group */}
             <div className="grid gap-4 sm:grid-cols-3">
               <div>
                 <label className="block text-xs font-semibold text-[#525B6E]">
@@ -1115,38 +1255,50 @@ export function ClientsManager({
                     const nextGroupMeta = getClientGroupMeta(nextGroup);
                     setPlanTier(nextTier);
                     setOnboardingPolicy(getDefaultProductionPolicy(nextTier));
-                    setClientGroup(nextGroup);
-                    if (nextGroupMeta) {
-                      setOperationalFocus(nextGroupMeta.defaultFocus);
+                    if (nextTier === "MOMENTUM") {
+                      const firstOpen =
+                        slotMatrix.find((cell) => cell.isFree) ?? slotMatrix[0];
+                      if (firstOpen) {
+                        setClientGroup(firstOpen.groupCode);
+                        setSlotCode(firstOpen.slot);
+                        setRolloutWeekSlot(firstOpen.weekNumber);
+                        const meta = getClientGroupMeta(firstOpen.groupCode);
+                        if (meta) setOperationalFocus(meta.defaultFocus);
+                      }
+                    } else if (nextTier === "GROWTH") {
+                      const gEval = evaluateGrowthSlotAllocation(clientList);
+                      setClientGroup(gEval.assignedGroup ?? "GROUP_B");
+                      setRolloutWeekSlot(gEval.rolloutWeekSlot);
+                      setOperationalFocus(
+                        "High volume + Growth S1+S2 contiguous group"
+                      );
+                    } else {
+                      setClientGroup(nextGroup);
+                      setRolloutWeekSlot(groupCodeToWeekSlot(nextGroup));
+                      if (nextGroupMeta) {
+                        setOperationalFocus(nextGroupMeta.defaultFocus);
+                      }
                     }
                   }}
                   className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20"
                 >
-                  <option value="MOMENTUM">Momentum (Presence · 4–5)</option>
-                  <option value="GROWTH">Growth (Performance · 6–8 · Weekly Piece Work)</option>
+                  <option value="MOMENTUM">Momentum (Presence · 1 Slot S1/S2)</option>
+                  <option value="GROWTH">Growth (Performance · Contiguous S1+S2)</option>
                   <option value="AUTHORITY">Authority (Perception · 8+)</option>
                   <option value="CUSTOM">Custom (Event / Flexible)</option>
                 </select>
-                {planTier === "GROWTH" && (
-                  <p className="mt-1 text-[11px] font-medium text-[#4C499E]">
-                    Includes dedicated weekly allocation &amp; Friday piece-work shoot integration.
-                  </p>
-                )}
               </div>
               <div>
                 <label className="block text-xs font-semibold text-[#525B6E]">
-                  Rollout Week Anchor
+                  Operational Focus
                 </label>
-                <select
-                  value={rolloutWeekSlot}
-                  onChange={(e) => setRolloutWeekSlot(Number(e.target.value))}
+                <input
+                  type="text"
+                  value={operationalFocus}
+                  onChange={(e) => setOperationalFocus(e.target.value)}
+                  placeholder="e.g., Fixed multi-client cycle + Friday piece work shoot"
                   className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20"
-                >
-                  <option value={1}>Week 1 (Sat rollout)</option>
-                  <option value={2}>Week 2 (Sun rollout)</option>
-                  <option value={3}>Week 3 (Mon rollout)</option>
-                  <option value={4}>Week 4 (Tue rollout)</option>
-                </select>
+                />
               </div>
               <div>
                 <label className="block text-xs font-semibold text-[#525B6E]">
@@ -1175,6 +1327,170 @@ export function ClientsManager({
                 </select>
               </div>
             </div>
+
+            {planTier === "MOMENTUM" && (
+              <div className="space-y-3 rounded-xl border border-[#4C499E]/20 bg-[#F8F9FC] p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-bold text-[#1E2433]">
+                      SOP Client Group &amp; Live Slot Availability (Momentum · 1 Slot)
+                    </p>
+                    <p className="text-[11px] text-[#525B6E]">
+                      Select any open slot across Group A–D (including D when no Growth client occupies it). Picking after an empty earlier slot triggers an anti-fragmentation confirmation.
+                    </p>
+                  </div>
+                  <span className="rounded-full border border-[#4C499E]/30 bg-white px-2.5 py-0.5 text-[11px] font-bold text-[#4C499E]">
+                    Selected: {getClientGroupMeta(clientGroup)?.label ?? clientGroup} · {slotCode}
+                  </span>
+                </div>
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="block text-xs font-semibold text-[#525B6E]">
+                      SOP Client Group
+                    </label>
+                    <select
+                      value={clientGroup}
+                      onChange={(e) => {
+                        const nextCode = e.target.value;
+                        setClientGroup(nextCode);
+                        setRolloutWeekSlot(groupCodeToWeekSlot(nextCode));
+                        const meta = getClientGroupMeta(nextCode);
+                        if (meta) setOperationalFocus(meta.defaultFocus);
+                      }}
+                      className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E]"
+                    >
+                      {SOP_SLOT_GROUPS.map((g) => (
+                        <option key={g.code} value={g.code}>
+                          {g.label} (Week {g.weekNumber})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-[#525B6E]">
+                      Content Slot (T-1 Schedule)
+                    </label>
+                    <select
+                      value={slotCode}
+                      onChange={(e) =>
+                        setSlotCode(e.target.value === "S2" ? "S2" : "S1")
+                      }
+                      className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E]"
+                    >
+                      <option value="S1">
+                        S1 (T-1: Prep Tue · Approval Thu · Handover Fri)
+                      </option>
+                      <option value="S2">
+                        S2 (T-1: Prep Thu · Approval Fri · Handover Sat)
+                      </option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid gap-2 sm:grid-cols-4">
+                  {SOP_SLOT_GROUPS.map((grp) => {
+                    const s1 = slotMatrix.find(
+                      (c) => c.groupCode === grp.code && c.slot === "S1"
+                    );
+                    const s2 = slotMatrix.find(
+                      (c) => c.groupCode === grp.code && c.slot === "S2"
+                    );
+                    return (
+                      <div
+                        key={grp.code}
+                        className="rounded-xl border border-slate-200 bg-white p-2.5 space-y-1.5"
+                      >
+                        <p className="text-[11px] font-bold uppercase tracking-wider text-[#4C499E]">
+                          {grp.label} · W{grp.weekNumber}
+                        </p>
+                        {[s1, s2].map((cell) => {
+                          if (!cell) return null;
+                          const isChosen =
+                            clientGroup === cell.groupCode &&
+                            slotCode === cell.slot;
+                          return (
+                            <button
+                              key={cell.slotKey}
+                              type="button"
+                              disabled={!cell.isFree}
+                              onClick={() => {
+                                setClientGroup(cell.groupCode);
+                                setSlotCode(cell.slot);
+                                setRolloutWeekSlot(cell.weekNumber);
+                                const meta = getClientGroupMeta(cell.groupCode);
+                                if (meta) setOperationalFocus(meta.defaultFocus);
+                              }}
+                              className={`w-full rounded-lg border px-2 py-1 text-left text-[11px] transition ${
+                                !cell.isFree
+                                  ? "border-slate-200 bg-slate-100 text-slate-500 cursor-not-allowed"
+                                  : isChosen
+                                    ? "border-[#4C499E] bg-[#4C499E] font-bold text-white"
+                                    : "border-emerald-200 bg-emerald-50/70 font-semibold text-emerald-800 hover:border-[#4C499E]"
+                              }`}
+                            >
+                              <span className="flex items-center justify-between gap-1">
+                                <span>{cell.slot}</span>
+                                <span className="truncate">
+                                  {cell.occupant
+                                    ? `${cell.occupant.name}${cell.occupant.planTier === "GROWTH" ? " (S1+S2)" : ""}`
+                                    : "Open"}
+                                </span>
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {momentumSlotEval &&
+                  momentumSlotEval.ok &&
+                  momentumSlotEval.requiresFragmentationConfirmation && (
+                    <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-[11px] font-medium text-amber-800">
+                      Anti-fragmentation notice: Earlier empty slot(s) exist (
+                      {momentumSlotEval.earlierEmptySlots
+                        .map((s) => `${s.groupLabel} ${s.slot}`)
+                        .join(", ")}
+                      ). Submitting will ask for confirmation.
+                    </p>
+                  )}
+                {momentumSlotEval && !momentumSlotEval.ok && (
+                  <p className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-[11px] font-semibold text-rose-700">
+                    {momentumSlotEval.error}
+                  </p>
+                )}
+              </div>
+            )}
+
+            {planTier === "GROWTH" && growthSlotEval && (
+              <div
+                className={`rounded-xl border px-4 py-3 text-xs ${
+                  growthSlotEval.ok
+                    ? "border-emerald-200 bg-emerald-50/70 text-emerald-900"
+                    : "border-rose-300 bg-rose-50 font-semibold text-rose-800"
+                }`}
+              >
+                {growthSlotEval.ok ? (
+                  <p>
+                    <strong>Growth Contiguous Allocation:</strong> Occupies both{" "}
+                    <strong>S1 + S2</strong> in{" "}
+                    <strong>
+                      {getClientGroupMeta(growthSlotEval.assignedGroup)?.label ??
+                        growthSlotEval.assignedGroup}
+                    </strong>{" "}
+                    (Week {growthSlotEval.rolloutWeekSlot}) alongside weekly Friday
+                    piece-work integration.
+                  </p>
+                ) : (
+                  <p>
+                    <strong>Onboarding Blocked (Growth):</strong>{" "}
+                    {growthSlotEval.error}
+                  </p>
+                )}
+              </div>
+            )}
 
             {planTier === "CUSTOM" ? (
               <div className="space-y-3 rounded-xl border border-slate-200 bg-[#F8F9FC] p-4">
@@ -1284,17 +1600,27 @@ export function ClientsManager({
 
             <div className="grid gap-4 sm:grid-cols-2">
               <div>
-                <label className="block text-xs font-semibold text-[#525B6E]">
-                  Production &amp; Scheduling Cycle Start Date (Monday)
-                </label>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block text-xs font-semibold text-[#525B6E]">
+                    Production &amp; Scheduling Start Date (Monday)
+                  </label>
+                  {hasAnchorClient && anchorClient && (
+                    <span className="rounded-full bg-[#EEF2FF] px-2 py-0.5 text-[10px] font-bold text-[#4C499E]">
+                      Inherited from Anchor: {anchorClient.name}
+                    </span>
+                  )}
+                </div>
                 <div className="mt-1.5 flex gap-1.5">
                   <input
                     type="date"
-                    value={startDate}
+                    readOnly={hasAnchorClient}
+                    value={effectiveOnboardingStart}
                     onChange={(e) => handleOnboardingStartDateChange(e.target.value)}
-                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20"
+                    className={`w-full rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20 ${
+                      hasAnchorClient ? "bg-slate-100 cursor-not-allowed" : "bg-white"
+                    }`}
                   />
-                  {startDate && !isMondayYmd(startDate) && (
+                  {!hasAnchorClient && startDate && !isMondayYmd(startDate) && (
                     <button
                       type="button"
                       onClick={() =>
@@ -1306,7 +1632,7 @@ export function ClientsManager({
                     </button>
                   )}
                 </div>
-                {startDate && !isMondayYmd(startDate) && (
+                {!hasAnchorClient && startDate && !isMondayYmd(startDate) && (
                   <p className="mt-1 text-[11px] font-semibold text-rose-600">
                     Must start on Monday (next: {getNextMondayYmd(startDate)})
                   </p>
@@ -1314,13 +1640,16 @@ export function ClientsManager({
               </div>
               <div>
                 <label className="block text-xs font-semibold text-[#525B6E]">
-                  Production &amp; Scheduling End Date (Week 4 Sat · 28-day Mon–Sat)
+                  Production &amp; Scheduling End Date (Week 4 Sun · 28-day Mon–Sun)
                 </label>
                 <input
                   type="date"
-                  value={endDate}
+                  readOnly={hasAnchorClient}
+                  value={effectiveOnboardingEnd}
                   onChange={(e) => setEndDate(e.target.value)}
-                  className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20"
+                  className={`mt-1.5 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-[#4C499E] focus:ring-2 focus:ring-[#4C499E]/20 ${
+                    hasAnchorClient ? "bg-slate-100 cursor-not-allowed" : "bg-white"
+                  }`}
                 />
               </div>
             </div>
@@ -1335,7 +1664,7 @@ export function ClientsManager({
                 <span>
                   <strong>Sunday Operational Exception</strong>
                   <span className="block text-[11px] text-[#64748B]">
-                    Sundays are non-operational by default unless enabled here.
+                    Cycle ends Week 4 Sunday; operational execution stays Mon–Sat unless enabled here.
                   </span>
                 </span>
               </label>
@@ -1363,27 +1692,31 @@ export function ClientsManager({
                 </div>
               )}
             </div>
-            {startDate && (
+            {effectiveOnboardingStart && (
               <div className="rounded-xl border border-[#4C499E]/20 bg-[#EEF2FF]/50 px-3.5 py-2.5 text-[11px] space-y-1 text-[#1E2433]">
                 {(() => {
-                  const prepWindow = getContentPrepCycleWindow(startDate, {
+                  const prepWindow = getContentPrepCycleWindow(effectiveOnboardingStart, {
                     sundayExceptionAllowed,
                     holidayDates: parseHolidayCsv(holidayDatesInput),
                   });
-                  const w3 = getWeek3HandoverWindow(startDate);
+                  const w3 = getWeek3HandoverWindow(effectiveOnboardingStart);
+                  const slotScheduleLabel =
+                    planTier === "MOMENTUM" && slotCode === "S2"
+                      ? "S2 (Prep Thu · Approval Fri · Handover Sat)"
+                      : "S1 (Prep Tue · Approval Thu · Handover Fri)";
                   return (
                     <>
                       {prepWindow && (
                         <p className="font-medium text-violet-800">
-                          <strong>Content Cycle (T-1 Week · Content Writer Only):</strong>{" "}
+                          <strong>Content Cycle (T-1 Week · Content Writer Only · {slotScheduleLabel}):</strong>{" "}
                           {prepWindow.label} ({prepWindow.startDate} – {prepWindow.endDate}, Mon–Sat)
                         </p>
                       )}
                       <p className="font-medium text-[#4C499E]">
-                        <strong>Production &amp; Scheduling Cycle (28-day Mon–Sat):</strong>{" "}
-                        {endDate
-                          ? formatContentCycleRange(startDate, endDate)
-                          : `Starts ${formatShortDateLabel(startDate)}`}
+                        <strong>Production &amp; Scheduling Cycle (28-day Mon–Sun boundary · Mon–Sat op):</strong>{" "}
+                        {effectiveOnboardingEnd
+                          ? formatContentCycleRange(effectiveOnboardingStart, effectiveOnboardingEnd)
+                          : `Starts ${formatShortDateLabel(effectiveOnboardingStart)}`}
                         {w3
                           ? ` · Week 3 Handover: ${formatShortDateLabel(w3.startDate)} – ${formatShortDateLabel(w3.endDate)}`
                           : ""}
@@ -1567,12 +1900,74 @@ export function ClientsManager({
 
               <button
                 type="submit"
-                disabled={busy}
+                disabled={
+                  busy || (planTier === "GROWTH" && Boolean(growthSlotEval?.blocked))
+                }
                 className="rounded-full bg-[#4C499E] px-5 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-[#3F3C87] disabled:opacity-50"
               >
                 Create &amp; Onboard Client
               </button>
             </div>
+            {fragmentationWarning && (
+              <div
+                role="alertdialog"
+                aria-modal="true"
+                className="rounded-xl border-2 border-amber-400 bg-amber-50 p-4 text-xs text-amber-950 space-y-2.5"
+              >
+                <p className="font-bold">
+                  Slot Fragmentation Warning: Earlier Open Slot(s) Available
+                </p>
+                <p>
+                  You selected{" "}
+                  <strong>
+                    {getClientGroupMeta(fragmentationWarning.chosenGroup)?.label}{" "}
+                    {fragmentationWarning.chosenSlot}
+                  </strong>
+                  , while earlier empty slot(s) exist:{" "}
+                  <strong>
+                    {fragmentationWarning.earlierEmptySlots
+                      .map((s) => `${s.groupLabel} ${s.slot}`)
+                      .join(", ")}
+                  </strong>
+                  . Filling earlier slots keeps contiguous Growth blocks free.
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const first = fragmentationWarning.earlierEmptySlots[0];
+                      if (first) {
+                        setClientGroup(first.groupCode);
+                        setSlotCode(first.slot);
+                        setRolloutWeekSlot(first.weekNumber);
+                        const meta = getClientGroupMeta(first.groupCode);
+                        if (meta) setOperationalFocus(meta.defaultFocus);
+                      }
+                      setFragmentationWarning(null);
+                    }}
+                    className="rounded-full bg-[#4C499E] px-3.5 py-1.5 font-bold text-white hover:bg-[#3F3C87]"
+                  >
+                    Use First Open ({fragmentationWarning.earlierEmptySlots[0]?.groupLabel}{" "}
+                    {fragmentationWarning.earlierEmptySlots[0]?.slot})
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => submitCreateClient(true)}
+                    className="rounded-full border border-amber-500 bg-white px-3.5 py-1.5 font-bold text-amber-900 hover:bg-amber-100"
+                  >
+                    Proceed Anyway
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFragmentationWarning(null)}
+                    className="rounded-full border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-700"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
           </form>
 
           <form
@@ -1800,6 +2195,14 @@ export function ClientsManager({
                               className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${groupMeta.badgeStyle}`}
                             >
                               {groupMeta.label}
+                              {c.slotCode
+                                ? ` · ${c.slotCode === "S1_S2" ? "S1+S2" : c.slotCode}`
+                                : ""}
+                            </span>
+                          )}
+                          {c.isPortalVisible === false && (
+                            <span className="rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-bold text-rose-700">
+                              Portal Hidden
                             </span>
                           )}
                         </div>
@@ -2013,6 +2416,46 @@ export function ClientsManager({
             </button>
           </div>
 
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div>
+              <label className="block text-xs font-semibold text-[#525B6E]">
+                Client Name (Admin-Only Edit)
+              </label>
+              <input
+                type="text"
+                required
+                value={editName}
+                onChange={(e) => setEditName(e.target.value)}
+                className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-[#4C499E]"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-[#525B6E]">
+                Plan Tier
+              </label>
+              <select
+                value={editPlanTier}
+                onChange={(e) => {
+                  const nextTier = e.target.value as ClientPlanTier;
+                  setEditPlanTier(nextTier);
+                  if (nextTier === "GROWTH") {
+                    setEditSlotCode("S1_S2");
+                  } else if (nextTier === "MOMENTUM" && editSlotCode !== "S2") {
+                    setEditSlotCode("S1");
+                  } else if (nextTier === "AUTHORITY" || nextTier === "CUSTOM") {
+                    setEditSlotCode("");
+                  }
+                }}
+                className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-[#4C499E]"
+              >
+                <option value="MOMENTUM">Momentum</option>
+                <option value="GROWTH">Growth (S1+S2 Contiguous)</option>
+                <option value="AUTHORITY">Authority</option>
+                <option value="CUSTOM">Custom</option>
+              </select>
+            </div>
+          </div>
+
           <div className="grid gap-4 sm:grid-cols-3">
             <div>
               <label className="block text-xs font-semibold text-[#525B6E]">
@@ -2023,7 +2466,7 @@ export function ClientsManager({
                 required
                 value={editTimelineLabel}
                 onChange={(e) => setEditTimelineLabel(e.target.value)}
-                placeholder="e.g., 14 Dec - 9 Jan"
+                placeholder="e.g., 14 Dec - 10 Jan"
                 className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-[#4C499E]"
               />
             </div>
@@ -2068,7 +2511,7 @@ export function ClientsManager({
             </div>
             <div>
               <label className="block text-xs font-semibold text-[#525B6E]">
-                End Date (Week 4 Sat · 28d)
+                End Date (Week 4 Sun · 28d boundary)
               </label>
               <input
                 type="date"
@@ -2119,7 +2562,7 @@ export function ClientsManager({
             )}
           </div>
 
-          <div className="grid gap-4 sm:grid-cols-2">
+          <div className="grid gap-4 sm:grid-cols-3">
             <div>
               <label className="block text-xs font-semibold text-[#525B6E]">
                 SOP Client Group
@@ -2144,6 +2587,21 @@ export function ClientsManager({
             </div>
             <div>
               <label className="block text-xs font-semibold text-[#525B6E]">
+                Slot Allocation
+              </label>
+              <select
+                value={editSlotCode}
+                onChange={(e) => setEditSlotCode(e.target.value as SlotCode | "")}
+                className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-[#4C499E]"
+              >
+                <option value="">Unassigned / Standard</option>
+                <option value="S1">S1 (T-1: Tue / Thu / Fri)</option>
+                <option value="S2">S2 (T-1: Thu / Fri / Sat)</option>
+                <option value="S1_S2">S1 + S2 (Growth Contiguous)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-[#525B6E]">
                 Operational Focus
               </label>
               <input
@@ -2151,6 +2609,50 @@ export function ClientsManager({
                 value={editOperationalFocus}
                 onChange={(e) => setEditOperationalFocus(e.target.value)}
                 className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-[#4C499E]"
+              />
+            </div>
+          </div>
+
+          <div className="grid gap-3 rounded-xl border border-[#4C499E]/20 bg-[#EEF2FF]/40 p-3.5 sm:grid-cols-2">
+            <label className="flex items-start gap-2 text-xs text-[#1E2433]">
+              <input
+                type="checkbox"
+                checked={editIsPortalVisible}
+                onChange={(e) => setEditIsPortalVisible(e.target.checked)}
+                className="mt-0.5 rounded border-slate-300 text-[#4C499E]"
+              />
+              <span>
+                <strong>Client Portal Visible</strong>
+                <span className="block text-[11px] text-[#525B6E]">
+                  Allow linked End Client account to view this workspace&apos;s Production &amp; Scheduling Cycle (Piece-Work stays strictly hidden).
+                </span>
+              </span>
+            </label>
+            <label className="flex items-start gap-2 text-xs text-[#1E2433]">
+              <input
+                type="checkbox"
+                checked={applyPortalVisibilityToTasks}
+                onChange={(e) =>
+                  setApplyPortalVisibilityToTasks(e.target.checked)
+                }
+                className="mt-0.5 rounded border-slate-300 text-[#4C499E]"
+              />
+              <span>
+                <strong>Sync Visibility Flag to Existing Non-Piece-Work Tasks</strong>
+                <span className="block text-[11px] text-[#525B6E]">
+                  Applies in place to existing deliverables without deleting or recreating tasks.
+                </span>
+              </span>
+            </label>
+            <div className="sm:col-span-2">
+              <label className="block text-[11px] font-semibold text-[#525B6E]">
+                Notes
+              </label>
+              <input
+                type="text"
+                value={editNotes}
+                onChange={(e) => setEditNotes(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
               />
             </div>
           </div>

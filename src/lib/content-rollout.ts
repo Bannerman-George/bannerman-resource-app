@@ -16,6 +16,23 @@ export type OperationalTrackKey =
 
 export type CycleType = "CONTENT_CYCLE" | "PRODUCTION_SCHEDULING_CYCLE";
 
+export type ClientSlotGroup = "GROUP_A" | "GROUP_B" | "GROUP_C" | "GROUP_D";
+export type SlotCode = "S1" | "S2" | "S1_S2";
+
+export interface SopSlotGroupDef {
+  code: ClientSlotGroup;
+  label: string;
+  weekNumber: 1 | 2 | 3 | 4;
+  shortTag: string;
+}
+
+export const SOP_SLOT_GROUPS: readonly SopSlotGroupDef[] = [
+  { code: "GROUP_A", label: "Group A", weekNumber: 1, shortTag: "A (W1)" },
+  { code: "GROUP_B", label: "Group B", weekNumber: 2, shortTag: "B (W2)" },
+  { code: "GROUP_C", label: "Group C", weekNumber: 3, shortTag: "C (W3)" },
+  { code: "GROUP_D", label: "Group D", weekNumber: 4, shortTag: "D (W4)" },
+];
+
 export const CYCLE_TYPE_OPTIONS: ReadonlyArray<{
   code: CycleType;
   label: string;
@@ -37,7 +54,7 @@ export const CYCLE_TYPE_OPTIONS: ReadonlyArray<{
     label: "Production & Scheduling Cycle",
     shortLabel: "Production & Scheduling",
     description:
-      "28-day Mon–Sat operational execution, shoots, edits, Final Out & publishing rollout.",
+      "28-day Mon–Sun cycle boundary (Mon–Sat operational shoots & execution, Final Out & publishing rollout).",
     badgeStyle:
       "border-[#4C499E]/30 bg-[#EEF2FF] text-[#4C499E] dark:border-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300",
   },
@@ -938,6 +955,267 @@ export function getClientGroupMeta(
   return CLIENT_GROUP_OPTIONS.find((g) => g.code === code) ?? null;
 }
 
+export function groupCodeToWeekSlot(
+  group: string | null | undefined
+): 1 | 2 | 3 | 4 {
+  switch (group?.trim().toUpperCase()) {
+    case "GROUP_B":
+      return 2;
+    case "GROUP_C":
+      return 3;
+    case "GROUP_D":
+      return 4;
+    default:
+      return 1;
+  }
+}
+
+export function normalizeSlotCode(
+  raw: string | null | undefined,
+  planTier?: string | null
+): SlotCode | null {
+  const clean = raw?.trim().toUpperCase();
+  if (clean === "S1" || clean === "S2" || clean === "S1_S2") {
+    return clean;
+  }
+  if (planTier === "GROWTH") return "S1_S2";
+  if (planTier === "MOMENTUM") return "S1";
+  return null;
+}
+
+export interface SlotOccupantRef {
+  id: number;
+  name: string;
+  planTier?: string | null;
+  clientGroup?: string | null;
+  slotCode?: string | null;
+  rolloutWeekSlot?: number | null;
+  isArchived?: boolean | null;
+  cycleStatus?: string | null;
+}
+
+export interface SlotCellStatus {
+  groupCode: ClientSlotGroup;
+  groupLabel: string;
+  weekNumber: 1 | 2 | 3 | 4;
+  slot: "S1" | "S2";
+  slotKey: string; // e.g., "GROUP_A:S1"
+  linearIndex: number;
+  isFree: boolean;
+  occupant: {
+    id: number;
+    name: string;
+    planTier: string;
+    slotCode: SlotCode;
+  } | null;
+}
+
+export function buildSlotMatrix(
+  clientsList: readonly SlotOccupantRef[],
+  excludeClientId?: number | null
+): SlotCellStatus[] {
+  const activeClients = clientsList.filter(
+    (c) =>
+      !c.isArchived &&
+      c.cycleStatus !== "CLOSED" &&
+      (excludeClientId === undefined || excludeClientId === null || c.id !== excludeClientId)
+  );
+
+  // Track slot occupation carefully across GROUP_A..GROUP_D x S1/S2
+  const occupiedMap = new Map<
+    string,
+    { id: number; name: string; planTier: string; slotCode: SlotCode }
+  >();
+
+  for (const c of activeClients) {
+    const group = c.clientGroup?.trim().toUpperCase() as ClientSlotGroup | undefined;
+    if (!group || !SOP_SLOT_GROUPS.some((g) => g.code === group)) continue;
+    const tier = (c.planTier ?? "MOMENTUM").toUpperCase();
+    const resolvedSlot = normalizeSlotCode(c.slotCode, tier);
+
+    if (tier === "GROWTH" || resolvedSlot === "S1_S2") {
+      occupiedMap.set(`${group}:S1`, {
+        id: c.id,
+        name: c.name,
+        planTier: tier,
+        slotCode: "S1_S2",
+      });
+      occupiedMap.set(`${group}:S2`, {
+        id: c.id,
+        name: c.name,
+        planTier: tier,
+        slotCode: "S1_S2",
+      });
+    } else if (tier === "MOMENTUM" || resolvedSlot === "S1" || resolvedSlot === "S2") {
+      const targetSlot: "S1" | "S2" =
+        resolvedSlot === "S2"
+          ? "S2"
+          : resolvedSlot === "S1"
+            ? "S1"
+            : occupiedMap.has(`${group}:S1`)
+              ? "S2"
+              : "S1";
+      if (!occupiedMap.has(`${group}:${targetSlot}`)) {
+        occupiedMap.set(`${group}:${targetSlot}`, {
+          id: c.id,
+          name: c.name,
+          planTier: tier,
+          slotCode: targetSlot,
+        });
+      }
+    }
+  }
+
+  const cells: SlotCellStatus[] = [];
+  let idx = 0;
+  for (const g of SOP_SLOT_GROUPS) {
+    for (const s of ["S1", "S2"] as const) {
+      const slotKey = `${g.code}:${s}`;
+      const occ = occupiedMap.get(slotKey) ?? null;
+      cells.push({
+        groupCode: g.code,
+        groupLabel: g.label,
+        weekNumber: g.weekNumber,
+        slot: s,
+        slotKey,
+        linearIndex: idx++,
+        isFree: occ === null,
+        occupant: occ,
+      });
+    }
+  }
+  return cells;
+}
+
+export function evaluateMomentumSlotAllocation(
+  clientsList: readonly SlotOccupantRef[],
+  chosenGroup: string | null | undefined,
+  chosenSlot: string | null | undefined,
+  excludeClientId?: number | null
+): {
+  ok: boolean;
+  error?: string;
+  chosenGroup: ClientSlotGroup;
+  chosenSlot: "S1" | "S2";
+  rolloutWeekSlot: 1 | 2 | 3 | 4;
+  requiresFragmentationConfirmation: boolean;
+  earlierEmptySlots: Array<{
+    groupCode: ClientSlotGroup;
+    groupLabel: string;
+    slot: "S1" | "S2";
+    weekNumber: 1 | 2 | 3 | 4;
+  }>;
+  matrix: SlotCellStatus[];
+} {
+  const matrix = buildSlotMatrix(clientsList, excludeClientId);
+  const cleanGroup = (chosenGroup?.trim().toUpperCase() || "GROUP_A") as ClientSlotGroup;
+  const cleanSlot: "S1" | "S2" =
+    chosenSlot?.trim().toUpperCase() === "S2" ? "S2" : "S1";
+  const target = matrix.find(
+    (cell) => cell.groupCode === cleanGroup && cell.slot === cleanSlot
+  );
+
+  if (!target) {
+    return {
+      ok: false,
+      error: "Momentum clients must choose Group A–D and Slot S1 or S2.",
+      chosenGroup: "GROUP_A",
+      chosenSlot: "S1",
+      rolloutWeekSlot: 1,
+      requiresFragmentationConfirmation: false,
+      earlierEmptySlots: [],
+      matrix,
+    };
+  }
+
+  if (!target.isFree && target.occupant) {
+    return {
+      ok: false,
+      error: `${target.groupLabel} ${target.slot} is already occupied by "${target.occupant.name}" (${target.occupant.planTier}). Choose another open slot.`,
+      chosenGroup: cleanGroup,
+      chosenSlot: cleanSlot,
+      rolloutWeekSlot: target.weekNumber,
+      requiresFragmentationConfirmation: false,
+      earlierEmptySlots: [],
+      matrix,
+    };
+  }
+
+  const earlierEmptySlots = matrix
+    .filter((c) => c.linearIndex < target.linearIndex && c.isFree)
+    .map((c) => ({
+      groupCode: c.groupCode,
+      groupLabel: c.groupLabel,
+      slot: c.slot,
+      weekNumber: c.weekNumber,
+    }));
+
+  return {
+    ok: true,
+    chosenGroup: cleanGroup,
+    chosenSlot: cleanSlot,
+    rolloutWeekSlot: target.weekNumber,
+    requiresFragmentationConfirmation: earlierEmptySlots.length > 0,
+    earlierEmptySlots,
+    matrix,
+  };
+}
+
+export function evaluateGrowthSlotAllocation(
+  clientsList: readonly SlotOccupantRef[],
+  preferredGroup?: string | null,
+  excludeClientId?: number | null
+): {
+  ok: boolean;
+  blocked: boolean;
+  error?: string;
+  assignedGroup: ClientSlotGroup | null;
+  slotCode: "S1_S2";
+  rolloutWeekSlot: 1 | 2 | 3 | 4;
+  freeContiguousGroups: ClientSlotGroup[];
+  matrix: SlotCellStatus[];
+} {
+  const matrix = buildSlotMatrix(clientsList, excludeClientId);
+  const freeContiguousGroups: ClientSlotGroup[] = [];
+  for (const g of SOP_SLOT_GROUPS) {
+    const s1 = matrix.find((c) => c.groupCode === g.code && c.slot === "S1");
+    const s2 = matrix.find((c) => c.groupCode === g.code && c.slot === "S2");
+    if (s1?.isFree && s2?.isFree) {
+      freeContiguousGroups.push(g.code);
+    }
+  }
+
+  if (freeContiguousGroups.length === 0) {
+    return {
+      ok: false,
+      blocked: true,
+      error:
+        "No group has two contiguous free slots (S1 + S2). Please free two contiguous slots in one group (Group A–D) before onboarding a Growth client.",
+      assignedGroup: null,
+      slotCode: "S1_S2",
+      rolloutWeekSlot: 1,
+      freeContiguousGroups,
+      matrix,
+    };
+  }
+
+  const cleanPref = preferredGroup?.trim().toUpperCase() as ClientSlotGroup | undefined;
+  const assignedGroup =
+    cleanPref && freeContiguousGroups.includes(cleanPref)
+      ? cleanPref
+      : freeContiguousGroups[0];
+
+  return {
+    ok: true,
+    blocked: false,
+    assignedGroup,
+    slotCode: "S1_S2",
+    rolloutWeekSlot: groupCodeToWeekSlot(assignedGroup),
+    freeContiguousGroups,
+    matrix,
+  };
+}
+
 export function getOperationalTrackMeta(
   key: string | null | undefined
 ): OperationalTrackMeta | null {
@@ -1519,12 +1797,12 @@ export function getNextMondayYmd(ymd: string): string {
 }
 
 /**
- * Given a Monday start date (YYYY-MM-DD), returns Week 4 Saturday (startDate + 26 days),
- * spanning four Monday–Saturday operational weeks across a 28-calendar-day Content Month
- * (e.g., Mon 11 Jan 2027 -> Sat 6 Feb 2027).
+ * Given a Monday start date (YYYY-MM-DD), returns Week 4 Sunday (startDate + 27 days),
+ * defining a 28-calendar-day Mon–Sun Production & Scheduling Cycle boundary
+ * (e.g., Mon 11 Jan 2027 -> Sun 7 Feb 2027), while operational shoot/execution scheduling stays Mon–Sat unless Sunday exception is enabled.
  */
 export function getContentCycleEndDate(mondayStartYmd: string): string {
-  return addDaysYmd(mondayStartYmd.slice(0, 10), 26);
+  return addDaysYmd(mondayStartYmd.slice(0, 10), 27);
 }
 
 /**
@@ -1563,6 +1841,137 @@ export function getContentPrepCycleWindow(
     operationalDays,
     label: formatContentCycleRange(startDate, endDate),
   };
+}
+
+export interface ProjectedContentMilestone {
+  key: "PREP" | "APPROVAL" | "HANDOVER";
+  cadenceSlot:
+    | "CONTENT_CYCLE_PREP"
+    | "CONTENT_CYCLE_REVIEW_WINDOW"
+    | "CONTENT_CYCLE_HANDOVER";
+  label: string;
+  date: string;
+  weekday: string;
+}
+
+export interface ProjectedRollingCycle {
+  cycleNumber: number; // 1..6
+  startDate: string; // Monday
+  endDate: string; // Week 4 Sunday (+27)
+  timelineLabel: string;
+  t1StartDate: string;
+  t1EndDate: string;
+  t1Label: string;
+  slotTag: "S1" | "S2";
+  contentMilestones: ProjectedContentMilestone[];
+  week3HandoverWindow: { startDate: string; endDate: string };
+}
+
+/**
+ * Computes 6 consecutive Sunday-ending 28-day Production & Scheduling Cycles
+ * and their linked T-1 Content Cycles (slot-aware: S1 Tue/Thu/Fri vs S2 Thu/Fri/Sat).
+ */
+export function buildSixMonthRollingCycles(
+  anchorStartYmd: string | null | undefined,
+  opts?: {
+    slotCode?: string | null;
+    planTier?: string | null;
+    sundayExceptionAllowed?: boolean;
+    holidayDates?: readonly string[] | null;
+    months?: number;
+  }
+): ProjectedRollingCycle[] {
+  if (!anchorStartYmd) return [];
+  const cleanAnchor = anchorStartYmd.slice(0, 10);
+  if (parseYmdUtcMs(cleanAnchor) === null) return [];
+
+  const totalMonths = Math.max(1, Math.min(12, opts?.months ?? 6));
+  const opOpts = {
+    sundayExceptionAllowed: Boolean(opts?.sundayExceptionAllowed),
+    holidayDates: opts?.holidayDates ?? null,
+  };
+  const slotTag: "S1" | "S2" =
+    normalizeSlotCode(opts?.slotCode, opts?.planTier) === "S2" ? "S2" : "S1";
+
+  const cycles: ProjectedRollingCycle[] = [];
+  for (let i = 0; i < totalMonths; i++) {
+    const startDate = addDaysYmd(cleanAnchor, i * 28);
+    const endDate = getContentCycleEndDate(startDate);
+    const t1Window = getContentPrepCycleWindow(startDate, opOpts);
+    const t1Mon = addDaysYmd(startDate, -7);
+    const safeDay = (candidate: string) =>
+      proposeNextValidOperationalDate(candidate, opOpts).suggestedDate;
+
+    const milestones: ProjectedContentMilestone[] =
+      slotTag === "S2"
+        ? [
+            {
+              key: "PREP",
+              cadenceSlot: "CONTENT_CYCLE_PREP",
+              label: "S2 Content Prep (Thu)",
+              date: safeDay(addDaysYmd(t1Mon, 3)),
+              weekday: getWeekdayNameUtc(safeDay(addDaysYmd(t1Mon, 3))),
+            },
+            {
+              key: "APPROVAL",
+              cadenceSlot: "CONTENT_CYCLE_REVIEW_WINDOW",
+              label: "S2 Content Approval (Fri)",
+              date: safeDay(addDaysYmd(t1Mon, 4)),
+              weekday: getWeekdayNameUtc(safeDay(addDaysYmd(t1Mon, 4))),
+            },
+            {
+              key: "HANDOVER",
+              cadenceSlot: "CONTENT_CYCLE_HANDOVER",
+              label: "S2 Final Approval & Handover (Sat)",
+              date: safeDay(addDaysYmd(t1Mon, 5)),
+              weekday: getWeekdayNameUtc(safeDay(addDaysYmd(t1Mon, 5))),
+            },
+          ]
+        : [
+            {
+              key: "PREP",
+              cadenceSlot: "CONTENT_CYCLE_PREP",
+              label: "S1 Content Prep (Tue)",
+              date: safeDay(addDaysYmd(t1Mon, 1)),
+              weekday: getWeekdayNameUtc(safeDay(addDaysYmd(t1Mon, 1))),
+            },
+            {
+              key: "APPROVAL",
+              cadenceSlot: "CONTENT_CYCLE_REVIEW_WINDOW",
+              label: "S1 Content Approval (Thu)",
+              date: safeDay(addDaysYmd(t1Mon, 3)),
+              weekday: getWeekdayNameUtc(safeDay(addDaysYmd(t1Mon, 3))),
+            },
+            {
+              key: "HANDOVER",
+              cadenceSlot: "CONTENT_CYCLE_HANDOVER",
+              label: "S1 Final Approval & Handover (Fri)",
+              date: safeDay(addDaysYmd(t1Mon, 4)),
+              weekday: getWeekdayNameUtc(safeDay(addDaysYmd(t1Mon, 4))),
+            },
+          ];
+
+    const w3 = getWeek3HandoverWindow(startDate) ?? {
+      startDate: addDaysYmd(startDate, 14),
+      endDate: addDaysYmd(startDate, 19),
+    };
+
+    cycles.push({
+      cycleNumber: i + 1,
+      startDate,
+      endDate,
+      timelineLabel: formatContentCycleRange(startDate, endDate),
+      t1StartDate: t1Window?.startDate ?? t1Mon,
+      t1EndDate: t1Window?.endDate ?? addDaysYmd(t1Mon, 5),
+      t1Label:
+        t1Window?.label ??
+        formatContentCycleRange(t1Mon, addDaysYmd(t1Mon, 5)),
+      slotTag,
+      contentMilestones: milestones,
+      week3HandoverWindow: w3,
+    });
+  }
+  return cycles;
 }
 
 export function isOperationalDate(
@@ -1951,6 +2360,7 @@ export function buildStarterTasksForStages(params: {
   clientId: number;
   clientName: string;
   planTier: ClientPlanTier;
+  slotCode?: SlotCode | string | null;
   stages: Array<{ stageKey: string; label: string; sortOrder: number }>;
   baseStartDate: string;
   assignedUserId: number | null;
@@ -1963,6 +2373,7 @@ export function buildStarterTasksForStages(params: {
     clientId,
     clientName,
     planTier,
+    slotCode = null,
     stages,
     baseStartDate,
     assignedUserId,
@@ -2552,6 +2963,8 @@ export function buildStarterTasksForStages(params: {
       productionStartDate: cleanStart,
       assignedUserId,
       createdBy,
+      slotCode,
+      planTier,
       sundayExceptionAllowed,
       holidayDates,
     });
@@ -2562,8 +2975,10 @@ export function buildStarterTasksForStages(params: {
 }
 
 /**
- * Computes the 4 sequential Content-Writer-only milestones for the T-1 week
- * Content Cycle immediately preceding `productionStartDate`.
+ * Computes the 3 sequential Content-Writer-only milestones for the T-1 week
+ * Content Cycle immediately preceding `productionStartDate`:
+ * - S1 (and S1_S2/default): Content Prep (Tue), Content Approval (Thu), Final Approval & Handover (Fri)
+ * - S2: Content Prep (Thu), Content Approval (Fri), Final Approval & Handover (Sat)
  */
 export function buildContentCycleTasks(params: {
   clientId: number;
@@ -2571,6 +2986,8 @@ export function buildContentCycleTasks(params: {
   productionStartDate: string;
   assignedUserId: number | null;
   createdBy: number;
+  slotCode?: SlotCode | string | null;
+  planTier?: ClientPlanTier | string | null;
   sundayExceptionAllowed?: boolean;
   holidayDates?: readonly string[] | null;
 }) {
@@ -2580,6 +2997,8 @@ export function buildContentCycleTasks(params: {
     productionStartDate,
     assignedUserId,
     createdBy,
+    slotCode = null,
+    planTier = null,
     sundayExceptionAllowed = false,
     holidayDates = null,
   } = params;
@@ -2591,25 +3010,33 @@ export function buildContentCycleTasks(params: {
   const opDay = (candidate: string) =>
     proposeNextValidOperationalDate(candidate, opOpts).suggestedDate;
 
-  const prepProd = opDay(mon); // T-1 Mon
-  const prepExec = opDay(addDaysYmd(mon, 1)); // T-1 Tue
-  const prepAppr = opDay(addDaysYmd(mon, 2)); // T-1 Wed
-  const prepPub = prepAppr;
+  const effectiveSlot =
+    normalizeSlotCode(slotCode, planTier) === "S2" ? "S2" : "S1";
 
-  const revProd = prepAppr; // T-1 Wed
-  const revExec = opDay(addDaysYmd(mon, 3)); // T-1 Thu
-  const revAppr = opDay(addDaysYmd(mon, 4)); // T-1 Fri
-  const revPub = revAppr;
+  const t1Mon = opDay(mon);
+  const t1Tue = opDay(addDaysYmd(mon, 1));
+  const t1Wed = opDay(addDaysYmd(mon, 2));
+  const t1Thu = opDay(addDaysYmd(mon, 3));
+  const t1Fri = opDay(addDaysYmd(mon, 4));
+  const t1Sat = opDay(addDaysYmd(mon, 5));
+  const prodWk1Mon = opDay(cleanProdStart);
 
-  const finalProd = revExec; // T-1 Thu
-  const finalExec = revAppr; // T-1 Fri EOD
-  const finalAppr = opDay(addDaysYmd(mon, 5)); // T-1 Sat AM
-  const finalPub = finalAppr;
+  // S1: Content Prep (Tue), Content Approval (Thu), Final Approval & Handover (Fri)
+  // S2: Content Prep (Thu), Content Approval (Fri), Final Approval & Handover (Sat)
+  const prepProd = effectiveSlot === "S2" ? t1Wed : t1Mon;
+  const prepExec = effectiveSlot === "S2" ? t1Thu : t1Tue;
+  const prepAppr = effectiveSlot === "S2" ? t1Fri : t1Wed;
+  const prepPub = effectiveSlot === "S2" ? t1Sat : t1Thu;
 
-  const handProd = finalExec; // T-1 Fri
-  const handExec = prepWindow?.endDate ?? finalAppr; // T-1 Sat
-  const handAppr = handExec;
-  const handPub = opDay(cleanProdStart); // Prod Wk 1 Mon handover anchor
+  const revProd = effectiveSlot === "S2" ? t1Wed : t1Wed;
+  const revExec = effectiveSlot === "S2" ? t1Fri : t1Thu;
+  const revAppr = effectiveSlot === "S2" ? t1Sat : t1Fri;
+  const revPub = effectiveSlot === "S2" ? prodWk1Mon : t1Sat;
+
+  const handProd = effectiveSlot === "S2" ? t1Thu : t1Wed;
+  const handExec = effectiveSlot === "S2" ? t1Sat : t1Fri;
+  const handAppr = effectiveSlot === "S2" ? opDay(addDaysYmd(mon, 6)) : t1Sat;
+  const handPub = prodWk1Mon;
 
   const createdTimestamp = new Date().toISOString();
   const baseAudit: TaskAuditEntry = {
@@ -2617,7 +3044,7 @@ export function buildContentCycleTasks(params: {
     actorUsername: "system",
     actorRole: "ADMIN",
     action: "CYCLE_GENERATED",
-    reason: `Generated T-1 week Content Cycle (${prepWindow?.label ?? `${mon} – ${handExec}`}) ahead of Production & Scheduling Cycle (${cleanProdStart}).`,
+    reason: `Generated T-1 week Content Cycle [${effectiveSlot}] (${prepWindow?.label ?? `${mon} – ${handExec}`}) ahead of Production & Scheduling Cycle (${cleanProdStart}).`,
     delayAttribution: "NONE",
   };
 
@@ -2625,9 +3052,11 @@ export function buildContentCycleTasks(params: {
     {
       clientId,
       assignedUserId,
-      title: `Content Preparation — ${clientName}`,
+      title: `Content Prep [${effectiveSlot}] — ${clientName}`,
       description:
-        "Content Cycle (T-1 Wk Mon–Wed): Draft monthly content plan, reel scripts, captions, hooks, and creative briefs.",
+        effectiveSlot === "S2"
+          ? "Content Cycle Slot S2 (T-1 Wk Thu): Draft monthly content plan, reel scripts, captions, hooks, and creative briefs."
+          : "Content Cycle Slot S1 (T-1 Wk Tue): Draft monthly content plan, reel scripts, captions, hooks, and creative briefs.",
       weekNumber: 0,
       contentType: "Content Plan",
       stageKey: "CONTENT_PREPARATION",
@@ -2639,7 +3068,7 @@ export function buildContentCycleTasks(params: {
       dependsOnStageKey: null,
       productionCategory: "MONTHLY_SHOOT" as const,
       waveType: "MONTHLY_PLAN" as const,
-      estimatedHours: 6,
+      estimatedHours: 4,
       shootLocation: null,
       equipmentRequired: null,
       isPieceWork: false,
@@ -2665,9 +3094,11 @@ export function buildContentCycleTasks(params: {
     {
       clientId,
       assignedUserId,
-      title: `Internal & Client Approval Window — ${clientName}`,
+      title: `Content Approval [${effectiveSlot}] — ${clientName}`,
       description:
-        "Content Cycle (T-1 Wk Thu–Fri): Non-blocking internal review and client feedback window on drafted content plan.",
+        effectiveSlot === "S2"
+          ? "Content Cycle Slot S2 (T-1 Wk Fri): Non-blocking internal review and client feedback approval window."
+          : "Content Cycle Slot S1 (T-1 Wk Thu): Non-blocking internal review and client feedback approval window (S1/S2 Thursday overlap allowed).",
       weekNumber: 0,
       contentType: "Approval Window",
       stageKey: "CONTENT_CONFIRMATION",
@@ -2705,53 +3136,15 @@ export function buildContentCycleTasks(params: {
     {
       clientId,
       assignedUserId,
-      title: `Final Approval Date — ${clientName}`,
+      title: `Final Approval & Handover [${effectiveSlot}] — ${clientName}`,
       description:
-        "Content Cycle (T-1 Wk Fri EOD / Sat AM): Internal Admin/lead final sign-off locking the Content Cycle plan.",
-      weekNumber: 0,
-      contentType: "Final Sign-Off",
-      stageKey: "CONTENT_CONFIRMATION",
-      stageOrder: 3,
-      cycleType: "CONTENT_CYCLE" as const,
-      operationalTrack: "CONTENT_STRATEGY" as const,
-      cadenceSlot: "CONTENT_CYCLE_FINAL_APPROVAL" as const,
-      requiredRole: "CONTENT_WRITER" as const,
-      dependsOnStageKey: null,
-      productionCategory: "MONTHLY_SHOOT" as const,
-      waveType: "MONTHLY_PLAN" as const,
-      estimatedHours: 2,
-      shootLocation: null,
-      equipmentRequired: null,
-      isPieceWork: false,
-      subActivities: null,
-      scheduleDate: finalExec,
-      productionDeadline: finalProd,
-      executionDate: finalExec,
-      approvalDueDate: finalAppr,
-      approvalType: "CONTENT_CYCLE_FINAL",
-      approverRole: "ADMIN",
-      publishDate: finalPub,
-      finalOutStatus: "NOT_READY" as const,
-      isClientVisible: false,
-      isAdminVerified: false,
-      exceptionStatus: null,
-      delayAttribution: "NONE" as const,
-      versionNumber: 1,
-      calendarColorState: "HAVENT_INITIATED" as const,
-      executionStatus: "HAVENT_INITIATED" as const,
-      activityLog: [baseAudit],
-      createdBy,
-    },
-    {
-      clientId,
-      assignedUserId,
-      title: `Handover to Pre-Production & Production Team — ${clientName}`,
-      description:
-        "Content Cycle (T-1 Wk Sat): Finalized scripts, briefs, and creative direction handover into Stage 4 Pre-production & Production & Scheduling Cycle Week 1 Monday.",
+        effectiveSlot === "S2"
+          ? "Content Cycle Slot S2 (T-1 Wk Sat): Internal final sign-off and creative direction handover into Stage 4 Pre-production & Production & Scheduling Cycle."
+          : "Content Cycle Slot S1 (T-1 Wk Fri): Internal final sign-off and creative direction handover into Stage 4 Pre-production & Production & Scheduling Cycle.",
       weekNumber: 0,
       contentType: "Production Handover",
       stageKey: "PRE_PRODUCTION",
-      stageOrder: 4,
+      stageOrder: 3,
       cycleType: "CONTENT_CYCLE" as const,
       operationalTrack: "CONTENT_STRATEGY" as const,
       cadenceSlot: "CONTENT_CYCLE_HANDOVER" as const,

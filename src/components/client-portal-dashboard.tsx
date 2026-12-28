@@ -11,6 +11,7 @@ import { SignOutButton } from "@/components/sign-out-button";
 import { ThemeToggle } from "@/components/theme-toggle";
 import {
   buildCrossMonthCycleDates,
+  buildSixMonthRollingCycles,
   formatShortDateLabel,
   getExceptionStatusMeta,
   getProductionCategoryLabel,
@@ -19,6 +20,7 @@ import {
   resolveClientProductionPolicy,
   type ClientPlanTier,
   type ClientProductionPolicy,
+  type ProjectedRollingCycle,
 } from "@/lib/content-rollout";
 
 interface PlanMeta {
@@ -40,6 +42,7 @@ interface ClientSummary {
   planMeta: PlanMeta;
   monthlyPriceInr: number;
   rolloutWeekSlot: number;
+  slotCode?: string | null;
   clientGroup?: string | null;
   operationalFocus?: string | null;
   productionPolicy?: ClientProductionPolicy;
@@ -48,6 +51,7 @@ interface ClientSummary {
   sundayExceptionAllowed?: boolean;
   holidayDates?: string[];
   cycleStatus?: string | null;
+  isPortalVisible?: boolean;
 }
 
 interface ContentItem {
@@ -148,6 +152,8 @@ interface MonthlyPlan {
 
 interface OverviewResponse {
   client: ClientSummary;
+  portalDisabledByAdmin?: boolean;
+  sixMonthProjection?: ProjectedRollingCycle[];
   contentCycle?: {
     hasExplicitRange: boolean;
     startDate: string | null;
@@ -251,6 +257,7 @@ export default function ClientPortalDashboard({
   const [calendarMode, setCalendarMode] = useState<"cycle" | "month">(
     hasInitialCycle ? "cycle" : "month"
   );
+  const [selectedCycleMonthIdx, setSelectedCycleMonthIdx] = useState(0);
   const [selectedDate, setSelectedDate] = useState<string>(() => {
     if (hasInitialCycle && initialClient.startDate) {
       return initialClient.startDate;
@@ -379,14 +386,68 @@ export default function ClientPortalDashboard({
     return cells;
   }, [year, month]);
 
+  const sixMonthCycles = useMemo(() => {
+    if (overview?.portalDisabledByAdmin || client.isPortalVisible === false) {
+      return [];
+    }
+    if (overview?.sixMonthProjection && overview.sixMonthProjection.length > 0) {
+      return overview.sixMonthProjection;
+    }
+    return buildSixMonthRollingCycles(
+      overview?.contentCycle?.startDate ?? client.startDate,
+      {
+        slotCode: client.slotCode,
+        planTier: client.planTier,
+        sundayExceptionAllowed: Boolean(client.sundayExceptionAllowed),
+        holidayDates: client.holidayDates ?? [],
+        months: 6,
+      }
+    );
+  }, [overview, client]);
+
+  const activeProjectedCycle =
+    sixMonthCycles[selectedCycleMonthIdx] ?? sixMonthCycles[0] ?? null;
+
   const hasExplicitCycle = Boolean(
     overview?.contentCycle?.hasExplicitRange ||
       (client.startDate && client.endDate)
   );
   const effectiveCycleStart =
-    overview?.contentCycle?.startDate ?? client.startDate ?? null;
+    activeProjectedCycle?.startDate ??
+    overview?.contentCycle?.startDate ??
+    client.startDate ??
+    null;
   const effectiveCycleEnd =
-    overview?.contentCycle?.endDate ?? client.endDate ?? null;
+    activeProjectedCycle?.endDate ??
+    overview?.contentCycle?.endDate ??
+    client.endDate ??
+    null;
+
+  const projectedMarkersByDate = useMemo(() => {
+    const map = new Map<
+      string,
+      Array<{ label: string; phase: "CONTENT" | "PRODUCTION"; cycleNumber: number }>
+    >();
+    for (const cyc of sixMonthCycles) {
+      for (const m of cyc.contentMilestones) {
+        const list = map.get(m.date) ?? [];
+        list.push({
+          label: m.label,
+          phase: "CONTENT",
+          cycleNumber: cyc.cycleNumber,
+        });
+        map.set(m.date, list);
+      }
+      const startList = map.get(cyc.startDate) ?? [];
+      startList.push({
+        label: `Cycle M${cyc.cycleNumber} Start`,
+        phase: "PRODUCTION",
+        cycleNumber: cyc.cycleNumber,
+      });
+      map.set(cyc.startDate, startList);
+    }
+    return map;
+  }, [sixMonthCycles]);
 
   const itemsByDate = useMemo(() => {
     const map = new Map<string, ContentItem[]>();
@@ -607,6 +668,15 @@ export default function ClientPortalDashboard({
         )}
 
         {/* High-Level Production Progress & Admin-Approved Final Out Sign-Off */}
+        {(overview?.portalDisabledByAdmin || client.isPortalVisible === false) && (
+          <section className="rounded-2xl border border-amber-300 bg-amber-50 p-5 text-xs text-amber-950">
+            <p className="font-bold">Client Portal View Paused by Account Admin</p>
+            <p className="mt-1">
+              Your workspace schedule and deliverable visibility are currently hidden by your Bannerman account administrator.
+            </p>
+          </section>
+        )}
+
         {overview?.productionProgress && (
           <section className="space-y-4 rounded-2xl border border-slate-200/80 bg-white p-5 sm:p-6 shadow-[0_4px_20px_rgba(15,23,42,0.05)]">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
@@ -768,17 +838,79 @@ export default function ClientPortalDashboard({
 
             {calendarMode === "cycle" && hasExplicitCycle ? (
               <div className="mt-4 space-y-3">
-                {overview?.contentCycle?.week3HandoverWindow && (
+                {sixMonthCycles.length > 0 && (
+                  <div className="rounded-xl border border-[#4C499E]/20 bg-[#F8F9FC] p-3">
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-[#4C499E]">
+                        6-Month Rolling Schedule ({sixMonthCycles.length} Cycles · Mon–Sun)
+                      </span>
+                      <span className="text-[11px] text-[#525B6E]">
+                        Includes linked T-1 Content Cycle prep windows
+                      </span>
+                    </div>
+                    <div className="grid gap-1.5 sm:grid-cols-3 lg:grid-cols-6">
+                      {sixMonthCycles.map((cyc, idx) => {
+                        const isActive = idx === selectedCycleMonthIdx;
+                        return (
+                          <button
+                            key={cyc.cycleNumber}
+                            type="button"
+                            onClick={() => {
+                              setSelectedCycleMonthIdx(idx);
+                              setSelectedDate(cyc.startDate);
+                            }}
+                            className={`rounded-lg border px-2 py-1.5 text-left text-[10px] transition ${
+                              isActive
+                                ? "border-[#4C499E] bg-[#4C499E] text-white"
+                                : "border-slate-200 bg-white text-[#1E2433] hover:border-[#4C499E]/50"
+                            }`}
+                          >
+                            <div className="font-bold">Month {cyc.cycleNumber}</div>
+                            <div className="truncate">{cyc.timelineLabel}</div>
+                            <div className="truncate text-[9px] opacity-80">
+                              T-1: {cyc.t1Label}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {activeProjectedCycle && (
+                  <div className="rounded-xl border border-violet-200 bg-violet-50/60 px-3.5 py-2.5 text-xs text-violet-900">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        <strong>Linked T-1 Content Cycle (Month {activeProjectedCycle.cycleNumber}):</strong>{" "}
+                        {activeProjectedCycle.t1Label}
+                      </span>
+                      <span className="text-[11px] font-semibold">
+                        {activeProjectedCycle.contentMilestones
+                          .map((m) => `${m.label}: ${formatShortDateLabel(m.date)}`)
+                          .join(" · ")}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {(activeProjectedCycle?.week3HandoverWindow ??
+                  overview?.contentCycle?.week3HandoverWindow) && (
                   <div className="rounded-xl border border-[#D8BE18]/50 bg-[#D8BE18]/10 px-3.5 py-2 text-xs text-[#7A6600]">
                     <strong>Week 3 Milestone:</strong> Monthly Performance
                     Analytical Report &amp; Upcoming Monthly Content Plan
                     Handover (
                     {formatShortDateLabel(
-                      overview.contentCycle.week3HandoverWindow.startDate
+                      (
+                        activeProjectedCycle?.week3HandoverWindow ??
+                        overview!.contentCycle!.week3HandoverWindow!
+                      ).startDate
                     )}{" "}
                     –{" "}
                     {formatShortDateLabel(
-                      overview.contentCycle.week3HandoverWindow.endDate
+                      (
+                        activeProjectedCycle?.week3HandoverWindow ??
+                        overview!.contentCycle!.week3HandoverWindow!
+                      ).endDate
                     )}
                     )
                   </div>
@@ -955,6 +1087,21 @@ export default function ClientPortalDashboard({
                           +{dayItems.length - 2} more
                         </div>
                       )}
+                      {dayItems.length === 0 &&
+                        (projectedMarkersByDate.get(cell.ymd!) ?? [])
+                          .slice(0, 1)
+                          .map((pm, idx) => (
+                            <div
+                              key={`${pm.label}-${idx}`}
+                              className={`truncate rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+                                pm.phase === "CONTENT"
+                                  ? "bg-violet-50 text-violet-700"
+                                  : "bg-[#EEF2FF] text-[#4C499E]"
+                              }`}
+                            >
+                              [M{pm.cycleNumber}] {pm.label}
+                            </div>
+                          ))}
 
                       {cell.isLastDayOfMonth && (
                         <div

@@ -318,6 +318,13 @@ export function TasksBoard({
       action: string;
       detail: string;
     }>;
+    diagnostics?: {
+      pendingCandidateCount: number;
+      alreadyAssignedCount: number;
+      activeTaskCount: number;
+      eligibleRoleStaffCount: number;
+      emptyStateReason: string | null;
+    };
   } | null>(null);
   const [title, setTitle] = useState("");
   const [productionDeadline, setProductionDeadline] = useState("");
@@ -876,12 +883,22 @@ export function TasksBoard({
         await fetchLatestTasksAndClients();
         router.refresh();
       }
+      const emptyNote = data.diagnostics?.emptyStateReason;
       setFeedback({
-        type: "success",
+        type:
+          (data.assignments ?? []).length === 0 &&
+          (data.handoffs ?? []).length === 0 &&
+          emptyNote
+            ? "success"
+            : "success",
         text:
           action === "SYNC_HANDOFFS"
-            ? `Synced downstream handoffs (${(data.handoffs ?? []).length} updates).`
-            : `${mode === "PREVIEW" ? "Previewed" : "Applied"} auto-scheduler: ${(data.assignments ?? []).length} assignments, ${(data.conflicts ?? []).length} conflicts, ${(data.handoffs ?? []).length} handoffs.`,
+            ? emptyNote
+              ? `Sync Downstream Handoffs: ${emptyNote}`
+              : `Synced downstream handoffs (${(data.handoffs ?? []).length} updates).`
+            : (data.assignments ?? []).length === 0 && emptyNote
+              ? `${mode === "PREVIEW" ? "Preview" : "Scheduler"}: ${emptyNote}`
+              : `${mode === "PREVIEW" ? "Previewed" : "Applied"} auto-scheduler: ${(data.assignments ?? []).length} assignments, ${(data.conflicts ?? []).length} conflicts, ${(data.handoffs ?? []).length} handoffs.`,
       });
     } catch {
       setFeedback({ type: "error", text: "Network error running scheduler." });
@@ -2105,6 +2122,15 @@ export function TasksBoard({
                   ))}
                 </ul>
               )}
+              {(schedulerReport.assignments ?? []).length === 0 &&
+                (schedulerReport.conflicts ?? []).length === 0 &&
+                (schedulerReport.handoffs ?? []).length === 0 && (
+                  <div className="rounded-lg border border-amber-200 bg-amber-50/80 px-3 py-2 text-[11px] text-amber-900">
+                    <strong>Why 0 updates occurred:</strong>{" "}
+                    {schedulerReport.diagnostics?.emptyStateReason ??
+                      "No unassigned active tasks matched current scheduling rules. Create starter tasks via 'Generate & Assign Cycles' or clear an assignee to re-balance."}
+                  </div>
+                )}
             </div>
           )}
         </section>

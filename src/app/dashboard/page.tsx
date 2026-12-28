@@ -84,6 +84,8 @@ async function DashboardContent() {
           contentCycleStartDate: clients.contentCycleStartDate,
           contentCycleEndDate: clients.contentCycleEndDate,
           clientGroup: clients.clientGroup,
+          planTier: clients.planTier,
+          slotCode: clients.slotCode,
           sundayExceptionAllowed: clients.sundayExceptionAllowed,
           holidayDates: clients.holidayDates,
           cycleStatus: clients.cycleStatus,
@@ -114,6 +116,8 @@ async function DashboardContent() {
       ? String(c.contentCycleEndDate).slice(0, 10)
       : null,
     clientGroup: c.clientGroup,
+    planTier: c.planTier,
+    slotCode: c.slotCode,
     sundayExceptionAllowed: Boolean(c.sundayExceptionAllowed),
     holidayDates: Array.isArray(c.holidayDates) ? c.holidayDates : [],
     cycleStatus: c.cycleStatus,

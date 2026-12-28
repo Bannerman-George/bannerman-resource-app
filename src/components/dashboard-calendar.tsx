@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import {
   addDaysYmd,
   buildCrossMonthCycleDates,
+  buildSixMonthRollingCycles,
   EMPLOYEE_ROLE_SCOPE_OPTIONS,
   formatContentCycleRange,
   formatShortDateLabel,
@@ -37,6 +38,8 @@ export interface DashboardCalendarClient {
   contentCycleStartDate?: string | null;
   contentCycleEndDate?: string | null;
   clientGroup?: string | null;
+  planTier?: string | null;
+  slotCode?: string | null;
   sundayExceptionAllowed?: boolean;
   holidayDates?: string[];
   cycleStatus?: string | null;
@@ -177,6 +180,7 @@ export function DashboardCalendar({
   const [selectedCycleClientId, setSelectedCycleClientId] = useState<number>(
     cycleClients[0]?.id ?? 0
   );
+  const [projectedCycleIndex, setProjectedCycleIndex] = useState<number>(0);
   const effectiveCycleClient = useMemo(
     () =>
       cycleClients.find((c) => c.id === selectedCycleClientId) ??
@@ -184,6 +188,20 @@ export function DashboardCalendar({
       null,
     [cycleClients, selectedCycleClientId]
   );
+
+  const sixMonthCycles = useMemo(() => {
+    if (!effectiveCycleClient?.startDate) return [];
+    return buildSixMonthRollingCycles(effectiveCycleClient.startDate, {
+      slotCode: effectiveCycleClient.slotCode,
+      planTier: effectiveCycleClient.planTier,
+      sundayExceptionAllowed: Boolean(effectiveCycleClient.sundayExceptionAllowed),
+      holidayDates: effectiveCycleClient.holidayDates ?? [],
+      months: 6,
+    });
+  }, [effectiveCycleClient]);
+
+  const activeProjectedCycle =
+    sixMonthCycles[projectedCycleIndex] ?? sixMonthCycles[0] ?? null;
 
   if (prevTasksProp !== tasks) {
     setPrevTasksProp(tasks);
@@ -413,17 +431,17 @@ export function DashboardCalendar({
   }, [liveTasks, viewMode, effectiveCycleClient]);
 
   const cycleWeeks = useMemo(() => {
-    if (
-      viewMode !== "cycle" ||
-      !effectiveCycleClient?.startDate ||
-      !effectiveCycleClient?.endDate
-    ) {
+    if (viewMode !== "cycle" || !effectiveCycleClient) {
       return [];
     }
-    const allDates = buildCrossMonthCycleDates(
-      effectiveCycleClient.startDate,
-      effectiveCycleClient.endDate
-    );
+    const targetStart =
+      activeProjectedCycle?.startDate ?? effectiveCycleClient.startDate;
+    const targetEnd =
+      activeProjectedCycle?.endDate ?? effectiveCycleClient.endDate;
+    if (!targetStart || !targetEnd) {
+      return [];
+    }
+    const allDates = buildCrossMonthCycleDates(targetStart, targetEnd);
     const weeks: Array<{
         weekNumber: number;
         days: Array<{
@@ -462,24 +480,28 @@ export function DashboardCalendar({
       });
     }
     return weeks;
-  }, [viewMode, effectiveCycleClient, tasksByDate]);
+  }, [viewMode, effectiveCycleClient, activeProjectedCycle, tasksByDate]);
 
   const prepCycleBand = useMemo(() => {
-    if (viewMode !== "cycle" || !effectiveCycleClient?.startDate) {
+    if (viewMode !== "cycle" || !effectiveCycleClient) {
       return null;
     }
-    const prep = getContentPrepCycleWindow(effectiveCycleClient.startDate, {
+    const targetStart =
+      activeProjectedCycle?.startDate ?? effectiveCycleClient.startDate;
+    if (!targetStart) return null;
+    const prep = getContentPrepCycleWindow(targetStart, {
       sundayExceptionAllowed: Boolean(effectiveCycleClient.sundayExceptionAllowed),
       holidayDates: effectiveCycleClient.holidayDates ?? [],
     });
     if (!prep) return null;
     const rawDays = buildCrossMonthCycleDates(
       prep.startDate,
-      addDaysYmd(effectiveCycleClient.startDate, -1)
+      addDaysYmd(targetStart, -1)
     );
     const holidays = effectiveCycleClient.holidayDates ?? [];
     return {
       ...prep,
+      milestones: activeProjectedCycle?.contentMilestones ?? [],
       days: rawDays.map((dateKey) => {
         const isHoliday = holidays.includes(dateKey);
         const opCheck = isOperationalDate(dateKey, {
@@ -498,14 +520,57 @@ export function DashboardCalendar({
         };
       }),
     };
-  }, [viewMode, effectiveCycleClient, tasksByDate]);
+  }, [viewMode, effectiveCycleClient, activeProjectedCycle, tasksByDate]);
+
+  const projectedMarkersByDate = useMemo(() => {
+    const map = new Map<
+      string,
+      Array<{ label: string; phase: "CONTENT" | "PRODUCTION"; cycleNumber: number; clientName: string }>
+    >();
+    const sourceClients =
+      viewMode === "cycle" && effectiveCycleClient
+        ? [effectiveCycleClient]
+        : cycleClients;
+    for (const c of sourceClients) {
+      const cycles = buildSixMonthRollingCycles(c.startDate, {
+        slotCode: c.slotCode,
+        planTier: c.planTier,
+        sundayExceptionAllowed: Boolean(c.sundayExceptionAllowed),
+        holidayDates: c.holidayDates ?? [],
+        months: 6,
+      });
+      for (const cyc of cycles) {
+        for (const m of cyc.contentMilestones) {
+          const list = map.get(m.date) ?? [];
+          list.push({
+            label: m.label,
+            phase: "CONTENT",
+            cycleNumber: cyc.cycleNumber,
+            clientName: c.name,
+          });
+          map.set(m.date, list);
+        }
+        const startList = map.get(cyc.startDate) ?? [];
+        startList.push({
+          label: `Prod Cycle M${cyc.cycleNumber} Start`,
+          phase: "PRODUCTION",
+          cycleNumber: cyc.cycleNumber,
+          clientName: c.name,
+        });
+        map.set(cyc.startDate, startList);
+      }
+    }
+    return map;
+  }, [viewMode, effectiveCycleClient, cycleClients]);
 
   const week3Window = useMemo(
     () =>
-      effectiveCycleClient?.startDate
-        ? getWeek3HandoverWindow(effectiveCycleClient.startDate)
-        : null,
-    [effectiveCycleClient]
+      activeProjectedCycle
+        ? activeProjectedCycle.week3HandoverWindow
+        : effectiveCycleClient?.startDate
+          ? getWeek3HandoverWindow(effectiveCycleClient.startDate)
+          : null,
+    [activeProjectedCycle, effectiveCycleClient]
   );
 
   const clientsInWeek3Today = useMemo(() => {
@@ -721,12 +786,63 @@ export function DashboardCalendar({
         <div className="lg:col-span-2">
           {viewMode === "cycle" && effectiveCycleClient ? (
             <div className="space-y-3">
+              {sixMonthCycles.length > 0 && (
+                <div className="rounded-xl border border-[#4C499E]/20 bg-[#F8F9FC] p-3">
+                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-[#4C499E]">
+                      6-Month Rolling Projection ({effectiveCycleClient.name} · Slot {activeProjectedCycle?.slotTag ?? "S1"})
+                    </span>
+                    <span className="text-[11px] text-[#525B6E]">
+                      28-day Mon–Sun boundary · T-1 Content Cycle linked
+                    </span>
+                  </div>
+                  <div className="grid gap-1.5 sm:grid-cols-3 lg:grid-cols-6">
+                    {sixMonthCycles.map((cyc, idx) => {
+                      const active = idx === (activeProjectedCycle ? cyc.cycleNumber === activeProjectedCycle.cycleNumber ? idx : -1 : 0);
+                      return (
+                        <button
+                          key={cyc.cycleNumber}
+                          type="button"
+                          onClick={() => {
+                            setProjectedCycleIndex(idx);
+                            setSelectedDateKey(cyc.startDate);
+                          }}
+                          className={`rounded-lg border px-2 py-1.5 text-left text-[10px] transition ${
+                            active
+                              ? "border-[#4C499E] bg-[#4C499E] text-white shadow-xs"
+                              : "border-slate-200 bg-white text-[#1E2433] hover:border-[#4C499E]/50"
+                          }`}
+                        >
+                          <div className="font-bold">
+                            Month {cyc.cycleNumber}
+                          </div>
+                          <div className="truncate opacity-90">
+                            {cyc.timelineLabel}
+                          </div>
+                          <div className="truncate text-[9px] opacity-80">
+                            T-1: {cyc.t1Label}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {week3Window && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#D8BE18]/50 bg-[#D8BE18]/10 px-3.5 py-2 text-xs text-[#7A6600]">
                   <span>
-                    <strong>Production &amp; Scheduling Cycle:</strong>{" "}
-                    {formatShortDateLabel(effectiveCycleClient.startDate)} –{" "}
-                    {formatShortDateLabel(effectiveCycleClient.endDate)}
+                    <strong>
+                      Production &amp; Scheduling Cycle
+                      {activeProjectedCycle ? ` (Month ${activeProjectedCycle.cycleNumber})` : ""}:
+                    </strong>{" "}
+                    {formatShortDateLabel(
+                      activeProjectedCycle?.startDate ?? effectiveCycleClient.startDate
+                    )}{" "}
+                    –{" "}
+                    {formatShortDateLabel(
+                      activeProjectedCycle?.endDate ?? effectiveCycleClient.endDate
+                    )}
                   </span>
                   <span>
                     <strong>Week 3 Analytics &amp; Monthly Plan Handover:</strong>{" "}
@@ -1019,10 +1135,25 @@ export function DashboardCalendar({
                                 : "bg-[#F8F9FC] text-[#525B6E]"
                         }`}
                       >
-                        {task.isPieceWork ? "[PW] " : ""}
+                        {task.cycleType === "CONTENT_CYCLE" ? "[CC] " : task.isPieceWork ? "[PW] " : ""}
                         {task.title} · {task.clientName}
                       </div>
                     ))}
+                    {cell.dayTasks.length === 0 &&
+                      (projectedMarkersByDate.get(cell.dateKey) ?? [])
+                        .slice(0, 1)
+                        .map((m, mIdx) => (
+                          <div
+                            key={`${m.clientName}-${mIdx}`}
+                            className={`truncate rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+                              m.phase === "CONTENT"
+                                ? "bg-violet-50 text-violet-700"
+                                : "bg-[#EEF2FF] text-[#4C499E]"
+                            }`}
+                          >
+                            [M{m.cycleNumber}] {m.label} · {m.clientName}
+                          </div>
+                        ))}
                     {cell.dayTasks.length > 2 && (
                       <div className="text-[10px] font-semibold text-[#4C499E]">
                         +{cell.dayTasks.length - 2} more

@@ -99,6 +99,14 @@ export interface StaffWeekUtilization {
   taskCount: number;
 }
 
+export interface SchedulerDiagnostics {
+  pendingCandidateCount: number;
+  alreadyAssignedCount: number;
+  activeTaskCount: number;
+  eligibleRoleStaffCount: number;
+  emptyStateReason: string | null;
+}
+
 export interface AutoScheduleResult {
   mode: "PREVIEW" | "APPLY";
   generatedTaskCount: number;
@@ -106,6 +114,7 @@ export interface AutoScheduleResult {
   conflicts: AutoConflictItem[];
   handoffs: DownstreamHandoffEvent[];
   staffUtilization: StaffWeekUtilization[];
+  diagnostics?: SchedulerDiagnostics;
 }
 
 function userHasScope(
@@ -246,8 +255,16 @@ export async function wireClientStageDependencies(
 
   for (const t of clientTasks) {
     if (t.cycleType !== "CONTENT_CYCLE" || t.prerequisiteTaskId) continue;
-    const depSlot = t.cadenceSlot ? contentCyclePrereqBySlot[t.cadenceSlot] : undefined;
-    const prereqId = depSlot ? latestBySlot.get(depSlot) : undefined;
+    const prereqId =
+      t.cadenceSlot === "CONTENT_CYCLE_HANDOVER"
+        ? (latestBySlot.get("CONTENT_CYCLE_FINAL_APPROVAL") ??
+          latestBySlot.get("CONTENT_CYCLE_REVIEW_WINDOW"))
+        : (() => {
+            const depSlot = t.cadenceSlot
+              ? contentCyclePrereqBySlot[t.cadenceSlot]
+              : undefined;
+            return depSlot ? latestBySlot.get(depSlot) : undefined;
+          })();
     if (prereqId && prereqId !== t.id) {
       await txOrDb
         .update(calendarTasks)
@@ -486,6 +503,8 @@ export async function syncDownstreamHandoffs(params: {
       productionStartDate: prodStartYmd,
       assignedUserId: null,
       createdBy: 0,
+      slotCode: client.slotCode,
+      planTier: client.planTier,
       sundayExceptionAllowed: Boolean(client.sundayExceptionAllowed),
       holidayDates: Array.isArray(client.holidayDates) ? client.holidayDates : [],
     });
@@ -704,6 +723,7 @@ export async function runMultiClientAutoScheduler(params: {
         clientId: c.id,
         clientName: c.name,
         planTier: c.planTier,
+        slotCode: c.slotCode,
         stages: effectiveStages,
         baseStartDate: cycleStart,
         assignedUserId: null,
@@ -1199,7 +1219,9 @@ export async function runMultiClientAutoScheduler(params: {
       const dayHrs = taskActionYmd
         ? (userDayHours.get(`${u.id}:${taskActionYmd}`) ?? 0)
         : 0;
-      const dayRatio = (dayHrs + taskHours) / dailyCap;
+      // Intentionally allow S1/S2 Thursday Content Writer overlaps in T-1 Content Cycle without daily penalty
+      const dayRatio =
+        task.cycleType === "CONTENT_CYCLE" ? 0 : (dayHrs + taskHours) / dailyCap;
       const continuity =
         clientAssignmentSet.has(`${task.clientId}:${u.id}`) ||
         clientUserAssignedTaskSet.has(`${task.clientId}:${u.id}`);
@@ -1386,6 +1408,37 @@ export async function runMultiClientAutoScheduler(params: {
     }
   }
 
+  const scopedActiveTasks = allTasks.filter((t) => {
+    if (t.exceptionStatus === "CANCELLED" || t.executionStatus === "COMPLETE") {
+      return false;
+    }
+    if (targetClientSet && !targetClientSet.has(t.clientId)) return false;
+    const c = clientById.get(t.clientId);
+    return Boolean(c && !c.isArchived && c.cycleStatus !== "CLOSED");
+  });
+  const alreadyAssignedCount = scopedActiveTasks.filter(
+    (t) => t.assignedUserId !== null
+  ).length;
+
+  let emptyStateReason: string | null = null;
+  if (assignments.length === 0) {
+    if (scopedActiveTasks.length === 0) {
+      emptyStateReason =
+        action === "GENERATE_CYCLES_AND_ASSIGN"
+          ? "No active open client cycles found without existing tasks (or all client workflows already have active tasks)."
+          : "No active tasks exist yet for this client filter. Click 'Generate & Assign Cycles' or add starter/custom tasks first.";
+    } else if (pendingTasks.length === 0 && alreadyAssignedCount > 0) {
+      emptyStateReason = `0 unassigned tasks remaining — all ${alreadyAssignedCount} active task(s) in scope already have assigned owners.`;
+    } else if (candidates.length === 0) {
+      emptyStateReason =
+        "No active internal staff accounts exist to receive auto-assignments. Activate staff accounts and assign their roles in /admin.";
+    } else if (conflicts.length > 0) {
+      emptyStateReason = `0 assignments could be confirmed because all ${pendingTasks.length} pending task(s) hit scheduling, capacity, or role-scope conflicts (${conflicts.length} flagged below).`;
+    } else {
+      emptyStateReason = "No eligible unassigned tasks matched current scheduling rules.";
+    }
+  }
+
   return {
     mode: params.mode,
     generatedTaskCount,
@@ -1393,6 +1446,13 @@ export async function runMultiClientAutoScheduler(params: {
     conflicts,
     handoffs,
     staffUtilization,
+    diagnostics: {
+      pendingCandidateCount: pendingTasks.length,
+      alreadyAssignedCount,
+      activeTaskCount: scopedActiveTasks.length,
+      eligibleRoleStaffCount: candidates.length,
+      emptyStateReason,
+    },
   };
 }
 
