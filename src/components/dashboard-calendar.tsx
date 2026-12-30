@@ -21,6 +21,7 @@ import {
   getExecutionStatusMeta,
   getOperationalTrackMeta,
   getProductionCategoryLabel,
+  getShortAbstractPhaseLabel,
   getUtcDayOfWeek,
   getWeek3HandoverWindow,
   getWeekdayNameUtc,
@@ -498,6 +499,206 @@ export function DashboardCalendar({
     ]
   );
 
+  const monthPrefix = `${viewYear}-${String(viewMonth + 1).padStart(2, "0")}`;
+
+  const monthAbstractsByDate = useMemo(() => {
+    interface MonthAbstractEntry {
+      key: string;
+      dateKey: string;
+      clientId: number;
+      clientName: string;
+      groupSlotTag: string | null;
+      phase: "PRODUCTION" | "CONTENT";
+      shortLabel: string;
+      count: number;
+      isPieceWork: boolean;
+      hasRisk: boolean;
+      isProjected: boolean;
+      cycleMonthIndex: number;
+    }
+    const map = new Map<string, MonthAbstractEntry[]>();
+    if (viewMode !== "month") return map;
+
+    const bucketMap = new Map<string, MonthAbstractEntry>();
+    const coveredByRealKey = new Set<string>();
+
+    const sourceClients = effectiveCycleClient
+      ? [effectiveCycleClient]
+      : cycleClients;
+    const allowedClientIds = effectiveCycleClient
+      ? new Set([effectiveCycleClient.id])
+      : null;
+
+    const resolveCycleIdxForDate = (
+      clientId: number,
+      dateKey: string
+    ): number => {
+      const cMeta = clientMetaMap.get(clientId);
+      if (!cMeta?.startDate) return 0;
+      const cycles = buildSixMonthRollingCycles(cMeta.startDate, {
+        clientGroup: cMeta.clientGroup,
+        rolloutWeekSlot: cMeta.rolloutWeekSlot,
+        slotCode: cMeta.slotCode,
+        planTier: cMeta.planTier,
+        sundayExceptionAllowed: Boolean(cMeta.sundayExceptionAllowed),
+        holidayDates: cMeta.holidayDates ?? [],
+        months: 6,
+      });
+      const idx = cycles.findIndex(
+        (cyc) =>
+          (dateKey >= cyc.startDate && dateKey <= cyc.endDate) ||
+          (dateKey >= cyc.t1StartDate && dateKey <= cyc.t1EndDate)
+      );
+      return idx >= 0 ? idx : 0;
+    };
+
+    for (const task of liveTasks) {
+      if (allowedClientIds && !allowedClientIds.has(task.clientId)) continue;
+      if (isContentPreparationTask(task) && !isContentCycleTask(task)) {
+        continue;
+      }
+      const dateKey = getCalendarDisplayDateForTask(task, "INTERNAL").slice(0, 10);
+      if (!dateKey.startsWith(monthPrefix)) continue;
+
+      const isContent = isContentCycleTask(task);
+      const phase: "PRODUCTION" | "CONTENT" = isContent ? "CONTENT" : "PRODUCTION";
+      const shortLabel = isContent
+        ? "T-1 Plan"
+        : getShortAbstractPhaseLabel(task);
+      const bucketKey = `${dateKey}::${task.clientId}::${phase}::${shortLabel}`;
+      coveredByRealKey.add(`${dateKey}::${task.clientId}::${phase}::${shortLabel}`);
+      if (phase === "CONTENT") {
+        coveredByRealKey.add(`${dateKey}::${task.clientId}::CONTENT::T-1 Plan`);
+      }
+
+      const existing = bucketMap.get(bucketKey);
+      const taskRisk = Boolean(
+        task.isAtRisk || task.exceptionStatus === "OVERDUE"
+      );
+      const taskPw = Boolean(task.isPieceWork);
+      if (existing) {
+        existing.count += 1;
+        existing.hasRisk = existing.hasRisk || taskRisk;
+        existing.isPieceWork = existing.isPieceWork || taskPw;
+      } else {
+        bucketMap.set(bucketKey, {
+          key: bucketKey,
+          dateKey,
+          clientId: task.clientId,
+          clientName: task.clientName,
+          groupSlotTag: getTaskGroupSlotTag(task),
+          phase,
+          shortLabel,
+          count: 1,
+          isPieceWork: taskPw,
+          hasRisk: taskRisk,
+          isProjected: false,
+          cycleMonthIndex: resolveCycleIdxForDate(task.clientId, dateKey),
+        });
+      }
+    }
+
+    const seenClientIds = new Set<number>();
+    for (const c of sourceClients) {
+      if (seenClientIds.has(c.id)) continue;
+      seenClientIds.add(c.id);
+      const gsTag = formatShortGroupSlotTag(c.clientGroup, c.slotCode, c.planTier);
+      const cycles = buildSixMonthRollingCycles(c.startDate, {
+        clientGroup: c.clientGroup,
+        rolloutWeekSlot: c.rolloutWeekSlot,
+        slotCode: c.slotCode,
+        planTier: c.planTier,
+        sundayExceptionAllowed: Boolean(c.sundayExceptionAllowed),
+        holidayDates: c.holidayDates ?? [],
+        months: 6,
+      });
+
+      for (const cyc of cycles) {
+        const cycleIdx = Math.max(0, cyc.cycleNumber - 1);
+        for (const pm of cyc.productionMilestones) {
+          if (!pm.date.startsWith(monthPrefix)) continue;
+          const shortLabel =
+            pm.key === "S1_SHOOT" || pm.key === "S2_SHOOT"
+              ? "Shoot"
+              : pm.key === "S1_EDIT" || pm.key === "S2_EDIT"
+                ? "Edit"
+                : pm.key === "FRI_PW" || pm.key === "SAT_PW"
+                  ? "Piece-Work"
+                  : "Rollout";
+          if (
+            coveredByRealKey.has(`${pm.date}::${c.id}::PRODUCTION::${shortLabel}`)
+          ) {
+            continue;
+          }
+          const bucketKey = `${pm.date}::${c.id}::PRODUCTION::${shortLabel}::proj`;
+          if (bucketMap.has(bucketKey)) continue;
+          bucketMap.set(bucketKey, {
+            key: bucketKey,
+            dateKey: pm.date,
+            clientId: c.id,
+            clientName: c.name,
+            groupSlotTag: gsTag,
+            phase: "PRODUCTION",
+            shortLabel,
+            count: 1,
+            isPieceWork: pm.isPieceWork,
+            hasRisk: false,
+            isProjected: true,
+            cycleMonthIndex: cycleIdx,
+          });
+        }
+
+        for (const cm of cyc.contentMilestones) {
+          if (!cm.date.startsWith(monthPrefix)) continue;
+          if (coveredByRealKey.has(`${cm.date}::${c.id}::CONTENT::T-1 Plan`)) {
+            continue;
+          }
+          const bucketKey = `${cm.date}::${c.id}::CONTENT::T-1 Plan::proj`;
+          if (bucketMap.has(bucketKey)) continue;
+          bucketMap.set(bucketKey, {
+            key: bucketKey,
+            dateKey: cm.date,
+            clientId: c.id,
+            clientName: c.name,
+            groupSlotTag: gsTag,
+            phase: "CONTENT",
+            shortLabel: "T-1 Plan",
+            count: 1,
+            isPieceWork: false,
+            hasRisk: false,
+            isProjected: true,
+            cycleMonthIndex: cycleIdx,
+          });
+        }
+      }
+    }
+
+    for (const entry of bucketMap.values()) {
+      const list = map.get(entry.dateKey) ?? [];
+      list.push(entry);
+      map.set(entry.dateKey, list);
+    }
+
+    for (const list of map.values()) {
+      list.sort((a, b) => {
+        if (a.isProjected !== b.isProjected) return a.isProjected ? 1 : -1;
+        if (a.phase !== b.phase) return a.phase === "PRODUCTION" ? -1 : 1;
+        if (a.isPieceWork !== b.isPieceWork) return a.isPieceWork ? 1 : -1;
+        return a.clientName.localeCompare(b.clientName);
+      });
+    }
+
+    return map;
+  }, [
+    viewMode,
+    monthPrefix,
+    liveTasks,
+    effectiveCycleClient,
+    cycleClients,
+    clientMetaMap,
+    getTaskGroupSlotTag,
+  ]);
+
   const tasksByDate = useMemo(() => {
     const map = new Map<string, DashboardCalendarTask[]>();
     const filteredForCycle = liveTasks.filter((t) => {
@@ -505,7 +706,11 @@ export function DashboardCalendar({
       const isContentPrep = isContentPreparationTask(t);
       if (viewMode === "month") {
         // Strict isolation: Main Calendar ("Calendar Month") excludes all Content Cycle & Content Preparation tasks
-        return !isContentTask && !isContentPrep;
+        if (isContentTask || isContentPrep) return false;
+        if (effectiveCycleClient && t.clientId !== effectiveCycleClient.id) {
+          return false;
+        }
+        return true;
       }
       if (viewMode === "production_cycle") {
         // Strict isolation: Production & Scheduling Cycle excludes all Content Cycle & Content Preparation tasks
@@ -830,9 +1035,21 @@ export function DashboardCalendar({
   }, [viewYear, viewMonth, tasksByDate]);
 
   const selectedTasks = tasksByDate.get(selectedDateKey) ?? [];
+  const selectedMonthAbstracts = monthAbstractsByDate.get(selectedDateKey) ?? [];
+  const selectedMonthAbstractCount = selectedMonthAbstracts.reduce(
+    (sum, item) => sum + item.count,
+    0
+  );
   const overlayTasks = overlay.activeDay
     ? tasksByDate.get(overlay.activeDay.dateKey) ?? []
     : [];
+  const overlayMonthAbstracts = overlay.activeDay
+    ? monthAbstractsByDate.get(overlay.activeDay.dateKey) ?? []
+    : [];
+  const overlayMonthAbstractCount = overlayMonthAbstracts.reduce(
+    (sum, item) => sum + item.count,
+    0
+  );
   const todayKey = getTodayKey();
 
   const monthLabel = new Date(viewYear, viewMonth, 1).toLocaleDateString(
@@ -841,24 +1058,31 @@ export function DashboardCalendar({
   );
 
   function goToPrevMonth() {
-    if (viewMonth === 0) {
-      setViewYear((y) => y - 1);
-      setViewMonth(11);
-    } else {
-      setViewMonth((m) => m - 1);
-    }
+    overlay.closeOverlay();
+    setEditingTaskId(null);
+    setQuickEditDraft(null);
+    const nextYear = viewMonth === 0 ? viewYear - 1 : viewYear;
+    const nextMonth = viewMonth === 0 ? 11 : viewMonth - 1;
+    setViewYear(nextYear);
+    setViewMonth(nextMonth);
+    setSelectedDateKey(toDateKey(nextYear, nextMonth, 1));
   }
 
   function goToNextMonth() {
-    if (viewMonth === 11) {
-      setViewYear((y) => y + 1);
-      setViewMonth(0);
-    } else {
-      setViewMonth((m) => m + 1);
-    }
+    overlay.closeOverlay();
+    setEditingTaskId(null);
+    setQuickEditDraft(null);
+    const nextYear = viewMonth === 11 ? viewYear + 1 : viewYear;
+    const nextMonth = viewMonth === 11 ? 0 : viewMonth + 1;
+    setViewYear(nextYear);
+    setViewMonth(nextMonth);
+    setSelectedDateKey(toDateKey(nextYear, nextMonth, 1));
   }
 
   function jumpToToday() {
+    overlay.closeOverlay();
+    setEditingTaskId(null);
+    setQuickEditDraft(null);
     const now = new Date();
     setViewYear(now.getFullYear());
     setViewMonth(now.getMonth());
@@ -943,7 +1167,7 @@ export function DashboardCalendar({
               </button>
             </div>
           )}
-          {viewMode !== "month" && cycleClients.length > 0 && (
+          {cycleClients.length > 0 && (
             <select
               aria-label="Select client content cycle"
               value={selectedCycleClientId}
@@ -954,7 +1178,7 @@ export function DashboardCalendar({
                 const rawVal = e.target.value;
                 if (rawVal === "ALL") {
                   setSelectedCycleClientId("ALL");
-                  if (cycleClients[0]?.startDate) {
+                  if (viewMode !== "month" && cycleClients[0]?.startDate) {
                     setSelectedDateKey(
                       viewMode === "content_cycle"
                         ? addDaysYmd(cycleClients[0].startDate, -7)
@@ -966,7 +1190,7 @@ export function DashboardCalendar({
                 const nextId = Number(rawVal);
                 setSelectedCycleClientId(nextId);
                 const nextClient = cycleClients.find((c) => c.id === nextId);
-                if (nextClient?.startDate) {
+                if (viewMode !== "month" && nextClient?.startDate) {
                   if (viewMode === "content_cycle") {
                     const prep = getContentPrepCycleWindow(nextClient.startDate, {
                       clientGroup: nextClient.clientGroup,
@@ -984,7 +1208,7 @@ export function DashboardCalendar({
             >
               {cycleClients.length > 1 && (
                 <option value="ALL">
-                  All Clients ({cycleClients.length} · Group A–D)
+                  All Active Companies ({cycleClients.length} · Group A–D)
                 </option>
               )}
               {cycleClients.map((c) => {
@@ -1521,13 +1745,13 @@ export function DashboardCalendar({
                 );
               }
 
+              const dayAbstracts = monthAbstractsByDate.get(cell.dateKey) ?? [];
+              const dayTotalCount = dayAbstracts.reduce((sum, a) => sum + a.count, 0);
               const isSelected = cell.dateKey === selectedDateKey;
               const isToday = cell.dateKey === todayKey;
-              const hasTasks = cell.dayTasks.length > 0;
-              const hasPieceWork = cell.dayTasks.some((t) => t.isPieceWork);
-              const hasRisk = cell.dayTasks.some(
-                (t) => t.isAtRisk || t.exceptionStatus === "OVERDUE"
-              );
+              const hasTasks = dayTotalCount > 0;
+              const hasPieceWork = dayAbstracts.some((a) => a.isPieceWork);
+              const hasRisk = dayAbstracts.some((a) => a.hasRisk);
 
               return (
                 <button
@@ -1571,57 +1795,39 @@ export function DashboardCalendar({
                       )}
                       {hasTasks && (
                         <span className="rounded-full bg-[#F2B705]/20 px-1.5 py-0.5 text-[10px] font-bold text-[#9A6B00]">
-                          {cell.dayTasks.length}
+                          {dayTotalCount}
                         </span>
                       )}
                     </div>
                   </div>
 
                   <div className="space-y-0.5 overflow-hidden">
-                    {cell.dayTasks.slice(0, 2).map((task) => {
-                      const gsTag = getTaskGroupSlotTag(task);
-                      return (
-                        <div
-                          key={task.id}
-                          className={`truncate rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
-                            task.isAtRisk || task.exceptionStatus === "OVERDUE"
-                              ? "bg-rose-50 text-rose-700"
-                              : task.isPieceWork
-                                ? "bg-amber-50 text-amber-800"
-                                : isSelected
-                                  ? "bg-white/90 text-[#4C499E]"
-                                  : "bg-[#F8F9FC] text-[#525B6E]"
-                          }`}
-                        >
-                          {gsTag ? `[${gsTag}] ` : ""}
-                          {task.isPieceWork ? "[PW] " : ""}
-                          {formatContentMilestoneTitle(task.title)} · {task.clientName}
-                        </div>
-                      );
-                    })}
-                    {cell.dayTasks.length === 0 &&
-                      (projectedMarkersByDate.get(cell.dateKey) ?? [])
-                        .filter((m) => m.phase === "PRODUCTION")
-                        .slice(0, 1)
-                        .map((m, mIdx) => (
-                          <div
-                            key={`${m.clientName}-${mIdx}`}
-                            className={`truncate rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
-                              m.phase === "CONTENT"
+                    {dayAbstracts.slice(0, 2).map((abs) => (
+                      <div
+                        key={abs.key}
+                        className={`truncate rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+                          abs.hasRisk
+                            ? "bg-rose-50 text-rose-700"
+                            : abs.isPieceWork
+                              ? "bg-amber-50 text-amber-800"
+                              : abs.phase === "CONTENT"
                                 ? "bg-violet-50 text-violet-700"
-                                : m.isPieceWork
-                                  ? "bg-amber-50 text-amber-800"
-                                  : "bg-[#EEF2FF] text-[#4C499E]"
-                            }`}
-                          >
-                            [M{m.cycleNumber}
-                            {m.groupSlotTag ? `·${m.groupSlotTag}` : ""}] {m.label} ·{" "}
-                            {m.clientName}
-                          </div>
-                        ))}
-                    {cell.dayTasks.length > 2 && (
+                                : abs.isProjected
+                                  ? "bg-[#EEF2FF]/80 text-[#4C499E]"
+                                  : isSelected
+                                    ? "bg-white/90 text-[#4C499E]"
+                                    : "bg-[#F8F9FC] text-[#525B6E]"
+                        }`}
+                      >
+                        {abs.groupSlotTag ? `[${abs.groupSlotTag}] ` : ""}
+                        {abs.isPieceWork ? "[PW] " : ""}
+                        {abs.shortLabel}
+                        {abs.count > 1 ? ` (${abs.count})` : ""} · {abs.clientName}
+                      </div>
+                    ))}
+                    {dayAbstracts.length > 2 && (
                       <div className="text-[10px] font-semibold text-[#4C499E]">
-                        +{cell.dayTasks.length - 2} more
+                        +{dayAbstracts.length - 2} more
                       </div>
                     )}
                   </div>
@@ -1653,8 +1859,13 @@ export function DashboardCalendar({
                 Full Itinerary
               </button>
               <span className="rounded-full border border-slate-200 bg-white px-2.5 py-0.5 text-xs font-semibold text-[#4C499E]">
-                {selectedTasks.length}{" "}
-                {selectedTasks.length === 1 ? "task" : "tasks"}
+                {viewMode === "month"
+                  ? `${selectedMonthAbstractCount} ${
+                      selectedMonthAbstractCount === 1 ? "item" : "items"
+                    }`
+                  : `${selectedTasks.length} ${
+                      selectedTasks.length === 1 ? "task" : "tasks"
+                    }`}
               </span>
             </div>
           </div>
@@ -1676,7 +1887,75 @@ export function DashboardCalendar({
                 {calendarFeedback.text}
               </div>
             )}
-            {selectedTasks.length === 0 ? (
+            {viewMode === "month" ? (
+              selectedMonthAbstracts.length === 0 ? (
+                <p className="py-8 text-center text-xs text-[#64748B]">
+                  No scheduled tasks on this date.
+                </p>
+              ) : (
+                <>
+                  <p className="text-[11px] text-[#64748B]">
+                    Read-only month abstract. Switch to a cycle tab to start, review, or edit tasks.
+                  </p>
+                  {selectedMonthAbstracts.map((abs) => (
+                    <div
+                      key={abs.key}
+                      className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-2xs"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-sm font-bold text-[#1E2433]">
+                            {abs.clientName}
+                          </span>
+                          {abs.groupSlotTag && (
+                            <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-bold text-[#4C499E]">
+                              [{abs.groupSlotTag}]
+                            </span>
+                          )}
+                        </div>
+                        <span
+                          className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                            abs.phase === "CONTENT"
+                              ? "border-violet-200 bg-violet-50 text-violet-800"
+                              : abs.isPieceWork
+                                ? "border-amber-200 bg-amber-50 text-amber-800"
+                                : "border-[#4C499E]/25 bg-[#EEF2FF] text-[#4C499E]"
+                          }`}
+                        >
+                          {abs.shortLabel}
+                          {abs.count > 1 ? ` · ${abs.count} items` : " · 1 item"}
+                        </span>
+                      </div>
+                      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#64748B]">
+                        <span>
+                          {abs.isProjected ? "Projected Schedule" : "Scheduled"}
+                          {abs.hasRisk ? " · At-Risk/Overdue" : ""}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            overlay.closeOverlay();
+                            setSelectedCycleClientId(abs.clientId);
+                            setProjectedCycleIndex(abs.cycleMonthIndex);
+                            setViewMode(
+                              abs.phase === "CONTENT"
+                                ? "content_cycle"
+                                : "production_cycle"
+                            );
+                            setSelectedDateKey(abs.dateKey);
+                          }}
+                          className="rounded-full border border-[#4C499E]/30 bg-[#EEF2FF]/70 px-2.5 py-0.5 text-[11px] font-semibold text-[#4C499E] transition hover:bg-[#4C499E] hover:text-white"
+                        >
+                          {abs.phase === "CONTENT"
+                            ? "Open in Content Cycle →"
+                            : "Open in Production & Scheduling Cycle →"}
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </>
+              )
+            ) : selectedTasks.length === 0 ? (
               <p className="py-8 text-center text-xs text-[#64748B]">
                 No scheduled tasks on this date.
               </p>
@@ -2064,12 +2343,75 @@ export function DashboardCalendar({
             ? `${getWeekdayNameUtc(overlay.activeDay.dateKey)} · ${overlay.activeDay.dateKey}`
             : undefined
         }
-        itemCount={overlayTasks.length}
+        itemCount={
+          viewMode === "month" ? overlayMonthAbstractCount : overlayTasks.length
+        }
         onClose={overlay.closeOverlay}
         onMouseEnter={overlay.onPopoverMouseEnter}
         onMouseLeave={overlay.onPopoverMouseLeave}
       >
-        {overlayTasks.length === 0 ? (
+        {viewMode === "month" ? (
+          overlayMonthAbstracts.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-slate-200 bg-[#F8F9FC] px-3 py-4 text-center text-xs text-[#64748B]">
+              No scheduled items for this date within your visible scope.
+            </div>
+          ) : (
+            overlayMonthAbstracts.map((abs) => (
+              <div
+                key={abs.key}
+                className="rounded-xl border border-slate-200 bg-[#F8F9FC] p-3 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-bold text-[#1E2433]">
+                      {abs.clientName}
+                    </span>
+                    {abs.groupSlotTag && (
+                      <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[10px] font-bold text-[#4C499E]">
+                        [{abs.groupSlotTag}]
+                      </span>
+                    )}
+                  </div>
+                  <span
+                    className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                      abs.phase === "CONTENT"
+                        ? "border-violet-200 bg-violet-50 text-violet-800"
+                        : abs.isPieceWork
+                          ? "border-amber-200 bg-amber-50 text-amber-800"
+                          : "border-[#4C499E]/25 bg-white text-[#4C499E]"
+                    }`}
+                  >
+                    {abs.shortLabel} ({abs.count})
+                  </span>
+                </div>
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[10px] text-[#64748B]">
+                  <span>
+                    {abs.isProjected ? "Projected Milestone" : "Scheduled Work"}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      overlay.closeOverlay();
+                      setSelectedCycleClientId(abs.clientId);
+                      setProjectedCycleIndex(abs.cycleMonthIndex);
+                      setViewMode(
+                        abs.phase === "CONTENT"
+                          ? "content_cycle"
+                          : "production_cycle"
+                      );
+                      setSelectedDateKey(abs.dateKey);
+                    }}
+                    className="rounded-full border border-[#4C499E]/30 bg-white px-2.5 py-0.5 text-[10px] font-semibold text-[#4C499E] hover:bg-[#4C499E] hover:text-white"
+                  >
+                    {abs.phase === "CONTENT"
+                      ? "Inspect Content Cycle →"
+                      : "Inspect Production Cycle →"}
+                  </button>
+                </div>
+              </div>
+            ))
+          )
+        ) : overlayTasks.length === 0 ? (
           <div className="rounded-xl border border-dashed border-slate-200 bg-[#F8F9FC] px-3 py-4 text-center text-xs text-[#64748B]">
             No tasks scheduled for this date within your visible scope.
           </div>

@@ -18,6 +18,7 @@ import {
   formatShortGroupSlotTag,
   getExceptionStatusMeta,
   getProductionCategoryLabel,
+  getShortAbstractPhaseLabel,
   getWeekdayNameUtc,
   isContentCycleTask,
   isContentPreparationTask,
@@ -613,12 +614,129 @@ export default function ClientPortalDashboard({
     }));
   }, [calendarMode, activeProjectedCycle, overview, initialClient]);
 
+  const monthAbstractsByDate = useMemo(() => {
+    interface PortalMonthAbstract {
+      key: string;
+      dateKey: string;
+      phase: "PRODUCTION" | "CONTENT";
+      shortLabel: string;
+      count: number;
+      isProjected: boolean;
+      cycleMonthIndex: number;
+    }
+    const map = new Map<string, PortalMonthAbstract[]>();
+    if (calendarMode !== "month") return map;
+
+    const targetMonthPrefix = `${year}-${pad2(month)}`;
+    const bucketMap = new Map<string, PortalMonthAbstract>();
+    const coveredByRealKey = new Set<string>();
+    const viewedItems = overview?.viewedMonth.items ?? [];
+
+    for (const item of viewedItems) {
+      if (item.isPieceWork || item.productionCategory === "PIECE_WORK") {
+        continue;
+      }
+      if (isContentCycleTask(item) || isContentPreparationTask(item)) {
+        continue;
+      }
+      if (!item.scheduledDate.startsWith(targetMonthPrefix)) continue;
+
+      const shortLabel = getShortAbstractPhaseLabel(item);
+      const bucketKey = `${item.scheduledDate}::PRODUCTION::${shortLabel}`;
+      coveredByRealKey.add(bucketKey);
+      const cycIdx = sixMonthCycles.findIndex(
+        (cyc) =>
+          item.scheduledDate >= cyc.startDate && item.scheduledDate <= cyc.endDate
+      );
+      const existing = bucketMap.get(bucketKey);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        bucketMap.set(bucketKey, {
+          key: bucketKey,
+          dateKey: item.scheduledDate,
+          phase: "PRODUCTION",
+          shortLabel,
+          count: 1,
+          isProjected: false,
+          cycleMonthIndex: cycIdx >= 0 ? cycIdx : 0,
+        });
+      }
+    }
+
+    for (const cyc of sixMonthCycles) {
+      const cycleIdx = Math.max(0, cyc.cycleNumber - 1);
+      for (const pm of cyc.productionMilestones) {
+        if (pm.isPieceWork) continue;
+        if (!pm.date.startsWith(targetMonthPrefix)) continue;
+        const shortLabel =
+          pm.key === "S1_SHOOT" || pm.key === "S2_SHOOT"
+            ? "Shoot"
+            : pm.key === "S1_EDIT" || pm.key === "S2_EDIT"
+              ? "Edit"
+              : "Rollout";
+        const realKey = `${pm.date}::PRODUCTION::${shortLabel}`;
+        if (coveredByRealKey.has(realKey)) continue;
+        const bucketKey = `${realKey}::proj`;
+        if (bucketMap.has(bucketKey)) continue;
+        bucketMap.set(bucketKey, {
+          key: bucketKey,
+          dateKey: pm.date,
+          phase: "PRODUCTION",
+          shortLabel,
+          count: 1,
+          isProjected: true,
+          cycleMonthIndex: cycleIdx,
+        });
+      }
+
+      for (const cm of cyc.contentMilestones) {
+        if (!cm.date.startsWith(targetMonthPrefix)) continue;
+        const bucketKey = `${cm.date}::CONTENT::T-1 Plan::proj`;
+        if (bucketMap.has(bucketKey)) continue;
+        bucketMap.set(bucketKey, {
+          key: bucketKey,
+          dateKey: cm.date,
+          phase: "CONTENT",
+          shortLabel: "T-1 Plan",
+          count: 1,
+          isProjected: true,
+          cycleMonthIndex: cycleIdx,
+        });
+      }
+    }
+
+    for (const entry of bucketMap.values()) {
+      const list = map.get(entry.dateKey) ?? [];
+      list.push(entry);
+      map.set(entry.dateKey, list);
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => {
+        if (a.isProjected !== b.isProjected) return a.isProjected ? 1 : -1;
+        if (a.phase !== b.phase) return a.phase === "PRODUCTION" ? -1 : 1;
+        return a.shortLabel.localeCompare(b.shortLabel);
+      });
+    }
+    return map;
+  }, [calendarMode, year, month, overview, sixMonthCycles]);
+
+  const selectedMonthAbstracts = useMemo(
+    () => monthAbstractsByDate.get(selectedDate) ?? [],
+    [monthAbstractsByDate, selectedDate]
+  );
+
   const selectedDateItems = useMemo(
     () => itemsByDate.get(selectedDate) ?? [],
     [itemsByDate, selectedDate]
   );
 
+  const overlayMonthAbstracts = routerOverlay.activeDay
+    ? monthAbstractsByDate.get(routerOverlay.activeDay.dateKey) ?? []
+    : [];
+
   const handlePrevMonth = () => {
+    routerOverlay.closeOverlay();
     const prevM = month === 1 ? 12 : month - 1;
     const prevY = month === 1 ? year - 1 : year;
     setLoadingOverview(true);
@@ -628,6 +746,7 @@ export default function ClientPortalDashboard({
   };
 
   const handleNextMonth = () => {
+    routerOverlay.closeOverlay();
     const nextM = month === 12 ? 1 : month + 1;
     const nextY = month === 12 ? year + 1 : year;
     setLoadingOverview(true);
@@ -637,6 +756,7 @@ export default function ClientPortalDashboard({
   };
 
   const handleToday = () => {
+    routerOverlay.closeOverlay();
     const now = new Date();
     const y = now.getUTCFullYear();
     const m = now.getUTCMonth() + 1;
@@ -1343,7 +1463,13 @@ export default function ClientPortalDashboard({
                   );
                 }
 
-                const dayItems = itemsByDate.get(cell.ymd) ?? [];
+                const dayAbstracts = monthAbstractsByDate.get(cell.ymd) ?? [];
+                const dayTotalCount = dayAbstracts.reduce((sum, a) => sum + a.count, 0);
+                const clientTag = formatShortGroupSlotTag(
+                  client.clientGroup,
+                  client.slotCode,
+                  client.planTier
+                );
                 const isSelected = selectedDate === cell.ymd;
 
                 return (
@@ -1376,47 +1502,37 @@ export default function ClientPortalDashboard({
                       >
                         {cell.dayNumber}
                       </span>
-                      {dayItems.length > 0 && (
+                      {dayTotalCount > 0 && (
                         <span className="rounded-full bg-[#F2B705]/20 px-1.5 py-0.5 text-[10px] font-bold text-[#9A6B00]">
-                          {dayItems.length}
+                          {dayTotalCount}
                         </span>
                       )}
                     </div>
 
                     <div className="mt-1 space-y-1">
-                      {dayItems.slice(0, 2).map((item) => (
+                      {dayAbstracts.slice(0, 2).map((abs) => (
                         <div
-                          key={item.id}
+                          key={abs.key}
                           className={`truncate rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
-                            isSelected
-                              ? "bg-white/90 text-[#4C499E]"
-                              : "bg-[#F8F9FC] text-[#525B6E]"
+                            abs.phase === "CONTENT"
+                              ? "bg-violet-50 text-violet-700"
+                              : abs.isProjected
+                                ? "bg-[#EEF2FF] text-[#4C499E]"
+                                : isSelected
+                                  ? "bg-white/90 text-[#4C499E]"
+                                  : "bg-[#F8F9FC] text-[#525B6E]"
                           }`}
                         >
-                          {formatContentMilestoneTitle(item.title)}
+                          {clientTag ? `[${clientTag}] ` : ""}
+                          {abs.shortLabel}
+                          {abs.count > 1 ? ` (${abs.count})` : ""}
                         </div>
                       ))}
-                      {dayItems.length > 2 && (
+                      {dayAbstracts.length > 2 && (
                         <div className="text-[10px] font-semibold text-[#4C499E]">
-                          +{dayItems.length - 2} more
+                          +{dayAbstracts.length - 2} more
                         </div>
                       )}
-                      {dayItems.length === 0 &&
-                        (projectedMarkersByDate.get(cell.ymd!) ?? [])
-                          .filter((pm) => pm.phase === "PRODUCTION")
-                          .slice(0, 1)
-                          .map((pm, idx) => (
-                            <div
-                              key={`${pm.label}-${idx}`}
-                              className={`truncate rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
-                                pm.phase === "CONTENT"
-                                  ? "bg-violet-50 text-violet-700"
-                                  : "bg-[#EEF2FF] text-[#4C499E]"
-                              }`}
-                            >
-                              [M{pm.cycleNumber}] {pm.label}
-                            </div>
-                          ))}
 
                       {cell.isLastDayOfMonth && (
                         <div
@@ -1476,7 +1592,76 @@ export default function ClientPortalDashboard({
                 </div>
               </div>
 
-              {selectedDateItems.length === 0 ? (
+              {calendarMode === "month" ? (
+                selectedMonthAbstracts.length === 0 ? (
+                  <p className="mt-4 text-xs text-[#64748B]">
+                    No content drops scheduled on this date.
+                  </p>
+                ) : (
+                  <ul className="mt-3 space-y-2.5">
+                    {selectedMonthAbstracts.map((abs) => {
+                      const cTag = formatShortGroupSlotTag(
+                        client.clientGroup,
+                        client.slotCode,
+                        client.planTier
+                      );
+                      return (
+                        <li
+                          key={abs.key}
+                          className="rounded-xl border border-slate-200 bg-[#F8F9FC] p-3.5 space-y-2"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-sm font-bold text-[#1E2433]">
+                                {client.name}
+                              </span>
+                              {cTag && (
+                                <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-bold text-[#4C499E]">
+                                  [{cTag}]
+                                </span>
+                              )}
+                            </div>
+                            <span
+                              className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                                abs.phase === "CONTENT"
+                                  ? "border-violet-200 bg-violet-50 text-violet-800"
+                                  : "border-[#4C499E]/25 bg-[#EEF2FF] text-[#4C499E]"
+                              }`}
+                            >
+                              {abs.shortLabel} ({abs.count})
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#64748B]">
+                            <span>
+                              {abs.isProjected ? "Projected Schedule" : "Scheduled"}
+                            </span>
+                            {hasExplicitCycle && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  routerOverlay.closeOverlay();
+                                  setSelectedCycleMonthIdx(abs.cycleMonthIndex);
+                                  setCalendarMode(
+                                    abs.phase === "CONTENT"
+                                      ? "content_cycle"
+                                      : "production_cycle"
+                                  );
+                                  setSelectedDate(abs.dateKey);
+                                }}
+                                className="rounded-full border border-[#4C499E]/30 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-[#4C499E] hover:bg-[#4C499E] hover:text-white"
+                              >
+                                {abs.phase === "CONTENT"
+                                  ? "Inspect Content Cycle →"
+                                  : "Inspect Production Cycle →"}
+                              </button>
+                            )}
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )
+              ) : selectedDateItems.length === 0 ? (
                 <p className="mt-4 text-xs text-[#64748B]">
                   No content drops scheduled on this date.
                 </p>
@@ -1928,12 +2113,62 @@ export default function ClientPortalDashboard({
             ? `${getWeekdayNameUtc(routerOverlay.activeDay.dateKey)} · ${routerOverlay.activeDay.dateKey}`
             : undefined
         }
-        itemCount={overlayItems.length}
+        itemCount={
+          calendarMode === "month"
+            ? overlayMonthAbstracts.reduce((sum, a) => sum + a.count, 0)
+            : overlayItems.length
+        }
         onClose={routerOverlay.closeOverlay}
         onMouseEnter={routerOverlay.onPopoverMouseEnter}
         onMouseLeave={routerOverlay.onPopoverMouseLeave}
       >
-        {overlayItems.length === 0 ? (
+        {calendarMode === "month" ? (
+          overlayMonthAbstracts.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-slate-200 bg-[#F8F9FC] px-3 py-4 text-center text-xs text-[#64748B]">
+              No client-facing items scheduled on this date.
+            </div>
+          ) : (
+            overlayMonthAbstracts.map((abs) => (
+              <div
+                key={abs.key}
+                className="rounded-xl border border-slate-200 bg-[#F8F9FC] p-3 text-xs space-y-1.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-[#1E2433]">{client.name}</span>
+                  <span
+                    className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                      abs.phase === "CONTENT"
+                        ? "border-violet-200 bg-violet-50 text-violet-800"
+                        : "border-[#4C499E]/25 bg-white text-[#4C499E]"
+                    }`}
+                  >
+                    {abs.shortLabel} ({abs.count})
+                  </span>
+                </div>
+                {hasExplicitCycle && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      routerOverlay.closeOverlay();
+                      setSelectedCycleMonthIdx(abs.cycleMonthIndex);
+                      setCalendarMode(
+                        abs.phase === "CONTENT"
+                          ? "content_cycle"
+                          : "production_cycle"
+                      );
+                      setSelectedDate(abs.dateKey);
+                    }}
+                    className="rounded-full border border-[#4C499E]/30 bg-white px-2.5 py-0.5 text-[10px] font-semibold text-[#4C499E] hover:bg-[#4C499E] hover:text-white"
+                  >
+                    {abs.phase === "CONTENT"
+                      ? "Inspect Content Cycle →"
+                      : "Inspect Production Cycle →"}
+                  </button>
+                )}
+              </div>
+            ))
+          )
+        ) : overlayItems.length === 0 ? (
           <div className="rounded-xl border border-dashed border-slate-200 bg-[#F8F9FC] px-3 py-4 text-center text-xs text-[#64748B]">
             No client-facing deliverables scheduled on this date.
           </div>

@@ -119,6 +119,38 @@ export function formatContentMilestoneTitle(
     );
 }
 
+export function getShortAbstractPhaseLabel(task: {
+  stageKey?: string | null;
+  isPieceWork?: boolean | null;
+  productionCategory?: string | null;
+  cycleType?: string | null;
+  cadenceSlot?: string | null;
+  approvalType?: string | null;
+  contentType?: string | null;
+  title?: string | null;
+}): string {
+  if (isContentCycleTask(task)) {
+    return "T-1 Plan";
+  }
+  if (task.isPieceWork || task.productionCategory === "PIECE_WORK") {
+    return "Piece-Work";
+  }
+  const stage = (task.stageKey ?? "").trim().toUpperCase();
+  if (stage === "SHOOT") return "Shoot";
+  if (stage === "EDIT") return "Edit";
+  if (stage === "FINAL_OUT") return "Final Out";
+  if (stage === "SCHEDULING" || task.cadenceSlot === "SAT_DELIVERY_REPORT_EOD") {
+    return "Rollout";
+  }
+  if (stage === "PRE_PRODUCTION") return "Pre-Prod";
+  if (stage === "PROFILE_OPTIMIZATION") return "Profile Opt";
+  if (stage === "CONTENT_CONFIRMATION") return "Approval";
+  const ctype = (task.contentType ?? "").toLowerCase();
+  if (ctype.includes("reel")) return "Reel";
+  if (ctype.includes("poster")) return "Poster";
+  return "Prod";
+}
+
 export function resolveTaskCycleType(task: {
   cycleType?: string | null;
   cadenceSlot?: string | null;
