@@ -9,6 +9,7 @@ import {
   EMPLOYEE_ROLE_SCOPE_OPTIONS,
   EXCEPTION_STATUS_OPTIONS,
   formatContentCycleRange,
+  formatContentMilestoneTitle,
   formatGroupSlotLabel,
   formatShortDateLabel,
   getCadenceSlotMeta,
@@ -2574,7 +2575,7 @@ export function TasksBoard({
                       </div>
 
                       <h3 className="text-base font-bold text-[#1E2433]">
-                        {t.title}
+                        {formatContentMilestoneTitle(t.title)}
                       </h3>
 
                       <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-[#525B6E]">

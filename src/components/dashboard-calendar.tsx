@@ -9,6 +9,7 @@ import {
   buildSixMonthRollingCycles,
   EMPLOYEE_ROLE_SCOPE_OPTIONS,
   formatContentCycleRange,
+  formatContentMilestoneTitle,
   formatGroupSlotLabel,
   formatShortDateLabel,
   formatShortGroupSlotTag,
@@ -24,6 +25,7 @@ import {
   getWeek3HandoverWindow,
   getWeekdayNameUtc,
   isContentCycleTask,
+  isContentPreparationTask,
   isOperationalDate,
   resolveClientProductionWeekNumber,
   resolveTaskCycleType,
@@ -500,13 +502,14 @@ export function DashboardCalendar({
     const map = new Map<string, DashboardCalendarTask[]>();
     const filteredForCycle = liveTasks.filter((t) => {
       const isContentTask = isContentCycleTask(t);
+      const isContentPrep = isContentPreparationTask(t);
       if (viewMode === "month") {
-        // Strict isolation: Main Calendar ("Calendar Month") excludes all T-1 Content Cycle tasks
-        return !isContentTask;
+        // Strict isolation: Main Calendar ("Calendar Month") excludes all Content Cycle & Content Preparation tasks
+        return !isContentTask && !isContentPrep;
       }
       if (viewMode === "production_cycle") {
-        // Strict isolation: Production & Scheduling Cycle excludes all T-1 Content Cycle tasks
-        if (isContentTask) return false;
+        // Strict isolation: Production & Scheduling Cycle excludes all Content Cycle & Content Preparation tasks
+        if (isContentTask || isContentPrep) return false;
         if (effectiveCycleClient && t.clientId !== effectiveCycleClient.id) {
           return false;
         }
@@ -1289,7 +1292,7 @@ export function DashboardCalendar({
                                       >
                                         {gsTag ? `[${gsTag}] ` : ""}
                                         {task.isPieceWork ? "[PW] " : ""}
-                                        {task.title} · {task.clientName}
+                                        {formatContentMilestoneTitle(task.title)} · {task.clientName}
                                       </div>
                                     );
                                   })}
@@ -1345,7 +1348,7 @@ export function DashboardCalendar({
                         Content Cycle (T-1 Week per Client Group · Content Writer Only)
                       </span>
                       <span className="text-[11px] text-violet-700">
-                        4 Milestones: Content Prep → Content Approval → Final Approval → Preproduction &amp; Handover
+                        4 Milestones: Content Preparation → Internal Approval → Content Final Approval → Handover and Preproduction
                       </span>
                     </div>
                     <div className="grid gap-2 sm:grid-cols-2">
@@ -1459,7 +1462,7 @@ export function DashboardCalendar({
                                       className="truncate rounded-md bg-violet-50 px-1 py-0.5 text-[10px] font-medium text-violet-800"
                                     >
                                       {gsTag ? `[${gsTag}] ` : ""}
-                                      {task.title} · {task.clientName}
+                                      {formatContentMilestoneTitle(task.title)} · {task.clientName}
                                     </div>
                                   );
                                 })}
@@ -1592,7 +1595,7 @@ export function DashboardCalendar({
                         >
                           {gsTag ? `[${gsTag}] ` : ""}
                           {task.isPieceWork ? "[PW] " : ""}
-                          {task.title} · {task.clientName}
+                          {formatContentMilestoneTitle(task.title)} · {task.clientName}
                         </div>
                       );
                     })}
@@ -1688,7 +1691,7 @@ export function DashboardCalendar({
                 >
                   <div className="flex items-start justify-between gap-2">
                     <p className="text-sm font-semibold text-[#1E2433]">
-                      {task.title}
+                      {formatContentMilestoneTitle(task.title)}
                     </p>
                     <span
                       className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${execMeta.badgeStyle}`}
@@ -2081,7 +2084,9 @@ export function DashboardCalendar({
                 className="rounded-xl border border-slate-200 bg-[#F8F9FC] p-3 text-xs"
               >
                 <div className="flex flex-wrap items-start justify-between gap-2">
-                  <p className="font-bold text-[#1E2433]">{task.title}</p>
+                  <p className="font-bold text-[#1E2433]">
+                    {formatContentMilestoneTitle(task.title)}
+                  </p>
                   <div className="flex flex-wrap items-center gap-1">
                     {(() => {
                       const cMeta = getCycleTypeMeta(resolveTaskCycleType(task));

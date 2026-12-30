@@ -12,6 +12,7 @@ import { ThemeToggle } from "@/components/theme-toggle";
 import {
   buildCrossMonthCycleDates,
   buildSixMonthRollingCycles,
+  formatContentMilestoneTitle,
   formatGroupSlotLabel,
   formatShortDateLabel,
   formatShortGroupSlotTag,
@@ -19,6 +20,7 @@ import {
   getProductionCategoryLabel,
   getWeekdayNameUtc,
   isContentCycleTask,
+  isContentPreparationTask,
   isOperationalDate,
   resolveClientProductionPolicy,
   resolveClientProductionWeekNumber,
@@ -526,7 +528,7 @@ export default function ClientPortalDashboard({
       const isContentItem = isContentCycleTask(item);
       if (calendarMode === "content_cycle") {
         if (!isContentItem) continue;
-      } else if (isContentItem) {
+      } else if (isContentItem || isContentPreparationTask(item)) {
         continue;
       }
       const existing = map.get(item.scheduledDate) ?? [];
@@ -1283,7 +1285,7 @@ export default function ClientPortalDashboard({
                                             : "bg-[#F8F9FC] text-[#525B6E]"
                                         }`}
                                       >
-                                        {item.title}
+                                        {formatContentMilestoneTitle(item.title)}
                                       </div>
                                     ))}
                                     {dayItems.length === 0 &&
@@ -1391,7 +1393,7 @@ export default function ClientPortalDashboard({
                               : "bg-[#F8F9FC] text-[#525B6E]"
                           }`}
                         >
-                          {item.title}
+                          {formatContentMilestoneTitle(item.title)}
                         </div>
                       ))}
                       {dayItems.length > 2 && (

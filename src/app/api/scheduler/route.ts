@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse, connection } from "next/server";
 import {
+  evaluateSyncHandoffRoleConflicts,
   getSchedulerOverviewSnapshot,
   runMultiClientAutoScheduler,
   syncDownstreamHandoffs,
@@ -48,29 +49,40 @@ export async function POST(request: NextRequest) {
       : undefined;
 
     if (action === "SYNC_HANDOFFS") {
-      const handoffs = await syncDownstreamHandoffs({
-        clientId:
-          clientIds && clientIds.length === 1 ? clientIds[0] : undefined,
-        actorUsername: admin.username,
-        actorRole: admin.role,
-        apply: mode === "APPLY",
-      });
+      const targetClientId =
+        clientIds && clientIds.length === 1 ? clientIds[0] : undefined;
+      const [handoffs, syncConflicts] = await Promise.all([
+        syncDownstreamHandoffs({
+          clientId: targetClientId,
+          actorUsername: admin.username,
+          actorRole: admin.role,
+          apply: mode === "APPLY",
+        }),
+        evaluateSyncHandoffRoleConflicts({
+          clientId: targetClientId,
+          apply: mode === "APPLY",
+          actorUsername: admin.username,
+          actorRole: admin.role,
+        }),
+      ]);
       return NextResponse.json({
         mode,
         action,
         generatedTaskCount: 0,
         assignments: [],
-        conflicts: [],
+        conflicts: syncConflicts,
         handoffs,
         diagnostics: {
-          pendingCandidateCount: 0,
+          pendingCandidateCount: syncConflicts.length,
           alreadyAssignedCount: 0,
           activeTaskCount: 0,
           eligibleRoleStaffCount: 0,
           emptyStateReason:
-            handoffs.length === 0
+            handoffs.length === 0 && syncConflicts.length === 0
               ? "All upstream prerequisites, Admin gates, and T-1 Content Cycle dates are already in sync (0 handoff changes needed)."
-              : null,
+              : syncConflicts.length > 0 && handoffs.length === 0
+                ? `${syncConflicts.length} Preproduction role-scope conflict(s) detected: PRODUCTION_MANAGER is required.`
+                : null,
         },
       });
     }

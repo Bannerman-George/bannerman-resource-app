@@ -12,12 +12,14 @@ import {
   buildContentCycleTasks,
   buildStarterTasksForStages,
   DEFAULT_CONTENT_PREP_SUBACTIVITIES,
+  formatContentMilestoneTitle,
   getCalendarDisplayDateForTask,
   getContentPrepCycleWindow,
   getDependsOnStageKey,
   getNextMondayYmd,
   getRequiredRoleForTask,
   isContentCycleTask,
+  isPreproductionTask,
   normalizeEmployeeRoleScopes,
   parseYmdUtcMs,
   proposeNextValidOperationalDate,
@@ -532,8 +534,18 @@ export async function syncDownstreamHandoffs(params: {
       const curAppr = normalizeYmd(task.approvalDueDate);
       const curPub = normalizeYmd(task.publishDate);
       const curSched = normalizeYmd(task.scheduleDate);
+      const normalizedTitle = formatContentMilestoneTitle(task.title);
+      const expectedRole = getRequiredRoleForTask({
+        ...target,
+        title: normalizedTitle,
+      });
+      const roleOrTitleChanged =
+        normalizedTitle !== task.title ||
+        task.requiredRole !== expectedRole ||
+        task.cycleType !== "CONTENT_CYCLE";
 
       if (
+        !roleOrTitleChanged &&
         curProd === target.productionDeadline &&
         curExec === target.executionDate &&
         curAppr === target.approvalDueDate &&
@@ -548,7 +560,7 @@ export async function syncDownstreamHandoffs(params: {
         taskId: task.id,
         clientId: client.id,
         clientName: client.name,
-        title: task.title,
+        title: normalizedTitle,
         action: "CYCLE_ALIGNED",
         detail: alignDetail,
       });
@@ -578,6 +590,8 @@ export async function syncDownstreamHandoffs(params: {
         await db
           .update(calendarTasks)
           .set({
+            title: normalizedTitle,
+            requiredRole: expectedRole,
             cycleType: "CONTENT_CYCLE",
             scheduleDate: target.scheduleDate,
             productionDeadline: target.productionDeadline,
@@ -1323,6 +1337,93 @@ async function recordConflictNote(
       updatedAt: new Date(),
     })
     .where(eq(calendarTasks.id, taskId));
+}
+
+export async function evaluateSyncHandoffRoleConflicts(params: {
+  clientId?: number;
+  apply: boolean;
+  actorUsername: string;
+  actorRole: string;
+}): Promise<AutoConflictItem[]> {
+  const { candidates, clientRows, allTasks } = await loadSchedulerContext(
+    params.clientId ? [params.clientId] : undefined
+  );
+  const clientById = new Map(clientRows.map((c) => [c.id, c]));
+  const candidateById = new Map(candidates.map((u) => [u.id, u]));
+  const conflicts: AutoConflictItem[] = [];
+  const nowIso = new Date().toISOString();
+
+  for (const task of allTasks) {
+    if (params.clientId && task.clientId !== params.clientId) continue;
+    if (task.exceptionStatus === "CANCELLED" || task.executionStatus === "COMPLETE") {
+      continue;
+    }
+    const client = clientById.get(task.clientId);
+    if (!client || client.isArchived || client.cycleStatus === "CLOSED") continue;
+    if (!isPreproductionTask(task)) continue;
+
+    // Normalize any legacy Preproduction DB row's requiredRole to PRODUCTION_MANAGER during apply
+    if (params.apply && task.requiredRole !== "PRODUCTION_MANAGER") {
+      await db
+        .update(calendarTasks)
+        .set({ requiredRole: "PRODUCTION_MANAGER", updatedAt: new Date() })
+        .where(eq(calendarTasks.id, task.id));
+    }
+
+    const pmCandidates = candidates.filter((u) =>
+      userHasScope(u, "PRODUCTION_MANAGER")
+    );
+    if (task.assignedUserId === null && pmCandidates.length === 0) {
+      const reason = `No active staff member holds required role "PRODUCTION_MANAGER" for Preproduction task "${formatContentMilestoneTitle(task.title)}".`;
+      conflicts.push({
+        taskId: task.id,
+        clientId: task.clientId,
+        clientName: client.name,
+        title: formatContentMilestoneTitle(task.title),
+        stageKey: task.stageKey,
+        requiredRole: "PRODUCTION_MANAGER",
+        reason,
+        conflictCodes: ["NO_ROLE_CANDIDATE"],
+        suggestedDates: {},
+        recommendedAction:
+          "Assign PRODUCTION_MANAGER scope to an active staff member in /admin.",
+      });
+      if (params.apply) {
+        await recordConflictNote(
+          task.id,
+          task.activityLog,
+          task.exceptionStatus,
+          reason,
+          params.actorUsername,
+          params.actorRole,
+          nowIso
+        );
+      }
+      continue;
+    }
+
+    if (task.assignedUserId !== null) {
+      const assignedUser = candidateById.get(task.assignedUserId);
+      if (assignedUser && !userHasScope(assignedUser, "PRODUCTION_MANAGER")) {
+        const reason = `Assigned user @${assignedUser.username} does not hold required role "PRODUCTION_MANAGER" for Preproduction task "${formatContentMilestoneTitle(task.title)}".`;
+        conflicts.push({
+          taskId: task.id,
+          clientId: task.clientId,
+          clientName: client.name,
+          title: formatContentMilestoneTitle(task.title),
+          stageKey: task.stageKey,
+          requiredRole: "PRODUCTION_MANAGER",
+          reason,
+          conflictCodes: ["ROLE_MISMATCH"],
+          suggestedDates: {},
+          recommendedAction:
+            "Reassign Preproduction work to a PRODUCTION_MANAGER user (never fall back to Content Writer).",
+        });
+      }
+    }
+  }
+
+  return conflicts;
 }
 
 export async function getSchedulerOverviewSnapshot() {

@@ -78,6 +78,47 @@ export function isContentCycleTask(task: {
   );
 }
 
+export function isContentPreparationTask(task: {
+  stageKey?: string | null;
+  title?: string | null;
+  cadenceSlot?: string | null;
+  approvalType?: string | null;
+}): boolean {
+  return (
+    task.stageKey === "CONTENT_PREPARATION" ||
+    task.cadenceSlot === "CONTENT_CYCLE_PREP" ||
+    task.approvalType === "CONTENT_CYCLE_PREP" ||
+    /^\s*content preparation\b/i.test(task.title ?? "")
+  );
+}
+
+export function isPreproductionTask(task: {
+  stageKey?: string | null;
+  cadenceSlot?: string | null;
+  approvalType?: string | null;
+  title?: string | null;
+}): boolean {
+  const titleLower = (task.title ?? "").toLowerCase();
+  return (
+    task.stageKey === "PRE_PRODUCTION" ||
+    task.cadenceSlot === "CONTENT_CYCLE_HANDOVER" ||
+    task.approvalType === "CYCLE_HANDOVER" ||
+    /\bpre[- ]?production\b/.test(titleLower)
+  );
+}
+
+export function formatContentMilestoneTitle(
+  title: string | null | undefined
+): string {
+  if (!title) return "";
+  return title
+    .replace(/^Content Approval\b/i, "Internal Approval")
+    .replace(
+      /^Preproduction\s*(?:and|&amp;|&)\s*Handover\b/i,
+      "Handover and Preproduction"
+    );
+}
+
 export function resolveTaskCycleType(task: {
   cycleType?: string | null;
   cadenceSlot?: string | null;
@@ -411,6 +452,10 @@ export function getRequiredRoleForTask(input: {
   productionCategory?: string | null;
   isPieceWork?: boolean | null;
 }): EmployeeRoleScope {
+  if (isPreproductionTask(input)) {
+    return "PRODUCTION_MANAGER";
+  }
+
   if (
     input.cycleType === "CONTENT_CYCLE" ||
     input.cadenceSlot?.startsWith("CONTENT_CYCLE_")
@@ -2058,7 +2103,7 @@ export function buildSixMonthRollingCycles(
           {
             key: "APPROVAL",
             cadenceSlot: "CONTENT_CYCLE_REVIEW_WINDOW",
-            label: "Content Approval (S2 · Fri)",
+            label: "Internal Approval (S2 · Fri)",
             date: safeDay(addDaysYmd(t1Mon, 4)),
             weekday: getWeekdayNameUtc(safeDay(addDaysYmd(t1Mon, 4))),
           },
@@ -2072,7 +2117,7 @@ export function buildSixMonthRollingCycles(
           {
             key: "HANDOVER",
             cadenceSlot: "CONTENT_CYCLE_HANDOVER",
-            label: "Preproduction and Handover (S2 · Sat)",
+            label: "Handover and Preproduction (S2 · Sat)",
             date: safeDay(addDaysYmd(t1Mon, 5)),
             weekday: getWeekdayNameUtc(safeDay(addDaysYmd(t1Mon, 5))),
           },
@@ -2088,7 +2133,7 @@ export function buildSixMonthRollingCycles(
           {
             key: "APPROVAL",
             cadenceSlot: "CONTENT_CYCLE_REVIEW_WINDOW",
-            label: `Content Approval (${effectiveSlot === "S1_S2" ? "Growth" : "S1"} · Thu)`,
+            label: `Internal Approval (${effectiveSlot === "S1_S2" ? "Growth" : "S1"} · Thu)`,
             date: safeDay(addDaysYmd(t1Mon, 3)),
             weekday: getWeekdayNameUtc(safeDay(addDaysYmd(t1Mon, 3))),
           },
@@ -2102,7 +2147,7 @@ export function buildSixMonthRollingCycles(
           {
             key: "HANDOVER",
             cadenceSlot: "CONTENT_CYCLE_HANDOVER",
-            label: `Preproduction and Handover (${effectiveSlot === "S1_S2" ? "Growth" : "S1"} · Fri)`,
+            label: `Handover and Preproduction (${effectiveSlot === "S1_S2" ? "Growth" : "S1"} · Fri)`,
             date: safeDay(addDaysYmd(t1Mon, 4)),
             weekday: getWeekdayNameUtc(safeDay(addDaysYmd(t1Mon, 4))),
           },
@@ -3183,12 +3228,12 @@ export function buildStarterTasksForStages(params: {
 }
 
 /**
- * Computes all 4 sequential Content-Writer-only milestones for the T-1 week
+ * Computes all 4 sequential milestones for the T-1 week
  * Content Cycle immediately preceding THIS client's allocated Production Week:
- * 1. Content Preparation
- * 2. Content Approval
- * 3. Content Final Approval
- * 4. Preproduction and Handover
+ * 1. Content Preparation (CONTENT_WRITER)
+ * 2. Internal Approval (CONTENT_WRITER)
+ * 3. Content Final Approval (CONTENT_WRITER)
+ * 4. Handover and Preproduction (PRODUCTION_MANAGER)
  */
 export function buildContentCycleTasks(params: {
   clientId: number;
@@ -3248,8 +3293,8 @@ export function buildContentCycleTasks(params: {
   const prodWkTue = opDay(addDaysYmd(prodWeekMon, 1));
   const prodWkWed = opDay(addDaysYmd(prodWeekMon, 2));
 
-  // S1 / Growth: Prep (Tue), Content Approval (Thu), Content Final Approval (Fri), Preproduction and Handover (Fri)
-  // S2: Prep (Thu), Content Approval (Fri), Content Final Approval (Sat), Preproduction and Handover (Sat)
+  // S1 / Growth: Prep (Tue), Internal Approval (Thu), Content Final Approval (Fri), Handover and Preproduction (Fri)
+  // S2: Prep (Thu), Internal Approval (Fri), Content Final Approval (Sat), Handover and Preproduction (Sat)
   const prepProd = effectiveSlot === "S2" ? t1Wed : t1Mon;
   const prepExec = effectiveSlot === "S2" ? t1Thu : t1Tue;
   const prepAppr = effectiveSlot === "S2" ? t1Fri : t1Wed;
@@ -3327,11 +3372,11 @@ export function buildContentCycleTasks(params: {
     {
       clientId,
       assignedUserId,
-      title: `Content Approval [${slotTag}] — ${clientName}`,
+      title: `Internal Approval [${slotTag}] — ${clientName}`,
       description:
         effectiveSlot === "S2"
-          ? "Content Cycle Slot S2 (T-1 Wk Fri): Non-blocking internal review and client feedback approval window."
-          : "Content Cycle Slot S1 (T-1 Wk Thu): Non-blocking internal review and client feedback approval window (S1/S2 Thursday overlap allowed).",
+          ? "Content Cycle Slot S2 (T-1 Wk Fri): Internal review and feedback approval window."
+          : "Content Cycle Slot S1 (T-1 Wk Thu): Internal review and feedback approval window (S1/S2 Thursday overlap allowed).",
       weekNumber: contentWeekNum,
       contentType: "Approval Window",
       stageKey: "CONTENT_CONFIRMATION",
@@ -3411,11 +3456,11 @@ export function buildContentCycleTasks(params: {
     {
       clientId,
       assignedUserId,
-      title: `Preproduction and Handover [${slotTag}] — ${clientName}`,
+      title: `Handover and Preproduction [${slotTag}] — ${clientName}`,
       description:
         effectiveSlot === "S2"
-          ? "Content Cycle Slot S2 (T-1 Wk Sat): Handover creative direction & pre-production pack into Week Wed S2 Shoot."
-          : "Content Cycle Slot S1 (T-1 Wk Fri): Handover creative direction & pre-production pack into Week Mon S1 Shoot.",
+          ? "Content Cycle Slot S2 (T-1 Wk Sat): Handover creative direction & pre-production execution pack into Week Wed S2 Shoot."
+          : "Content Cycle Slot S1 (T-1 Wk Fri): Handover creative direction & pre-production execution pack into Week Mon S1 Shoot.",
       weekNumber: contentWeekNum,
       contentType: "Production Handover",
       stageKey: "PRE_PRODUCTION",
@@ -3423,7 +3468,7 @@ export function buildContentCycleTasks(params: {
       cycleType: "CONTENT_CYCLE" as const,
       operationalTrack: "CONTENT_STRATEGY" as const,
       cadenceSlot: "CONTENT_CYCLE_HANDOVER" as const,
-      requiredRole: "CONTENT_WRITER" as const,
+      requiredRole: "PRODUCTION_MANAGER" as const,
       dependsOnStageKey: null,
       productionCategory: "MONTHLY_SHOOT" as const,
       waveType: "MILESTONE" as const,
